@@ -212,7 +212,35 @@ fn strings() {
     assert_eq!(ok("replace(\"aaa\", \"a\", \"b\")"), Value::from("bbb"));
     assert_eq!(ok("contains(\"hello\", \"ell\")"), Value::from(true));
     assert_eq!(ok("\"hello\".contains(\"ell\")"), Value::from(true));
+    assert_eq!(ok("\"abc\".startsWith(\"a\")"), Value::from(true));
+    assert_eq!(ok("\"abc\".endsWith(\"c\")"), Value::from(true));
     err("upper(1)");
+}
+
+#[test]
+fn macro_map_target_binds_keys() {
+    // Per the CEL spec, the iteration variable of a map target is the key.
+    assert_eq!(ok("{1: 2}.all(k, k == 1)"), Value::from(true));
+    assert_eq!(
+        ok("{'a': 1, 'b': 2}.all(key, key != 'b')"),
+        Value::from(false)
+    );
+    assert_eq!(
+        ok("{'x': 'foo', 'y': 'bar'}.exists(key, key.startsWith('z'))"),
+        Value::from(false)
+    );
+    assert_eq!(
+        ok("{'a': 'hello', 'aa': 'hellohello'}.exists_one(k, k.startsWith('a'))"),
+        Value::from(false)
+    );
+    assert_eq!(
+        ok("{1: 10, 2: 20}.filter(k, k > 1)"),
+        Value::from(vec![Value::from(2)])
+    );
+    assert_eq!(
+        ok("[x | x in {\"a\": 1, \"b\": 2}]"),
+        Value::from(vec![Value::from("a"), Value::from("b")])
+    );
 }
 
 #[test]

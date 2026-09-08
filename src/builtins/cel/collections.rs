@@ -29,6 +29,7 @@ pub fn register(m: &mut BuiltinsMap<&'static str, BuiltinFcn>) {
     m.insert("cel.range1", (range1, 1));
     m.insert("cel.list_create", (list_create, 0));
     m.insert("cel.map_create", (map_create, 0));
+    m.insert("cel.entry", (entry, 3));
 }
 
 fn fail() -> Value {
@@ -77,6 +78,17 @@ fn is_iterable(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Resul
     Ok(match &a[0] {
         Value::Array(_) | Value::Object(_) | Value::Set(_) => Value::Bool(true),
         _ => fail(),
+    })
+}
+
+/// `entry(c, k, v)` (compiler-internal): the loop-variable value for one
+/// iteration of a comprehension/quantifier over `c` — the entry key for
+/// maps, the element otherwise. Per the CEL spec, the iteration variable of
+/// a map is the key.
+fn entry(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
+    Ok(match &a[0] {
+        Value::Object(_) => a[1].clone(),
+        _ => a[2].clone(),
     })
 }
 

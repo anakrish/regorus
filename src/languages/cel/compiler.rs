@@ -747,7 +747,10 @@ impl Compiler {
         self.emit(Instruction::ComprehensionBegin { params_index }, span);
 
         let body_start = self.pc() as u16;
-        self.var_bindings.push((iter_var.to_string(), value_reg));
+        // The iteration variable is the entry key for maps and the element
+        // otherwise (CEL spec); dispatch per iteration.
+        let var_reg = self.builtin("cel.entry", &[collection, key_reg, value_reg], span)?;
+        self.var_bindings.push((iter_var.to_string(), var_reg));
         for pred in predicates {
             let pv = self.emit_expr(pred)?;
             self.emit(
@@ -762,13 +765,7 @@ impl Compiler {
             CompResult::Expr(e) => (self.emit_expr(e)?, None),
             CompResult::IterValue => {
                 let dest = self.alloc()?;
-                self.emit(
-                    Instruction::Move {
-                        dest,
-                        src: value_reg,
-                    },
-                    span,
-                );
+                self.emit(Instruction::Move { dest, src: var_reg }, span);
                 (dest, None)
             }
             CompResult::Map { key, value } => {
@@ -840,7 +837,10 @@ impl Compiler {
         self.emit(Instruction::LoopStart { params_index }, span);
 
         let body_start = self.pc() as u16;
-        self.var_bindings.push((iter_var.to_string(), value_reg));
+        // The iteration variable is the entry key for maps and the element
+        // otherwise (CEL spec); dispatch per iteration.
+        let var_reg = self.builtin("cel.entry", &[collection, key_reg, value_reg], span)?;
+        self.var_bindings.push((iter_var.to_string(), var_reg));
         let pv = self.emit_expr(predicate)?;
         self.var_bindings.pop();
         self.emit(
@@ -994,8 +994,8 @@ fn cel_call_name(function: &str, argc: usize) -> String {
         }
         "concat" => "cel.concat".to_string(),
         "contains" => "cel.contains".to_string(),
-        "startsWith" => "cel.startsWith".to_string(),
-        "endsWith" => "cel.endsWith".to_string(),
+        "startsWith" => "cel.starts_with".to_string(),
+        "endsWith" => "cel.ends_with".to_string(),
         "lower" => "cel.lower".to_string(),
         "upper" => "cel.upper".to_string(),
         "trim" => "cel.trim".to_string(),

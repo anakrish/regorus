@@ -223,6 +223,11 @@ harness = false
 required-features = ["rvm"]
 
 [[bench]]
+name = "cel_benchmark"
+harness = false
+required-features = ["cel-full"]
+
+[[bench]]
 name = "normalization_benchmark"
 harness = false
 required-features = ["azure_policy"]

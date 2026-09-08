@@ -265,6 +265,36 @@ fn collections() {
 }
 
 #[test]
+fn builtin_returns_int() {
+    // `size` and `range` return `int` (not `uint`), so their results compose
+    // with int literals, int variables, and other int results.
+    assert_eq!(ok("type(size(\"ab\"))"), Value::from("int"));
+    assert_eq!(ok("size(\"ab\") + 1"), Value::from(3));
+    assert_eq!(ok("size([1, 2, 3]) + 1"), Value::from(4));
+    assert_eq!(ok("1 + size([1, 2, 3])"), Value::from(4));
+    assert_eq!(ok("size([1, 2, 3]) + size([4, 5])"), Value::from(5));
+    assert_eq!(ok("range(3) + [3]"), list(&[0, 1, 2, 3]));
+    assert_eq!(ok("range(3).map(v, v * 2)"), list(&[0, 2, 4]));
+    // size(int) is a type error; size(uint-result) arithmetic with a uint is
+    // likewise an error now that size is int-typed.
+    err("size(1) + 1");
+    err("size([1]) + 1u");
+}
+
+#[test]
+fn comments() {
+    // Besides `#`, the CEL spec's `//` line and `/* */` block comments are
+    // accepted.
+    assert_eq!(ok("1 + 2 // trailing comment"), Value::from(3));
+    assert_eq!(ok("1 + /* inline */ 2"), Value::from(3));
+    assert_eq!(ok("/* multi\nline */ 1 + 2"), Value::from(3));
+    assert_eq!(ok("1 + 2\n//# rego-style"), Value::from(3));
+    // Division must not be confused with comment syntax.
+    assert_eq!(ok("7 / 2"), Value::from(3));
+    assert_eq!(ok("6 / 2 /* x */ + 1"), Value::from(4));
+}
+
+#[test]
 fn comprehensions_and_macros() {
     assert_eq!(ok("[x * 2 | x in [1, 2, 3]]"), list(&[2, 4, 6]));
     assert_eq!(ok("[x | x in [1, 2, 3, 4], x % 2 == 0]"), list(&[2, 4]));

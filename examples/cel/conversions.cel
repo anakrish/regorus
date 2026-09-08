@@ -1,0 +1,3 @@
+// Type conversions and the type() builtin. int, uint, and double are
+// distinct types: `1 + 1u` is a type error.
+string(int(double("2.7") + 3.0)) == "5" && type(2.5) == "double" && type(1u) == "uint"

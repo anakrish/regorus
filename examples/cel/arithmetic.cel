@@ -1,0 +1,3 @@
+// Signed integer arithmetic. `/` truncates toward zero, `%` keeps the
+// dividend's sign, and integer overflow is an error.
+a * b + 7 / 2 - 20 % 3

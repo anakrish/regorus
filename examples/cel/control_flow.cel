@@ -1,0 +1,2 @@
+// Ternary and has(): field-presence checks instead of errors.
+has(m.x) ? (m.x > 40 ? "big" : "small") : (has(m.y) ? "y only" : "missing")

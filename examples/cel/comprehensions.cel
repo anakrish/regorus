@@ -1,0 +1,5 @@
+// Quantifiers and the map/filter macros over `input` (from --input).
+input.items.filter(v, v % 2 == 0) == [2, 4]
+    && input.items.all(v, v > 0)
+    && input.items.map(v, v * 2) == [2, 4, 6, 8, 10]
+    && input.total == 15

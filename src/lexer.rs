@@ -1215,6 +1215,43 @@ impl<'source> Lexer<'source> {
         Ok(())
     }
 
+    /// Consume a `/* ... */` block comment (CEL mode).
+    ///
+    /// Line/col are tracked so spans of the following tokens stay correct,
+    /// but the max-column limit is not enforced on comment content (a comment
+    /// is not code).
+    #[cfg(feature = "cel-core")]
+    fn skip_block_comment(&mut self) -> Result<()> {
+        self.iter.next(); // '/'
+        self.iter.next(); // '*'
+        loop {
+            match self.peek().1 {
+                '\x00' => {
+                    return Err(self.source.error(
+                        self.line,
+                        self.col,
+                        "unterminated block comment",
+                    ));
+                }
+                '\n' => {
+                    self.iter.next();
+                    self.col = 1;
+                    self.advance_line(1)?;
+                }
+                '*' if self.peekahead(1).1 == '/' => {
+                    self.iter.next(); // '*'
+                    self.iter.next(); // '/'
+                    break;
+                }
+                _ => {
+                    self.iter.next();
+                    self.col = self.col.saturating_add(1);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn skip_ws(&mut self) -> Result<()> {
         // Only the 4 json whitespace characters are recognized.
         // https://www.crockford.com/mckeeman.html.
@@ -1243,6 +1280,18 @@ impl<'source> Lexer<'source> {
                 }
                 '/' if self.comment_starts_with_double_slash && self.peekahead(1).1 == '/' => {
                     self.skip_past_newline()?;
+                    continue;
+                }
+                // CEL mode additionally recognizes the spec's `//` line
+                // comments and `/* */` block comments. (`#` still works.)
+                #[cfg(feature = "cel-core")]
+                '/' if self.enable_cel_tokens && self.peekahead(1).1 == '/' => {
+                    self.skip_past_newline()?;
+                    continue;
+                }
+                #[cfg(feature = "cel-core")]
+                '/' if self.enable_cel_tokens && self.peekahead(1).1 == '*' => {
+                    self.skip_block_comment()?;
                     continue;
                 }
                 _ => break,

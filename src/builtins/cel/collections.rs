@@ -35,6 +35,18 @@ fn fail() -> Value {
     Value::Undefined
 }
 
+/// A non-negative `u64` as a CEL `int` (falling back to `uint` when it
+/// overflows `i64`). CEL builtins that report counts or generate index
+/// sequences must return `int`, not `uint`, so that e.g. `size(x) + 1`
+/// composes with int literals.
+fn to_int(u: u64) -> Number {
+    if u <= i64::MAX as u64 {
+        Number::Int(u as i64)
+    } else {
+        Number::UInt(u)
+    }
+}
+
 /// `x in y`: membership in a list (CEL equality on any element), key
 /// presence in a map, or set membership.
 fn in_(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
@@ -50,10 +62,10 @@ fn in_(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value>
 /// `size(x)`: code points for strings, element count for lists/sets/maps.
 fn size(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
     Ok(match &a[0] {
-        Value::String(s) => Value::Number(Number::from(s.chars().count() as u64)),
-        Value::Array(l) => Value::Number(Number::from(l.len() as u64)),
-        Value::Set(s) => Value::Number(Number::from(s.len() as u64)),
-        Value::Object(m) => Value::Number(Number::from(m.len() as u64)),
+        Value::String(s) => Value::Number(to_int(s.chars().count() as u64)),
+        Value::Array(l) => Value::Number(to_int(l.len() as u64)),
+        Value::Set(s) => Value::Number(to_int(s.len() as u64)),
+        Value::Object(m) => Value::Number(to_int(m.len() as u64)),
         _ => fail(),
     })
 }
@@ -174,7 +186,7 @@ fn index(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Valu
     Ok(match &a[0] {
         Value::Array(l) => {
             let out: Array = (0..l.len())
-                .map(|i| Value::Number(Number::from(i as u64)))
+                .map(|i| Value::Number(to_int(i as u64)))
                 .collect();
             out.into_value()
         }
@@ -188,7 +200,7 @@ fn range(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Valu
     let (from, to) = (as_nonneg_int(&a[0]), as_nonneg_int(&a[1]));
     Ok(match (from, to) {
         (Some(f), Some(t)) if f <= t => {
-            let out: Array = (f..t).map(|i| Value::Number(Number::from(i))).collect();
+            let out: Array = (f..t).map(|i| Value::Number(to_int(i))).collect();
             out.into_value()
         }
         _ => fail(),
@@ -200,7 +212,7 @@ fn range1(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Val
     let to = as_nonneg_int(&a[0]);
     Ok(match to {
         Some(t) => {
-            let out: Array = (0..t).map(|i| Value::Number(Number::from(i))).collect();
+            let out: Array = (0..t).map(|i| Value::Number(to_int(i))).collect();
             out.into_value()
         }
         None => fail(),

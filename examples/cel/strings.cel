@@ -1,0 +1,2 @@
+// String builtins: concat, trim, upper, split, replace.
+upper(concat(name, " ", trim(" rocks "))) + " | " + split("a,b,c", ",")[2] + " | " + replace(name, "c", "x")

@@ -239,11 +239,23 @@ fn merge_cel_context(
 
 /// Evaluate a CEL expression against optional context variables and input.
 #[cfg(feature = "cel")]
-fn cel_eval(expression: String, data: &[String], input: Option<String>) -> Result<()> {
+fn cel_eval(
+    expression: Option<String>,
+    file: Option<String>,
+    data: &[String],
+    input: Option<String>,
+) -> Result<()> {
     use regorus::cel::compile_cel;
 
+    // Resolve the expression text: either an inline argument or a .cel file.
+    let expression_text = match (expression, file) {
+        (Some(expr), None) => expr,
+        (None, Some(path)) => read_file(&path)?,
+        _ => bail!("provide either an inline CEL expression or a file with --file"),
+    };
+
     // Compile the CEL expression to RVM bytecode.
-    let program = compile_cel(&expression).map_err(|e| anyhow!("CEL compile error: {e}"))?;
+    let program = compile_cel(&expression_text).map_err(|e| anyhow!("CEL compile error: {e}"))?;
 
     // Build the variable context from the given data files.
     let mut context: std::collections::HashMap<String, regorus::Value> =
@@ -349,8 +361,12 @@ enum RegorusCommand {
     /// Evaluate a CEL (Common Expression Language) expression.
     #[cfg(feature = "cel")]
     CelEval {
-        /// The CEL expression to evaluate.
-        expression: String,
+        /// The CEL expression to evaluate (omit when using --file).
+        expression: Option<String>,
+
+        /// Read the CEL expression from a file instead.
+        #[arg(long, short, value_name = "expr.cel")]
+        file: Option<String>,
 
         /// Context/data files (json or yaml). Each top-level key becomes a
         /// CEL variable.
@@ -439,9 +455,10 @@ fn main() -> Result<()> {
         #[cfg(feature = "cel")]
         RegorusCommand::CelEval {
             expression,
+            file,
             data,
             input,
-        } => cel_eval(expression, &data, input),
+        } => cel_eval(expression, file, &data, input),
         #[cfg(feature = "azure_policy")]
         RegorusCommand::AzurePolicyEval {
             policy_definition,

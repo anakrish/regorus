@@ -576,7 +576,8 @@ impl Compiler {
             }
             CelExpr::List { elements, span } => {
                 // The VM caps a single builtin call at 8 arguments; build
-                // longer literals by appending one element at a time.
+                // longer literals in 8-element chunks (chunked list_create
+                // + list_extend) instead of one append per element.
                 if elements.len() <= 8 {
                     let mut regs = Vec::with_capacity(elements.len());
                     for elem in elements {
@@ -587,12 +588,27 @@ impl Compiler {
                         false => Ok(self.builtin("cel.list_create", &regs, span)?),
                     }
                 } else {
-                    let mut cur = self.load_literal(Value::new_array(), span)?;
+                    let mut regs: Vec<u8> = Vec::new();
+                    let mut cur: Option<u8> = None;
                     for elem in elements {
-                        let e = self.emit_expr(elem)?;
-                        cur = self.builtin("cel.append", &[cur, e], span)?;
+                        regs.push(self.emit_expr(elem)?);
+                        if regs.len() == 8 {
+                            let chunk = self.builtin("cel.list_create", &regs, span)?;
+                            cur = Some(match cur {
+                                Some(c) => self.builtin("cel.list_extend", &[c, chunk], span)?,
+                                None => chunk,
+                            });
+                            regs.clear();
+                        }
                     }
-                    Ok(cur)
+                    if !regs.is_empty() {
+                        let chunk = self.builtin("cel.list_create", &regs, span)?;
+                        cur = Some(match cur {
+                            Some(c) => self.builtin("cel.list_extend", &[c, chunk], span)?,
+                            None => chunk,
+                        });
+                    }
+                    cur.map_or_else(|| self.load_literal(Value::new_array(), span), Ok)
                 }
             }
             CelExpr::Map { pairs, span } => {

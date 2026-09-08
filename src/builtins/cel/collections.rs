@@ -20,6 +20,7 @@ pub fn register(m: &mut BuiltinsMap<&'static str, BuiltinFcn>) {
     m.insert("cel.is_iterable", (is_iterable, 1));
     m.insert("cel.get", (get, 2));
     m.insert("cel.append", (append, 2));
+    m.insert("cel.list_extend", (list_extend, 2));
     m.insert("cel.isEmpty", (is_empty, 1));
     m.insert("cel.subList", (sub_list, 3));
     m.insert("cel.values", (values, 1));
@@ -129,6 +130,21 @@ fn append(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Val
             let mut out = Array::new();
             out.extend(list.iter().cloned());
             out.push(a[1].clone());
+            Ok(out.into_value())
+        }
+        _ => Ok(fail()),
+    }
+}
+
+/// `list_extend(l, r)`: a new list with all of `r` appended to `l`.
+/// Internal: builds long list literals in 8-argument chunks without the
+/// O(n^2) cost of appending one element at a time.
+fn list_extend(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
+    match (&a[0], &a[1]) {
+        (Value::Array(left), Value::Array(right)) => {
+            let mut out = Array::new();
+            out.extend(left.iter().cloned());
+            out.extend(right.iter().cloned());
             Ok(out.into_value())
         }
         _ => Ok(fail()),

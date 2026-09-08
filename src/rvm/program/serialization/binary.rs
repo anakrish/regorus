@@ -151,13 +151,17 @@ impl Program {
         }
 
         match version {
-            1..=5 => {
+            // v6 and earlier: v6 instruction blobs are incompatible with
+            // the post-`CelBinary` variant indices (see
+            // `SERIALIZATION_VERSION`); all legacy versions fall back to a
+            // partial program that requires recompilation.
+            1..=6 => {
                 let mut program = Program::new();
                 program.needs_recompilation = true;
                 program.rego_v0 = Self::legacy_rego_v0(data, version).unwrap_or(false);
                 Ok(DeserializationResult::Partial(program))
             }
-            6 => {
+            7 => {
                 if data.len() < 29 {
                     return Err("Data too short for header".to_string());
                 }
@@ -289,8 +293,33 @@ impl Program {
     fn legacy_rego_v0(data: &[u8], version: u32) -> Option<bool> {
         match version {
             1 => data.get(16).map(|value| *value != 0),
-            2..=5 => data.get(24).map(|value| *value != 0),
+            2..=6 => data.get(24).map(|value| *value != 0),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A v6 program blob (pre-`CelBinary` instruction variant) must not be
+    /// fully parsed by the v7 deserializer — postcard variant indices shifted
+    /// — and must fall back to a partial program requiring recompilation.
+    #[test]
+    fn v6_blobs_fall_back_to_partial() {
+        let mut blob: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        blob.extend_from_slice(&Program::MAGIC);
+        blob.extend_from_slice(&6_u32.to_le_bytes());
+        blob.resize(25, 0);
+
+        let is_partial = matches!(
+            Program::deserialize_binary(&blob),
+            Ok(DeserializationResult::Partial(p)) if p.needs_recompilation
+        );
+        assert!(
+            is_partial,
+            "v6 blob must fall back to a partial program requiring recompilation"
+        );
     }
 }

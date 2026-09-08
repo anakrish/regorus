@@ -90,8 +90,13 @@ pub struct Program {
 }
 
 impl Program {
-    /// Current serialization format version
-    pub const SERIALIZATION_VERSION: u32 = 6;
+    /// Current serialization format version.
+    ///
+    /// v7: added the `CelBinary` instruction variant *mid-enum*. Postcard
+    /// encodes enum variants by index, so the indices of every variant
+    /// after the insertion point shifted — v6 program blobs must not be
+    /// fully parsed by v7 code and fall back to `needs_recompilation`.
+    pub const SERIALIZATION_VERSION: u32 = 7;
     /// Magic bytes to identify Regorus program files
     pub const MAGIC: [u8; 4] = *b"REGO";
     /// Maximum instructions supported (matches u16 jump targets)

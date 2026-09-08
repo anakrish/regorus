@@ -151,17 +151,18 @@ impl Program {
         }
 
         match version {
-            // v6 and earlier: v6 instruction blobs are incompatible with
-            // the post-`CelBinary` variant indices (see
-            // `SERIALIZATION_VERSION`); all legacy versions fall back to a
-            // partial program that requires recompilation.
-            1..=6 => {
+            // v7 and earlier: v6 instruction blobs are incompatible with
+            // the post-`CelBinary` variant indices and v7 blobs predate
+            // the `var_slots` program field (see `SERIALIZATION_VERSION`);
+            // all legacy versions fall back to a partial program that
+            // requires recompilation.
+            1..=7 => {
                 let mut program = Program::new();
                 program.needs_recompilation = true;
                 program.rego_v0 = Self::legacy_rego_v0(data, version).unwrap_or(false);
                 Ok(DeserializationResult::Partial(program))
             }
-            7 => {
+            8 => {
                 if data.len() < 29 {
                     return Err("Data too short for header".to_string());
                 }
@@ -293,7 +294,7 @@ impl Program {
     fn legacy_rego_v0(data: &[u8], version: u32) -> Option<bool> {
         match version {
             1 => data.get(16).map(|value| *value != 0),
-            2..=6 => data.get(24).map(|value| *value != 0),
+            2..=7 => data.get(24).map(|value| *value != 0),
             _ => None,
         }
     }

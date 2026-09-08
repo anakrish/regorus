@@ -311,6 +311,14 @@ fn format_instruction_readable(
             let base = format!("{}LoadContext  r{} ← context", indent, dest);
             align_comment(&base, "Load evaluation context", config.comment_column)
         }
+        Instruction::LoadVar { dest, var_slot } => {
+            let base = format!("{}LoadVar  r{} ← ctxvar[{}]", indent, dest, var_slot);
+            align_comment(
+                &base,
+                "Copy resolved context variable slot",
+                config.comment_column,
+            )
+        }
         Instruction::LoadMetadata { dest } => {
             let base = format!("{}LoadMetadata r{} ← metadata", indent, dest);
             align_comment(&base, "Load program metadata", config.comment_column)
@@ -1002,6 +1010,7 @@ const fn get_instruction_name(instruction: &Instruction) -> &'static str {
         Instruction::LoadData { .. } => "LOAD_DATA",
         Instruction::LoadInput { .. } => "LOAD_INPUT",
         Instruction::LoadContext { .. } => "LOAD_CONTEXT",
+        Instruction::LoadVar { .. } => "LOAD_VAR",
         Instruction::LoadMetadata { .. } => "LOAD_METADATA",
         Instruction::Move { .. } => "MOVE",
         Instruction::Add { .. } => "ADD",
@@ -1088,6 +1097,9 @@ fn format_operation_compact(
         }
         Instruction::LoadContext { dest } => {
             format!("{}r{} ← context", indent, dest)
+        }
+        Instruction::LoadVar { dest, var_slot } => {
+            format!("{}r{} ← ctxvar[{}]", indent, dest, var_slot)
         }
         Instruction::LoadMetadata { dest } => {
             format!("{}r{} ← metadata", indent, dest)

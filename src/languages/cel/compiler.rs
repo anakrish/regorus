@@ -8,8 +8,9 @@
 //! - All operators go through `cel.*` builtins, which implement the
 //!   value-based error model (`Ok(Value::Undefined)` on failure).
 //! - Ternaries compile to 1-argument *function rules* with two guarded body
-//!   entry points (true/false), called via `FunctionCall`. Branch bodies
-//!   re-emit their own context loads, so no new RVM instructions are needed.
+//!   entry points (true/false), called via `FunctionCall`.
+//! - Context variables compile to `LoadVar`: one lookup per distinct
+//!   variable per execution (slots resolved at entry), not per reference.
 //
 // This is a hand-written code generator: it necessarily tracks instruction
 // offsets (arithmetic) and indexes the literal/parameter tables it builds.
@@ -279,11 +280,18 @@ impl Compiler {
         Ok(())
     }
 
-    /// Load the evaluation context.
-    fn load_context(&mut self, span: &Span) -> Result<u8, CelError> {
-        let dest = self.alloc()?;
-        self.emit(Instruction::LoadContext { dest }, span);
-        Ok(dest)
+    /// Slot for a context variable: the index of its name in the program's
+    /// `var_slots` table (appended on first sight). `LoadVar` copies the
+    /// resolved slot value into a register — one context lookup per
+    /// distinct variable per execution, instead of one per reference.
+    fn var_slot(&mut self, name: &str) -> Result<u16, CelError> {
+        if let Some(i) = self.program.var_slots.iter().position(|n| n == name) {
+            return u16::try_from(i)
+                .map_err(|_| CelError::Compile("too many context variables".into()));
+        }
+        let i = self.program.var_slots.len();
+        self.program.var_slots.push(name.to_string());
+        u16::try_from(i).map_err(|_| CelError::Compile("too many context variables".into()))
     }
 
     /// Load the VM input value (bound to CEL's conventional `input` variable).
@@ -585,17 +593,18 @@ impl Compiler {
             CelExpr::Ident(name, span) => {
                 // Loop variables (comprehensions/quantifiers) resolve to the
                 // register bound for them; `input` loads the VM input value;
-                // anything else is a context lookup.
+                // anything else is a context variable resolved once per
+                // execution via its `var_slots` slot.
                 if let Some((_, reg)) = self.var_bindings.iter().rev().find(|(n, _)| n == name) {
                     return Ok(*reg);
                 }
                 if name == "input" {
                     return self.load_input(span);
                 }
-                let ctx = self.load_context(span)?;
-                let idx = u16::try_from(self.program.add_literal_typed(Value::from(name.as_str())))
-                    .map_err(|_| CelError::Compile("literal table full".into()))?;
-                self.chained_index(ctx, vec![LiteralOrRegister::Literal(idx)], span)
+                let var_slot = self.var_slot(name)?;
+                let dest = self.alloc()?;
+                self.emit(Instruction::LoadVar { dest, var_slot }, span);
+                Ok(dest)
             }
             CelExpr::List { elements, span } => {
                 // The VM caps a single builtin call at 8 arguments; build

@@ -74,6 +74,17 @@ impl RegoVM {
                 self.set_register(dest, self.context.clone())?;
                 Ok(InstructionOutcome::Continue)
             }
+            LoadVar { dest, var_slot } => {
+                let value = self.var_slots.get(usize::from(var_slot)).ok_or(
+                    VmError::RegisterIndexOutOfBounds {
+                        index: u8::MAX,
+                        pc: self.pc,
+                        register_count: self.var_slots.len(),
+                    },
+                )?;
+                self.set_register(dest, value.clone())?;
+                Ok(InstructionOutcome::Continue)
+            }
             LoadMetadata { dest } => {
                 self.set_register(dest, self.metadata_value.clone())?;
                 Ok(InstructionOutcome::Continue)

@@ -144,3 +144,56 @@ pub fn normalize_numbers(v: Value) -> Value {
         other => other,
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::shadow_unrelated)]
+mod tests {
+    use super::*;
+
+    fn ctx(pairs: &[(&str, Value)]) -> Map<String, Value> {
+        pairs
+            .iter()
+            .map(|pair| (pair.0.to_string(), pair.1.clone()))
+            .collect()
+    }
+
+    /// `LoadVar` slot resolution: values come from the context, a missing
+    /// variable resolves to `Undefined` (surfacing as a CEL runtime error),
+    /// and repeated references share one slot.
+    #[test]
+    fn load_var_slot_resolution() {
+        let prog = compile_cel("x1 * x1 + 1").unwrap();
+        // One slot per distinct variable, not per reference.
+        assert_eq!(prog.program.var_slots, alloc::vec!["x1".to_string()]);
+
+        let mut vm = RegoVM::new();
+        vm.load_program(prog.program.clone());
+        vm.set_strict_builtin_errors(false);
+        vm.set_context(Value::Object(Rc::new({
+            let mut o = crate::value::Object::new();
+            o.insert(Value::from("x1"), Value::from(6));
+            o
+        })));
+        vm.set_input(Value::Null);
+        assert_eq!(
+            vm.execute_entry_point_at(prog.entry_point_pc).unwrap(),
+            Value::from(37)
+        );
+
+        // Missing variable -> Undefined slot -> CEL error.
+        let mut vm2 = RegoVM::new();
+        vm2.load_program(prog.program.clone());
+        vm2.set_strict_builtin_errors(false);
+        vm2.set_context(Value::new_object());
+        vm2.set_input(Value::Null);
+        assert_eq!(
+            vm2.execute_entry_point_at(prog.entry_point_pc).unwrap(),
+            Value::Undefined
+        );
+        // A missing variable must surface as a CEL runtime error.
+        compile_cel("x1")
+            .unwrap()
+            .evaluate(ctx(&[]), Value::Null)
+            .unwrap_err();
+    }
+}

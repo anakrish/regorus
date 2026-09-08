@@ -60,6 +60,10 @@ impl RegoVM {
             });
         }
 
+        // Resolve `LoadVar` slots once per execution (fresh starts only —
+        // suspends/resumes do not re-enter this function).
+        self.resolve_var_slots();
+
         match self.execution_mode {
             ExecutionMode::RunToCompletion => {
                 let result = (|| {

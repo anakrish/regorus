@@ -34,6 +34,7 @@ pub fn parse_instruction(text: &str) -> Result<Instruction> {
             "LoadData" => parse_load_data(params_text),
             "LoadInput" => parse_load_input(params_text),
             "LoadContext" => parse_load_context(params_text),
+            "LoadVar" => parse_load_var(params_text),
             "LoadMetadata" => parse_load_metadata(params_text),
             "Move" => parse_move(params_text),
             "Add" => parse_add(params_text),
@@ -613,6 +614,16 @@ fn parse_load_context(params_text: &str) -> Result<Instruction> {
     let dest = get_param_u16(&params, "dest")?;
     Ok(Instruction::LoadContext {
         dest: dest.try_into().unwrap(),
+    })
+}
+
+fn parse_load_var(params_text: &str) -> Result<Instruction> {
+    let params = parse_params(params_text)?;
+    let dest = get_param_u16(&params, "dest")?;
+    let var_slot = get_param_u16(&params, "var_slot")?;
+    Ok(Instruction::LoadVar {
+        dest: dest.try_into().unwrap(),
+        var_slot,
     })
 }
 

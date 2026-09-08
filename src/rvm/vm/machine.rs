@@ -63,6 +63,11 @@ pub struct RegoVM {
     /// Evaluation context: host-supplied ambient data available via LoadContext
     pub(super) context: Value,
 
+    /// Resolved context-variable slots for `LoadVar` (slot = index into the
+    /// program's `var_slots` table). Sized in `load_program`, filled once
+    /// per execution in `resolve_var_slots`.
+    pub(super) var_slots: Vec<Value>,
+
     /// Loop execution stack
     /// Note: Loops are either at the outermost level (rule body) or within the topmost comprehension.
     /// Loops never contain comprehensions - it's always the other way around.
@@ -232,6 +237,7 @@ impl RegoVM {
             data: Value::Null,
             input: Value::Null,
             context: Value::Undefined,
+            var_slots: Vec::new(),
             loop_stack: Vec::new(),
             call_rule_stack: Vec::new(),
             register_stack: Vec::new(),
@@ -291,6 +297,10 @@ impl RegoVM {
         self.registers.clear();
         self.registers.resize(dispatch_size, Value::Undefined);
 
+        // Slot storage for `LoadVar`; resolved from the context once per
+        // execution (see `resolve_var_slots`).
+        self.var_slots = vec![Value::Undefined; self.program.var_slots.len()];
+
         // Initialize rule cache
         self.rule_cache = vec![(false, Value::Undefined); program.rule_infos.len()];
 
@@ -343,6 +353,24 @@ impl RegoVM {
     /// Set the evaluation context (host-supplied ambient data)
     pub fn set_context(&mut self, context: Value) {
         self.context = context;
+    }
+
+    /// Resolve the program's context-variable slots from the evaluation
+    /// context: one lookup per distinct variable per execution, instead of
+    /// one per reference. Missing variables (and an unset/non-object
+    /// context) resolve to `Value::Undefined`, mirroring the lookup-miss
+    /// behavior of the instruction-stream context lookups this replaces.
+    pub(super) fn resolve_var_slots(&mut self) {
+        let names = self.program.var_slots.clone();
+        for (slot, name) in names.iter().enumerate() {
+            let key = Value::from(name.as_str());
+            // `var_slots` is sized to `program.var_slots.len()` in
+            // `load_program`; fall back to `Undefined` if the VM state is
+            // ever out of sync rather than panicking.
+            if let Some(value) = self.var_slots.get_mut(slot) {
+                *value = self.context[&key].clone();
+            }
+        }
     }
 
     /// Get the number of entry points available

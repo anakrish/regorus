@@ -52,7 +52,8 @@ impl Program {
             "sources": self.sources,
             "rule_infos": self.rule_infos,
             "instruction_spans": self.instruction_spans,
-            "rule_tree": self.rule_tree
+            "rule_tree": self.rule_tree,
+            "var_slots": self.var_slots
         });
 
         serde_json::to_string_pretty(&json_data)
@@ -193,6 +194,11 @@ impl Program {
             .map(|v| serde_json::from_value(v.clone()).unwrap_or_else(|_| Value::new_object()))
             .unwrap_or_else(Value::new_object);
 
+        let var_slots: Vec<String> = json_data
+            .get("var_slots")
+            .map(|v| serde_json::from_value(v.clone()).unwrap_or_default())
+            .unwrap_or_default();
+
         let mut program = Program {
             instructions,
             literals,
@@ -219,6 +225,7 @@ impl Program {
             has_host_await,
             needs_recompilation,
             rego_v0,
+            var_slots,
         };
 
         // Recompute has_host_await when it was not provided in the JSON input

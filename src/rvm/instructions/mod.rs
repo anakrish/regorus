@@ -428,6 +428,21 @@ pub enum Instruction {
         /// Register that accumulates the result.
         result: u8,
     },
+
+    /// Copy a resolved context variable into a register.
+    ///
+    /// `var_slot` indexes the program's `var_slots` table (name → slot,
+    /// slot = index). Slots are resolved from the evaluation context once
+    /// per execution (see `RegoVM::resolve_var_slots`); this instruction
+    /// is a plain register copy, so repeated references to the same
+    /// variable cost nothing but a value copy.
+    ///
+    /// Appended at the end of the enum on purpose: postcard encodes
+    /// variants by index, and appending never shifts existing indices.
+    LoadVar {
+        dest: u8,
+        var_slot: u16,
+    },
 }
 
 impl Instruction {

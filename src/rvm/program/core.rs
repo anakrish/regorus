@@ -87,16 +87,28 @@ pub struct Program {
     /// Serialized separately in the artifact section for guaranteed availability
     #[serde(skip, default)]
     pub rego_v0: bool,
+
+    /// Context variables usable via `LoadVar`, in slot order
+    /// (slot = index). Filled by the language compilers; resolved from the
+    /// evaluation context once per execution.
+    #[serde(default)]
+    pub var_slots: Vec<String>,
 }
 
 impl Program {
     /// Current serialization format version.
     ///
+    /// v8: added the `var_slots` program field and the `LoadVar`
+    /// instruction variant. `LoadVar` was appended to the end of the
+    /// instruction enum (no index shift), but the new program field
+    /// changes the postcard struct layout, so v7 blobs must not be fully
+    /// parsed by v8 code and fall back to `needs_recompilation`.
+    ///
     /// v7: added the `CelBinary` instruction variant *mid-enum*. Postcard
     /// encodes enum variants by index, so the indices of every variant
     /// after the insertion point shifted — v6 program blobs must not be
     /// fully parsed by v7 code and fall back to `needs_recompilation`.
-    pub const SERIALIZATION_VERSION: u32 = 7;
+    pub const SERIALIZATION_VERSION: u32 = 8;
     /// Magic bytes to identify Regorus program files
     pub const MAGIC: [u8; 4] = *b"REGO";
     /// Maximum instructions supported (matches u16 jump targets)
@@ -142,6 +154,7 @@ impl Program {
             has_host_await: false,
             needs_recompilation: false,
             rego_v0: false, // Default to Rego v1
+            var_slots: Vec::new(),
         }
     }
 

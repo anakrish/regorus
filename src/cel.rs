@@ -38,6 +38,9 @@ pub struct CelProgram {
     pub program: Rc<Program>,
     /// The original expression text (for error reporting).
     pub source_text: String,
+    /// Resolved `main` entry-point PC, so evaluation skips the per-call
+    /// name lookup.
+    entry_point_pc: usize,
 }
 
 impl CelProgram {
@@ -53,7 +56,7 @@ impl CelProgram {
         vm.set_strict_builtin_errors(false);
         vm.set_context(context_to_value(&context));
         vm.set_input(input.clone());
-        match vm.execute_entry_point_by_name("main") {
+        match vm.execute_entry_point_at(self.entry_point_pc) {
             Ok(value) => {
                 if matches!(value, Value::Undefined) {
                     Err(CelError::Runtime("expression evaluated to an error".into()))
@@ -97,9 +100,13 @@ pub fn compile_cel(expression: &str) -> Result<CelProgram, CelError> {
         .map_err(|e| CelError::Parse(e.to_string()))?;
     let ast: CelExpr = crate::languages::cel::parser::parse_cel(source)?;
     let program = crate::languages::cel::compiler::compile(&ast)?;
+    let entry_point_pc = program
+        .get_entry_point("main")
+        .ok_or(CelError::Compile("missing 'main' entry point".into()))?;
     Ok(CelProgram {
         program: Rc::new(program),
         source_text: expression.to_string(),
+        entry_point_pc,
     })
 }
 

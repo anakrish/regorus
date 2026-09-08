@@ -9,7 +9,9 @@
     clippy::pattern_type_mismatch
 )] // tests unwrap conversions and slice math for brevity
 
-use crate::rvm::instructions::{GuardMode, Instruction, LogicalBlockMode, LoopMode, PolicyOp};
+use crate::rvm::instructions::{
+    CelBinaryOp, GuardMode, Instruction, LogicalBlockMode, LoopMode, PolicyOp,
+};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use anyhow::{anyhow, bail, Result};
@@ -83,6 +85,7 @@ pub fn parse_instruction(text: &str) -> Result<Instruction> {
             "ComprehensionYield" => parse_comprehension_add(params_text),
             "ReturnUndefinedIfNotTrue" => parse_return_undefined_if_not_true(params_text),
             "CoalesceUndefinedToNull" => parse_coalesce_undefined_to_null(params_text),
+            "CelBinary" => parse_cel_binary(params_text),
             // Azure Policy condition operators
             "PolicyEquals" => parse_policy_condition(params_text, PolicyOp::Equals),
             "PolicyNotEquals" => parse_policy_condition(params_text, PolicyOp::NotEquals),
@@ -740,6 +743,39 @@ fn parse_coalesce_undefined_to_null(params_text: &str) -> Result<Instruction> {
     let register = get_param_u16(&params, "register")?;
     Ok(Instruction::CoalesceUndefinedToNull {
         register: register.try_into().unwrap(),
+    })
+}
+
+/// Parser for the CEL fast-path binary operator instruction.
+fn parse_cel_binary(params_text: &str) -> Result<Instruction> {
+    let params = parse_params(params_text)?;
+    let dest: u8 = get_param_u16(&params, "dest")?.try_into().unwrap();
+    let left: u8 = get_param_u16(&params, "left")?.try_into().unwrap();
+    let right: u8 = get_param_u16(&params, "right")?.try_into().unwrap();
+    let op_text = params
+        .iter()
+        .find(|(key, _)| key == "op")
+        .map(|(_, v)| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing parameter: op"))?;
+    let op = match op_text {
+        "Add" => CelBinaryOp::Add,
+        "Sub" => CelBinaryOp::Sub,
+        "Mul" => CelBinaryOp::Mul,
+        "Div" => CelBinaryOp::Div,
+        "Mod" => CelBinaryOp::Mod,
+        "Eq" => CelBinaryOp::Eq,
+        "Ne" => CelBinaryOp::Ne,
+        "Lt" => CelBinaryOp::Lt,
+        "Le" => CelBinaryOp::Le,
+        "Gt" => CelBinaryOp::Gt,
+        "Ge" => CelBinaryOp::Ge,
+        other => bail!("Unknown CelBinary op: {other}"),
+    };
+    Ok(Instruction::CelBinary {
+        dest,
+        left,
+        right,
+        op,
     })
 }
 

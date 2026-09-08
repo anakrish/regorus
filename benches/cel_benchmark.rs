@@ -171,16 +171,22 @@ fn bench_hot(c: &mut Criterion) {
             let mut vm = RegoVM::new();
             vm.load_program(black_box(program.program.clone()));
             vm.set_strict_builtin_errors(false);
+            // Entry-point PC resolved once (mirrors the public API's cached
+            // entry point — no per-iteration name lookup).
+            let entry_point_pc = program
+                .program
+                .get_entry_point("main")
+                .expect("main entry point");
             // Warm up: fill register window pools.
             vm.set_context(context_value.clone());
             vm.set_input(Value::Null);
-            vm.execute_entry_point_by_name("main")
+            vm.execute_entry_point_at(entry_point_pc)
                 .expect("warm-up failed");
 
             b.iter(|| {
                 vm.set_context(black_box(context_value.clone()));
                 vm.set_input(black_box(Value::Null));
-                black_box(vm.execute_entry_point_by_name("main").unwrap())
+                black_box(vm.execute_entry_point_at(entry_point_pc).unwrap())
             })
         });
     }

@@ -11,7 +11,8 @@ pub use params::{
     VirtualDataDocumentLookupParams,
 };
 pub use types::{
-    ComprehensionMode, GuardMode, LiteralOrRegister, LogicalBlockMode, LoopMode, PolicyOp,
+    CelBinaryOp, ComprehensionMode, GuardMode, LiteralOrRegister, LogicalBlockMode, LoopMode,
+    PolicyOp,
 };
 
 use serde::{Deserialize, Serialize};
@@ -151,6 +152,17 @@ pub enum Instruction {
     BuiltinCall {
         /// Index into program's instruction_data.builtin_call_params table
         params_index: u16,
+    },
+
+    /// CEL binary operator with value-based error semantics, evaluated
+    /// directly in the VM (no builtin-call machinery). Requires the
+    /// `cel-core` feature; the CEL compiler emits it for the 11 pure
+    /// (non-short-circuiting) binary operators.
+    CelBinary {
+        dest: u8,
+        left: u8,
+        right: u8,
+        op: CelBinaryOp,
     },
 
     /// Suspend execution and yield control to the host

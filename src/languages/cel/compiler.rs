@@ -215,6 +215,29 @@ impl Compiler {
         Ok(dest)
     }
 
+    /// Emit a `CelBinary` fast-path instruction for a pure (non-short-circuit)
+    /// CEL binary operator: evaluated directly register-to-register in the
+    /// VM, bypassing the builtin-call machinery.
+    fn cel_binary(
+        &mut self,
+        op: crate::rvm::instructions::CelBinaryOp,
+        l: u8,
+        r: u8,
+        span: &Span,
+    ) -> Result<u8, CelError> {
+        let dest = self.alloc()?;
+        self.emit(
+            Instruction::CelBinary {
+                dest,
+                left: l,
+                right: r,
+                op,
+            },
+            span,
+        );
+        Ok(dest)
+    }
+
     /// Like [`builtin`] but writes the result into the given register,
     /// which may also appear among the arguments (in-place folds).
     fn builtin_into(
@@ -651,17 +674,23 @@ impl Compiler {
             CelExpr::Binary { op, lhs, rhs, span } => {
                 let l = self.emit_expr(lhs)?;
                 let r = self.emit_expr(rhs)?;
-                if matches!(op, CelBinaryOp::And | CelBinaryOp::Or) {
-                    // The VM short-circuits a builtin call when any argument
-                    // is `Undefined`. Coalesce *both* operands' error value
-                    // to the `Null` sentinel; `cel.and` / `cel.or` use it to
-                    // implement CEL's error-absorbing semantics:
-                    // `false && e` -> false, `true || e` -> true, and an
-                    // errored LHS absorbs to the RHS (`e || true` -> true).
+                if let Some(vop) = vm_binary_op(*op) {
+                    // Pure operators take the `CelBinary` fast path: direct
+                    // register-to-register evaluation in the VM with the
+                    // same CEL operator cores (no builtin-call overhead).
+                    self.cel_binary(vop, l, r, span)
+                } else {
+                    // `&&` / `||`: the VM short-circuits a builtin call when
+                    // any argument is `Undefined`. Coalesce *both*
+                    // operands' error value to the `Null` sentinel;
+                    // `cel.and` / `cel.or` use it to implement CEL's
+                    // error-absorbing semantics: `false && e` -> false,
+                    // `true || e` -> true, and an errored LHS absorbs to the
+                    // RHS (`e || true` -> true).
                     self.emit(Instruction::CoalesceUndefinedToNull { register: l }, span);
                     self.emit(Instruction::CoalesceUndefinedToNull { register: r }, span);
+                    self.builtin(binary_name(*op), &[l, r], span)
                 }
-                self.builtin(binary_name(*op), &[l, r], span)
             }
             CelExpr::In {
                 subject,
@@ -1079,6 +1108,27 @@ const fn binary_name(op: CelBinaryOp) -> &'static str {
         CelBinaryOp::And => "cel.and",
         CelBinaryOp::Or => "cel.or",
     }
+}
+
+/// Map a CEL AST binary operator to the VM `CelBinary` op code. Returns
+/// `None` for `&&`/`||`, which keep the builtin path (error-absorbing
+/// short-circuit semantics via `CoalesceUndefinedToNull`).
+const fn vm_binary_op(op: CelBinaryOp) -> Option<crate::rvm::instructions::CelBinaryOp> {
+    use crate::rvm::instructions::CelBinaryOp as VmOp;
+    Some(match op {
+        CelBinaryOp::Add => VmOp::Add,
+        CelBinaryOp::Sub => VmOp::Sub,
+        CelBinaryOp::Mul => VmOp::Mul,
+        CelBinaryOp::Div => VmOp::Div,
+        CelBinaryOp::Mod => VmOp::Mod,
+        CelBinaryOp::Lt => VmOp::Lt,
+        CelBinaryOp::Le => VmOp::Le,
+        CelBinaryOp::Gt => VmOp::Gt,
+        CelBinaryOp::Ge => VmOp::Ge,
+        CelBinaryOp::Eq => VmOp::Eq,
+        CelBinaryOp::Ne => VmOp::Ne,
+        CelBinaryOp::And | CelBinaryOp::Or => return None,
+    })
 }
 
 /// Map a CEL function name (possibly with an implicit subject argument) to

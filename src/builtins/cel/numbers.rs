@@ -45,6 +45,30 @@ pub fn register(m: &mut BuiltinsMap<&'static str, BuiltinFcn>) {
     m.insert("cel.missing", (missing, 1));
 }
 
+/// VM fast-path entry for `Instruction::CelBinary`: dispatch to the same
+/// operator cores as the `cel.*` builtins, without the builtin-call
+/// machinery (no program clone, no arg vec, no undefined scan, no
+/// dummy-expr handling).
+///
+/// Callers must replicate the `execute_builtin_call` pre-check first: any
+/// `Undefined` operand short-circuits to `Undefined` without evaluating.
+pub fn cel_binary_op(op: crate::rvm::instructions::CelBinaryOp, l: &Value, r: &Value) -> Value {
+    use crate::rvm::instructions::CelBinaryOp as O;
+    match op {
+        O::Add => add_impl(l, r),
+        O::Sub => sub_impl(l, r),
+        O::Mul => mul_impl(l, r),
+        O::Div => div_impl(l, r),
+        O::Mod => mod_impl(l, r),
+        O::Eq => eq_impl(l, r),
+        O::Ne => ne_impl(l, r),
+        O::Lt => lt_impl(l, r),
+        O::Le => le_impl(l, r),
+        O::Gt => gt_impl(l, r),
+        O::Ge => ge_impl(l, r),
+    }
+}
+
 /// Semantic failure: the CEL error value.
 fn fail() -> Value {
     Value::Undefined
@@ -63,25 +87,30 @@ fn missing(_s: &Span, _p: &[Ref<Expr>], _a: &[Value], _strict: bool) -> Result<V
 /// Add two values: numeric add (per class), string concat, list concat, or
 /// map merge.
 fn add(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
-    let (l, r) = (&a[0], &a[1]);
+    Ok(add_impl(&a[0], &a[1]))
+}
+
+/// Core of `l + r` (shared by the `cel.add` builtin and the `CelBinary`
+/// VM fast path). Returns the CEL error value on failure.
+fn add_impl(l: &Value, r: &Value) -> Value {
     match (num_class(l), num_class(r)) {
-        (Some(_), Some(_)) => Ok(add_numeric(l, r)),
+        (Some(_), Some(_)) => add_numeric(l, r),
         (None, None) => match (l, r) {
             (Value::String(ls), Value::String(rs)) => {
                 let mut out: String = ls.as_ref().to_string();
                 out.push_str(rs);
-                Ok(Value::String(out.into()))
+                Value::String(out.into())
             }
             (Value::Array(ll), Value::Array(rr)) => {
                 let mut out = crate::value::Array::new();
                 out.extend(ll.iter().cloned());
                 out.extend(rr.iter().cloned());
-                Ok(out.into_value())
+                out.into_value()
             }
-            (Value::Object(lm), Value::Object(rm)) => Ok(merge_maps_impl(lm, rm)),
-            _ => Ok(fail()),
+            (Value::Object(lm), Value::Object(rm)) => merge_maps_impl(lm, rm),
+            _ => fail(),
         },
-        _ => Ok(fail()), // mixed numeric / non-numeric
+        _ => fail(), // mixed numeric / non-numeric
     }
 }
 
@@ -123,8 +152,12 @@ fn add_numeric(l: &Value, r: &Value) -> Value {
 }
 
 fn sub(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
-    let (l, r) = (&a[0], &a[1]);
-    Ok(match (num_class(l), num_class(r)) {
+    Ok(sub_impl(&a[0], &a[1]))
+}
+
+/// Core of `l - r` (same class only; checked).
+fn sub_impl(l: &Value, r: &Value) -> Value {
+    match (num_class(l), num_class(r)) {
         (Some(NumClass::Int), Some(NumClass::Int)) => match (as_i64(l), as_i64(r)) {
             (Some(x), Some(y)) => match x.checked_sub(y) {
                 Some(v) => Value::Number(Number::from(v)),
@@ -144,12 +177,16 @@ fn sub(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value>
             _ => fail(),
         },
         _ => fail(),
-    })
+    }
 }
 
 fn mul(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
-    let (l, r) = (&a[0], &a[1]);
-    Ok(match (num_class(l), num_class(r)) {
+    Ok(mul_impl(&a[0], &a[1]))
+}
+
+/// Core of `l * r` (same class only; checked).
+fn mul_impl(l: &Value, r: &Value) -> Value {
+    match (num_class(l), num_class(r)) {
         (Some(NumClass::Int), Some(NumClass::Int)) => match (as_i64(l), as_i64(r)) {
             (Some(x), Some(y)) => match x.checked_mul(y) {
                 Some(v) => Value::Number(Number::from(v)),
@@ -169,14 +206,18 @@ fn mul(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value>
             _ => fail(),
         },
         _ => fail(),
-    })
+    }
 }
 
 /// Division: truncating for integers (toward zero), IEEE-754 for doubles.
 /// `0` divisor and `INT64_MIN / -1` are errors.
 fn div(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
-    let (l, r) = (&a[0], &a[1]);
-    Ok(match (num_class(l), num_class(r)) {
+    Ok(div_impl(&a[0], &a[1]))
+}
+
+/// Core of `l / r` (same class only; checked).
+fn div_impl(l: &Value, r: &Value) -> Value {
+    match (num_class(l), num_class(r)) {
         (Some(NumClass::Int), Some(NumClass::Int)) => match (as_i64(l), as_i64(r)) {
             (Some(x), Some(y)) => match x.checked_div(y) {
                 Some(v) => Value::Number(Number::from(v)),
@@ -196,14 +237,18 @@ fn div(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value>
             _ => fail(),
         },
         _ => fail(),
-    })
+    }
 }
 
 /// Remainder: sign of the dividend (Go/CEL semantics — identical to Rust's
 /// `%` for integers). `0` divisor is an error.
 fn mod_(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
-    let (l, r) = (&a[0], &a[1]);
-    Ok(match (num_class(l), num_class(r)) {
+    Ok(mod_impl(&a[0], &a[1]))
+}
+
+/// Core of `l % r` (integer-only per the CEL spec; checked).
+fn mod_impl(l: &Value, r: &Value) -> Value {
+    match (num_class(l), num_class(r)) {
         (Some(NumClass::Int), Some(NumClass::Int)) => match (as_i64(l), as_i64(r)) {
             (Some(x), Some(y)) => match x.checked_rem(y) {
                 Some(v) => Value::Number(Number::from(v)),
@@ -220,7 +265,7 @@ fn mod_(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value
         },
         // `%` is integer-only per the CEL spec: no double or mixed operands.
         _ => fail(),
-    })
+    }
 }
 
 /// Unary negation. `-0u` is `0u`; any other negative uint is an error;
@@ -270,35 +315,57 @@ fn ordered_cmp(l: &Value, r: &Value) -> Option<Ordering> {
 }
 
 fn eq(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
-    Ok(Value::Bool(heterogeneous_eq(&a[0], &a[1])))
+    Ok(eq_impl(&a[0], &a[1]))
+}
+
+/// Core of `l == r` (heterogeneous CEL equality).
+fn eq_impl(l: &Value, r: &Value) -> Value {
+    Value::Bool(heterogeneous_eq(l, r))
 }
 
 fn ne(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
-    Ok(Value::Bool(!heterogeneous_eq(&a[0], &a[1])))
+    Ok(ne_impl(&a[0], &a[1]))
+}
+
+/// Core of `l != r`.
+fn ne_impl(l: &Value, r: &Value) -> Value {
+    Value::Bool(!heterogeneous_eq(l, r))
 }
 
 fn lt(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
-    Ok(ordered_result(ordered_cmp(&a[0], &a[1]), |o| {
-        o == Ordering::Less
-    }))
+    Ok(lt_impl(&a[0], &a[1]))
+}
+
+/// Core of `l < r` (CEL-ordered operands only).
+fn lt_impl(l: &Value, r: &Value) -> Value {
+    ordered_result(ordered_cmp(l, r), |o| o == Ordering::Less)
 }
 
 fn le(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
-    Ok(ordered_result(ordered_cmp(&a[0], &a[1]), |o| {
-        o != Ordering::Greater
-    }))
+    Ok(le_impl(&a[0], &a[1]))
+}
+
+/// Core of `l <= r`.
+fn le_impl(l: &Value, r: &Value) -> Value {
+    ordered_result(ordered_cmp(l, r), |o| o != Ordering::Greater)
 }
 
 fn gt(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
-    Ok(ordered_result(ordered_cmp(&a[0], &a[1]), |o| {
-        o == Ordering::Greater
-    }))
+    Ok(gt_impl(&a[0], &a[1]))
+}
+
+/// Core of `l > r`.
+fn gt_impl(l: &Value, r: &Value) -> Value {
+    ordered_result(ordered_cmp(l, r), |o| o == Ordering::Greater)
 }
 
 fn ge(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
-    Ok(ordered_result(ordered_cmp(&a[0], &a[1]), |o| {
-        o != Ordering::Less
-    }))
+    Ok(ge_impl(&a[0], &a[1]))
+}
+
+/// Core of `l >= r`.
+fn ge_impl(l: &Value, r: &Value) -> Value {
+    ordered_result(ordered_cmp(l, r), |o| o != Ordering::Less)
 }
 
 // ── logical ─────────────────────────────────────────────────────────────

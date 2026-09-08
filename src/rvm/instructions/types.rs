@@ -169,3 +169,50 @@ pub enum LogicalBlockMode {
     AllOf,
     AnyOf,
 }
+
+/// CEL binary operator stored inside `Instruction::CelBinary`.
+///
+/// CEL's value-based error semantics (failure → `Undefined`, checked 64-bit
+/// integer arithmetic) are evaluated directly in the VM, bypassing the
+/// builtin-call machinery. The cores live in `crate::builtins::cel`
+/// (`cel-core` feature); `&&`/`||` are intentionally excluded (they keep the
+/// builtin path with `CoalesceUndefinedToNull` error absorption).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CelBinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl CelBinaryOp {
+    /// Upper-case name for instruction display/listing output.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Add => "CEL_ADD",
+            Self::Sub => "CEL_SUB",
+            Self::Mul => "CEL_MUL",
+            Self::Div => "CEL_DIV",
+            Self::Mod => "CEL_MOD",
+            Self::Eq => "CEL_EQ",
+            Self::Ne => "CEL_NE",
+            Self::Lt => "CEL_LT",
+            Self::Le => "CEL_LE",
+            Self::Gt => "CEL_GT",
+            Self::Ge => "CEL_GE",
+        }
+    }
+
+    /// Compact name for instruction listings.
+    pub const fn compact_name(self) -> &'static str {
+        self.display_name()
+    }
+}

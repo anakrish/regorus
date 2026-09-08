@@ -303,6 +303,16 @@ impl core::fmt::Display for Instruction {
                 _ => format!("{} R({}) R({}) R({})", op.display_name(), dest, left, right),
             },
 
+            // CEL fast-path binary operator
+            Instruction::CelBinary {
+                dest,
+                left,
+                right,
+                op,
+            } => {
+                format!("{} R({}) R({}) R({})", op.display_name(), dest, left, right)
+            }
+
             // AllOf / AnyOf structured instructions
             Instruction::LogicalBlockStart {
                 mode,

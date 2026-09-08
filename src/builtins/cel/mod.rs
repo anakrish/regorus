@@ -33,6 +33,11 @@ mod convert;
 mod numbers;
 mod strings;
 
+/// VM fast path for the `Instruction::CelBinary` opcode: evaluates the 11
+/// pure CEL binary operators with the same cores as the `cel.*` builtins,
+/// skipping the builtin-call machinery.
+pub(crate) use numbers::cel_binary_op;
+
 /// Register all CEL builtins.
 pub fn register(m: &mut BuiltinsMap<&'static str, BuiltinFcn>) {
     numbers::register(m);

@@ -917,7 +917,8 @@ fn format_instruction_readable(
         | instruction @ Instruction::LogicalBlockStart { .. }
         | instruction @ Instruction::AllOfNext { .. }
         | instruction @ Instruction::AnyOfNext { .. }
-        | instruction @ Instruction::LogicalBlockEnd { .. } => {
+        | instruction @ Instruction::LogicalBlockEnd { .. }
+        | instruction @ Instruction::CelBinary { .. } => {
             format!("{}{}", indent, instruction)
         }
     }
@@ -1056,6 +1057,8 @@ const fn get_instruction_name(instruction: &Instruction) -> &'static str {
         Instruction::ComprehensionEnd {} => "COMP_END",
         // Azure Policy instructions
         Instruction::PolicyCondition { op, .. } => op.compact_name(),
+        // CEL fast-path binary operator
+        Instruction::CelBinary { op, .. } => op.compact_name(),
         // AllOf / AnyOf
         Instruction::LogicalBlockStart { mode, .. } => match mode {
             crate::rvm::instructions::LogicalBlockMode::AllOf => "ALL_OF_START",

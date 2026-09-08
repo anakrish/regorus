@@ -24,7 +24,6 @@ impl RegoVM {
     }
 
     pub fn execute_entry_point_by_index(&mut self, index: usize) -> Result<Value> {
-        self.ensure_memory_budget_execution_mode()?;
         let (entry_point_name, entry_point_pc) = {
             let (name, &pc) = self.program.entry_points.get_index(index).ok_or(
                 VmError::InvalidEntryPointIndex {
@@ -35,12 +34,29 @@ impl RegoVM {
             )?;
             (name.clone(), pc)
         };
+        self.execute_entry_point_at_named(entry_point_pc, &entry_point_name)
+    }
+
+    /// Execute the entry point at an already-resolved PC, skipping the
+    /// name/index lookup. For frontends that cache the entry point at
+    /// compile time (e.g., the CEL frontend), this removes a per-evaluation
+    /// map lookup from the hot path.
+    pub fn execute_entry_point_at(&mut self, entry_point_pc: usize) -> Result<Value> {
+        self.execute_entry_point_at_named(entry_point_pc, "<resolved pc>")
+    }
+
+    fn execute_entry_point_at_named(
+        &mut self,
+        entry_point_pc: usize,
+        entry_point_name: &str,
+    ) -> Result<Value> {
+        self.ensure_memory_budget_execution_mode()?;
 
         if entry_point_pc >= self.program.instructions.len() {
             return Err(VmError::EntryPointPcOutOfBounds {
                 pc: entry_point_pc,
                 instruction_count: self.program.instructions.len(),
-                entry_point: entry_point_name,
+                entry_point: String::from(entry_point_name),
             });
         }
 
@@ -54,7 +70,7 @@ impl RegoVM {
                         VmError::EntryPointPcOutOfBounds {
                             pc: entry_point_pc,
                             instruction_count: self.program.instructions.len(),
-                            entry_point: entry_point_name.clone(),
+                            entry_point: String::from(entry_point_name),
                         }
                     })?;
 
@@ -83,7 +99,6 @@ impl RegoVM {
     }
 
     pub fn execute_entry_point_by_name(&mut self, name: &str) -> Result<Value> {
-        self.ensure_memory_budget_execution_mode()?;
         let entry_point_pc =
             self.program
                 .get_entry_point(name)
@@ -92,51 +107,7 @@ impl RegoVM {
                     available: self.program.entry_points.keys().cloned().collect(),
                     pc: self.pc,
                 })?;
-
-        if entry_point_pc >= self.program.instructions.len() {
-            return Err(VmError::EntryPointPcOutOfBounds {
-                pc: entry_point_pc,
-                instruction_count: self.program.instructions.len(),
-                entry_point: String::from(name),
-            });
-        }
-
-        match self.execution_mode {
-            ExecutionMode::RunToCompletion => {
-                let result = (|| {
-                    self.reset_run_to_completion_state()?;
-                    self.reset_execution_timer_state();
-                    self.validate_vm_state()?;
-                    let entry_point_pc_u32 = u32::try_from(entry_point_pc).map_err(|_| {
-                        VmError::EntryPointPcOutOfBounds {
-                            pc: entry_point_pc,
-                            instruction_count: self.program.instructions.len(),
-                            entry_point: String::from(name),
-                        }
-                    })?;
-
-                    let result = self
-                        .jump_to(entry_point_pc_u32)
-                        .map_err(|err| self.apply_memory_budget_precedence(err))?;
-                    self.check_memory_budget()?;
-                    Ok(result)
-                })();
-                match result {
-                    Ok(value) => {
-                        self.finish_implicit_memory_budget_execution();
-                        Ok(value)
-                    }
-                    Err(err) => Err(self.fail_run_to_completion(err)),
-                }
-            }
-            ExecutionMode::Suspendable => {
-                self.reset_execution_state();
-                self.reset_execution_timer_state();
-
-                self.validate_vm_state()?;
-                self.execute_suspendable_entry(entry_point_pc)
-            }
-        }
+        self.execute_entry_point_at_named(entry_point_pc, name)
     }
 
     pub(super) fn jump_to(&mut self, target: u32) -> Result<Value> {

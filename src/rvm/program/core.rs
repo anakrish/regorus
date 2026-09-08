@@ -367,6 +367,24 @@ impl Program {
         index
     }
 
+    /// Add a literal with *type-strict* numeric equality.
+    ///
+    /// [`Self::add_literal`] dedupes with [`Value`]'s heterogeneous `Eq`,
+    /// under which `1 == 1u == 1.0`; a language whose semantics distinguish
+    /// `int`, `uint`, and `double` at the value level (CEL) must instead keep
+    /// those as separate literals. Non-number values dedupe normally.
+    pub fn add_literal_typed(&mut self, value: Value) -> usize {
+        for (i, existing) in self.literals.iter().enumerate() {
+            if typed_literal_eq(existing, &value) {
+                return i;
+            }
+        }
+
+        let index = self.literals.len();
+        self.literals.push(value);
+        index
+    }
+
     /// Initialize resolved builtins directly from the BUILTINS HashMap
     /// This should be called after deserialization to populate the skipped field
     /// Returns an error if any required builtin is missing
@@ -438,5 +456,18 @@ impl Program {
 impl Default for Program {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Type-strict literal equality for [`Program::add_literal_typed`]: numbers
+/// match only when both the variant and the value match (`1`, `1u`, and
+/// `1.0` are distinct); everything else uses [`Value`] equality.
+#[allow(clippy::pattern_type_mismatch)]
+fn typed_literal_eq(l: &Value, r: &Value) -> bool {
+    match (l, r) {
+        (Value::Number(a), Value::Number(b)) => {
+            core::mem::discriminant(a) == core::mem::discriminant(b) && a == b
+        }
+        _ => l == r,
     }
 }

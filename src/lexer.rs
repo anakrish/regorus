@@ -366,6 +366,17 @@ pub enum AzureRbacTokenKind {
     LogicalOr,  // || operator
 }
 
+#[cfg(feature = "cel-core")]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum CelTokenKind {
+    // && operator
+    And,
+    // || operator
+    Or,
+    // ! operator (logical NOT)
+    Not,
+}
+
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum TokenKind {
     Symbol,
@@ -377,6 +388,9 @@ pub enum TokenKind {
     // Azure RBAC-specific tokens
     #[cfg(feature = "azure-rbac")]
     AzureRbac(AzureRbacTokenKind),
+    // CEL-specific tokens
+    #[cfg(feature = "cel-core")]
+    Cel(CelTokenKind),
 }
 
 #[derive(Debug, Clone)]
@@ -397,6 +411,8 @@ pub struct Lexer<'source> {
     enable_rbac_tokens: bool,
     #[cfg(feature = "azure-rbac")]
     allow_single_quoted_strings: bool,
+    #[cfg(feature = "cel-core")]
+    enable_cel_tokens: bool,
 }
 
 impl<'source> fmt::Debug for Lexer<'source> {
@@ -421,6 +437,8 @@ impl<'source> Lexer<'source> {
             enable_rbac_tokens: false,
             #[cfg(feature = "azure-rbac")]
             allow_single_quoted_strings: false,
+            #[cfg(feature = "cel-core")]
+            enable_cel_tokens: false,
         }
     }
 
@@ -452,6 +470,15 @@ impl<'source> Lexer<'source> {
     #[cfg(feature = "azure-rbac")]
     pub const fn set_allow_single_quoted_strings(&mut self, b: bool) {
         self.allow_single_quoted_strings = b;
+    }
+
+    /// Enable CEL tokenization: `&&`, `||`, and standalone `!` become
+    /// [`CelTokenKind`] tokens, number literals accept digit separators,
+    /// `0x` hex and `u`/`U` uint suffixes, and string literals accept
+    /// single/triple quotes plus `r`/`b` prefixes.
+    #[cfg(feature = "cel-core")]
+    pub const fn set_enable_cel_tokens(&mut self, b: bool) {
+        self.enable_cel_tokens = b;
     }
 
     fn peek(&mut self) -> (usize, char) {
@@ -612,6 +639,345 @@ impl<'source> Lexer<'source> {
                 end: usize_to_u32(end)?,
             },
         ))
+    }
+
+    /// Whether the current alphabetic character (`b`/`B`/`r`/`R`) begins a
+    /// CEL string literal with a bytes/raw prefix, i.e. is directly followed
+    /// by a quote (optionally after one more prefix character).
+    #[cfg(feature = "cel-core")]
+    fn is_cel_string_start(&mut self) -> bool {
+        let second = self.peekahead(1).1;
+        let third = self.peekahead(2).1;
+        matches!(second, '"' | '\'')
+            || (matches!(second, 'b' | 'B' | 'r' | 'R') && matches!(third, '"' | '\''))
+    }
+
+    /// Consume a CEL string prefix (`b`/`B` and/or `r`/`R`, either order) and
+    /// read the string literal it introduces.
+    #[cfg(feature = "cel-core")]
+    fn read_prefixed_cel_string(&mut self) -> Result<Token> {
+        let mut raw = false;
+        // First prefix character (already identified by the caller).
+        match self.peek().1 {
+            'b' | 'B' => {
+                let _ = self.iter.next();
+            }
+            'r' | 'R' => {
+                let _ = self.iter.next();
+                raw = true;
+            }
+            _ => {
+                return Err(self
+                    .source
+                    .error(self.line, self.col, "invalid string prefix"));
+            }
+        }
+        self.advance_col(1)?;
+        // Optional second prefix character in the other order.
+        match self.peek().1 {
+            'b' | 'B' => {
+                self.iter.next();
+                self.advance_col(1)?;
+            }
+            'r' | 'R' => {
+                self.iter.next();
+                self.advance_col(1)?;
+                raw = true;
+            }
+            _ => (),
+        }
+        match self.peek().1 {
+            '"' => self.read_string_cel('"', raw),
+            '\'' => self.read_string_cel('\'', raw),
+            _ => Err(self
+                .source
+                .error(self.line, self.col, "expected string after prefix")),
+        }
+    }
+
+    /// Read a CEL string literal with the given opening quote (not yet
+    /// consumed). Handles triple-quoted (multi-line) literals and CEL escape
+    /// sequences. Raw literals (`raw = true`) skip escape processing.
+    ///
+    /// The resulting [`TokenKind::String`] span covers the raw content
+    /// between the quotes; the parser decodes escapes (and inspects the
+    /// prefix in the source for the bytes/raw flags).
+    #[cfg(feature = "cel-core")]
+    fn read_string_cel(&mut self, quote: char, raw: bool) -> Result<Token> {
+        let (line, col) = (self.line, self.col);
+        self.iter.next(); // opening quote
+        self.advance_col(1)?;
+        let (start, _) = self.peek();
+
+        // Triple-quoted literals may span newlines.
+        let triple = self.peek().1 == quote && self.peekahead(1).1 == quote;
+        if triple {
+            self.iter.next();
+            self.iter.next();
+            self.advance_col(2)?;
+        }
+
+        loop {
+            let (offset, ch) = self.peek();
+            let cursor_col = self
+                .col
+                .saturating_add(usize_to_u32(offset.saturating_sub(start))?);
+            match ch {
+                '\x00' => {
+                    return Err(self.source.error(line, col, "unterminated string"));
+                }
+                q if q == quote => {
+                    if !triple {
+                        break;
+                    }
+                    if self.peekahead(1).1 == quote && self.peekahead(2).1 == quote {
+                        self.iter.next();
+                        self.iter.next();
+                        self.iter.next();
+                        self.advance_col(3)?;
+                        break;
+                    }
+                    // A run of one or two quotes is literal content.
+                    self.iter.next();
+                    self.advance_col(1)?;
+                }
+                '\n' if !triple => {
+                    return Err(self.source.error(
+                        line,
+                        col,
+                        "newline in non-triple-quoted string",
+                    ));
+                }
+                '\\' if !raw => {
+                    self.iter.next();
+                    let (esc_offset, esc_ch) = self.peek();
+                    let esc_col = self
+                        .col
+                        .saturating_add(usize_to_u32(esc_offset.saturating_sub(start))?);
+                    self.iter.next();
+                    self.advance_col(1)?;
+                    match esc_ch {
+                        'a' | 'b' | 'f' | 'n' | 'r' | 't' | 'v' | '\\' | '?' | '"' | '\'' | '`' => {
+                        }
+                        'x' | 'X' => {
+                            self.read_cel_hex_escape(start, line, 2)?;
+                        }
+                        'u' => {
+                            let cp = self.read_cel_hex_escape(start, line, 4)?;
+                            if (0xD800..=0xDFFF).contains(&cp) {
+                                return Err(self.source.error(
+                                    line,
+                                    esc_col,
+                                    "invalid Unicode surrogate escape",
+                                ));
+                            }
+                        }
+                        'U' => {
+                            let cp = self.read_cel_hex_escape(start, line, 8)?;
+                            if (0xD800..=0xDFFF).contains(&cp) {
+                                return Err(self.source.error(
+                                    line,
+                                    esc_col,
+                                    "invalid Unicode surrogate escape",
+                                ));
+                            }
+                        }
+                        '0'..='3' => {
+                            // Two more octal digits (000-377 total).
+                            for _ in 0..2 {
+                                let oct = self.peek().1;
+                                if !matches!(oct, '0'..='7') {
+                                    return Err(self.source.error(
+                                        line,
+                                        esc_col,
+                                        "invalid octal escape sequence",
+                                    ));
+                                }
+                                self.iter.next();
+                                self.advance_col(1)?;
+                            }
+                        }
+                        _ => {
+                            return Err(self.source.error(
+                                line,
+                                esc_col,
+                                "invalid escape sequence",
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    if !triple && !raw && !('\u{0020}'..='\u{10FFFF}').contains(&ch) {
+                        return Err(self.source.error(
+                            line,
+                            cursor_col,
+                            "invalid character in string",
+                        ));
+                    }
+                    self.iter.next();
+                    self.advance_col(1)?;
+                }
+            }
+        }
+
+        // For single-quoted literals the closing quote has not been consumed
+        // yet (triple-quoted literals consume all three delimiters above).
+        // The span covers the literal *content* only (between the quotes);
+        // the parser decodes escapes from it. Capture the content end before
+        // consuming the closing delimiter(s).
+        let end = if triple {
+            // Inside the loop above, a closing triple-quote run was consumed
+            // before breaking; the content ends three chars back. We track
+            // it via the position saved when the break happened by
+            // re-deriving from the iterator offset of the next character.
+            self.peek().0.saturating_sub(3)
+        } else {
+            self.peek().0
+        };
+        if !triple {
+            self.iter.next();
+            self.advance_col(1)?;
+        }
+
+        check_memory_limit()?;
+        Ok(Token(
+            TokenKind::String,
+            Span {
+                source: self.source.clone(),
+                line,
+                col: col.saturating_add(1),
+                start: usize_to_u32(start)?,
+                end: usize_to_u32(end)?,
+            },
+        ))
+    }
+
+    /// Read exactly `count` hex digits following a `\x`/`\u`/`\U` escape and
+    /// return the code point (0 for `\x`).
+    #[cfg(feature = "cel-core")]
+    fn read_cel_hex_escape(&mut self, start: usize, line: u32, count: usize) -> Result<u32> {
+        let mut cp: u32 = 0;
+        for _ in 0..count {
+            let (hex_offset, hex_ch) = self.peek();
+            if !hex_ch.is_ascii_hexdigit() {
+                let hex_col = self
+                    .col
+                    .saturating_add(usize_to_u32(hex_offset.saturating_sub(start))?);
+                return Err(self
+                    .source
+                    .error(line, hex_col, "invalid hex escape sequence"));
+            }
+            cp = cp
+                .saturating_mul(16)
+                .saturating_add(hex_ch.to_digit(16).unwrap_or(0));
+            self.iter.next();
+            self.advance_col(1)?;
+        }
+        Ok(cp)
+    }
+
+    /// Read a CEL number literal: decimal (with `_` separators) or `0x` hex,
+    /// optional fraction/exponent for floats, optional trailing `u`/`U` uint
+    /// suffix. The raw text (minus nothing — suffix and separators included)
+    /// is carried in the span; the parser performs range validation.
+    #[cfg(feature = "cel-core")]
+    fn read_number_cel(&mut self) -> Result<Token> {
+        let (start, first) = self.peek();
+        let col = self.col;
+
+        if first == '0' && matches!(self.peekahead(1).1, 'x' | 'X') {
+            // Hex integer (with `_` separators allowed between digits).
+            self.iter.next(); // '0'
+            self.iter.next(); // 'x'
+            let hex_start = self.peek().0;
+            loop {
+                let ch = self.peek().1;
+                if ch.is_ascii_hexdigit() {
+                    self.iter.next();
+                } else if ch == '_' {
+                    self.iter.next();
+                    if !self.peek().1.is_ascii_hexdigit() {
+                        return Err(self.source.error(self.line, self.col, "invalid hex number"));
+                    }
+                } else {
+                    break;
+                }
+            }
+            if self.peek().0 == hex_start {
+                return Err(self.source.error(self.line, self.col, "invalid hex number"));
+            }
+            self.consume_cel_uint_suffix()?;
+        } else {
+            // Decimal integer part (leading digit guaranteed by caller, or a
+            // leading `.` handled by the caller's float special case).
+            loop {
+                let ch = self.peek().1;
+                if ch.is_ascii_digit() || (ch == '_' && self.peekahead(1).1.is_ascii_digit()) {
+                    self.iter.next();
+                } else {
+                    break;
+                }
+            }
+            // Fraction part.
+            if self.peek().1 == '.' && self.peekahead(1).1.is_ascii_digit() {
+                self.iter.next(); // '.'
+                loop {
+                    let ch = self.peek().1;
+                    if ch.is_ascii_digit() || (ch == '_' && self.peekahead(1).1.is_ascii_digit()) {
+                        self.iter.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            // Exponent part.
+            if matches!(self.peek().1, 'e' | 'E') {
+                self.iter.next();
+                if matches!(self.peek().1, '+' | '-') {
+                    self.iter.next();
+                }
+                if !self.peek().1.is_ascii_digit() {
+                    return Err(self.source.error(self.line, col, "invalid number exponent"));
+                }
+                self.read_digits();
+            }
+            self.consume_cel_uint_suffix()?;
+        }
+
+        let end = self.peek().0;
+        self.advance_col(usize_to_u32(end.saturating_sub(start))?)?;
+
+        // A number cannot be immediately followed by identifier characters
+        // (the optional uint suffix was already consumed above).
+        let trailing_ch = self.peek().1;
+        if trailing_ch.is_ascii_alphanumeric() || trailing_ch == '_' {
+            return Err(self.source.error(self.line, self.col, "invalid number"));
+        }
+
+        check_memory_limit()?;
+        Ok(Token(
+            TokenKind::Number,
+            Span {
+                source: self.source.clone(),
+                line: self.line,
+                col,
+                start: usize_to_u32(start)?,
+                end: usize_to_u32(end)?,
+            },
+        ))
+    }
+
+    /// Consume an optional `u`/`U` uint suffix, rejecting it when it would
+    /// make the literal a float or hex (suffixes are only allowed on
+    /// integer literals) — enforced by the caller only invoking this at
+    /// integer positions.
+    #[cfg(feature = "cel-core")]
+    fn consume_cel_uint_suffix(&mut self) -> Result<()> {
+        if matches!(self.peek().1, 'u' | 'U') && !self.peekahead(1).1.is_ascii_alphanumeric() {
+            self.iter.next();
+            self.advance_col(1)?;
+        }
+        Ok(())
     }
 
     fn read_raw_string(&mut self) -> Result<Token> {
@@ -894,14 +1260,55 @@ impl<'source> Lexer<'source> {
         let col = self.col;
 
         let token = match chr {
-            // Special case for - followed by digit which is a
-            // negative json number.
-            // . followed by digit is invalid number.
-            '-' | '.' if self.peekahead(1).1.is_ascii_digit() => self.read_number()?,
+            // Special case for - followed by digit which is a negative json
+            // number. In CEL mode `-` stays a standalone symbol: the parser
+            // implements unary negation (per the CEL spec, negative integers
+            // are produced by the unary minus operator).
+            '-' if self.peekahead(1).1.is_ascii_digit() => {
+                #[cfg(feature = "cel-core")]
+                {
+                    if self.enable_cel_tokens {
+                        self.advance_col(1)?;
+                        self.iter.next();
+                        Token(
+                            TokenKind::Symbol,
+                            Span {
+                                source: self.source.clone(),
+                                line: self.line,
+                                col,
+                                start: start_u32,
+                                end: start_u32.saturating_add(1),
+                            },
+                        )
+                    } else {
+                        self.read_number()?
+                    }
+                }
+                #[cfg(not(feature = "cel-core"))]
+                {
+                    self.read_number()?
+                }
+            }
+            // Leading-dot float (e.g. `.5`): invalid as a plain number in the
+            // base grammar but accepted as a float literal in CEL.
+            '.' if self.peekahead(1).1.is_ascii_digit() => {
+                #[cfg(feature = "cel-core")]
+                {
+                    if self.enable_cel_tokens {
+                        self.read_number_cel()?
+                    } else {
+                        self.read_number()?
+                    }
+                }
+                #[cfg(not(feature = "cel-core"))]
+                {
+                    self.read_number()?
+                }
+            }
             // grouping characters
-            '{' | '}' | '[' | ']' | '(' | ')' |
+            '{' | '}' | '[' | ']' | '(' | ')' | '?'
             // arith operator
-            '+' | '-' | '*' | '/' | '%' |
+            | '+' | '-' | '*' | '/' | '%' |
             // separators
             ',' | ';' | '.' => {
                 self.advance_col(1)?;
@@ -942,7 +1349,35 @@ impl<'source> Lexer<'source> {
                     end: start_u32.saturating_add(2),
                 })
             }
-            // Generic bin operators (when RBAC tokens not enabled or single & |)
+            // CEL logical AND operator (&&)
+            #[cfg(feature = "cel-core")]
+            '&' if self.enable_cel_tokens && self.peekahead(1).1 == '&' => {
+                self.advance_col(2)?;
+                self.iter.next();
+                self.iter.next();
+                Token(TokenKind::Cel(CelTokenKind::And), Span {
+                    source: self.source.clone(),
+                    line: self.line,
+                    col,
+                    start: start_u32,
+                    end: start_u32.saturating_add(2),
+                })
+            }
+            // CEL logical OR operator (||)
+            #[cfg(feature = "cel-core")]
+            '|' if self.enable_cel_tokens && self.peekahead(1).1 == '|' => {
+                self.advance_col(2)?;
+                self.iter.next();
+                self.iter.next();
+                Token(TokenKind::Cel(CelTokenKind::Or), Span {
+                    source: self.source.clone(),
+                    line: self.line,
+                    col,
+                    start: start_u32,
+                    end: start_u32.saturating_add(2),
+                })
+            }
+            // Generic bin operators (when RBAC/CEL tokens not enabled or single & |)
             '&' | '|' => {
                 self.advance_col(1)?;
                 self.iter.next();
@@ -999,6 +1434,22 @@ impl<'source> Lexer<'source> {
                     end: usize_to_u32(self.peek().0)?,
                 })
             }
+            // CEL logical NOT (standalone `!`)
+            #[cfg(feature = "cel-core")]
+            '!' if self.enable_cel_tokens => {
+                self.advance_col(1)?;
+                self.iter.next();
+                Token(
+                    TokenKind::Cel(CelTokenKind::Not),
+                    Span {
+                        source: self.source.clone(),
+                        line: self.line,
+                        col,
+                        start: start_u32,
+                        end: start_u32.saturating_add(1),
+                    },
+                )
+            }
             #[cfg(feature = "azure-rbac")]
             // RBAC @ token for attribute references
             '@' if self.enable_rbac_tokens => {
@@ -1012,9 +1463,26 @@ impl<'source> Lexer<'source> {
                     end: start_u32.saturating_add(1),
                 })
             }
-            '"' => self.read_string()?,
+            '"' => {
+                #[cfg(feature = "cel-core")]
+                {
+                    if self.enable_cel_tokens {
+                        return self.read_string_cel('"', false);
+                    }
+                }
+                self.read_string()?
+            }
+            // CEL string literals: single- or double-quoted, optionally with
+            // an `r`/`R` (raw) or `b`/`B` (bytes) prefix, which are detected
+            // here because the prefix character is alphabetic.
+            #[cfg(feature = "cel-core")]
+            'b' | 'B' | 'r' | 'R' if self.enable_cel_tokens && self.is_cel_string_start() => {
+                self.read_prefixed_cel_string()?
+            }
             #[cfg(feature = "azure-rbac")]
             '\'' if self.allow_single_quoted_strings => self.read_single_quoted_string()?,
+            #[cfg(feature = "cel-core")]
+            '\'' if self.enable_cel_tokens => self.read_string_cel('\'', false)?,
             '`' => self.read_raw_string()?,
             '\x00' => Token(TokenKind::Eof, Span {
                 source: self.source.clone(),
@@ -1023,7 +1491,20 @@ impl<'source> Lexer<'source> {
                 start: start_u32,
                 end: start_u32,
             }),
-            _ if chr.is_ascii_digit() => self.read_number()?,
+            _ if chr.is_ascii_digit() => {
+                #[cfg(feature = "cel-core")]
+                {
+                    if self.enable_cel_tokens {
+                        self.read_number_cel()?
+                    } else {
+                        self.read_number()?
+                    }
+                }
+                #[cfg(not(feature = "cel-core"))]
+                {
+                    self.read_number()?
+                }
+            },
             _ if chr.is_ascii_alphabetic() || chr == '_' => {
                 let mut ident = self.read_ident()?;
                 if ident.1.text() == "set" && self.peek().1 == '(' {

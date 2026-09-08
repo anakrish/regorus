@@ -17,3 +17,6 @@ mod azure_policy;
 
 #[cfg(feature = "rvm")]
 mod rvm;
+
+#[cfg(feature = "cel-core")]
+mod cel;

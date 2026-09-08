@@ -148,9 +148,15 @@ pub mod languages {
     #[cfg(feature = "azure-rbac")]
     pub mod azure_rbac;
 
+    #[cfg(feature = "cel-core")]
+    pub mod cel;
+
     #[cfg(feature = "rvm")]
     pub mod rego;
 }
+
+#[cfg(feature = "cel-core")]
+pub mod cel;
 
 mod lexer;
 pub(crate) mod lookup;

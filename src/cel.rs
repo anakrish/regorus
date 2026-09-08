@@ -157,6 +157,56 @@ mod tests {
             .collect()
     }
 
+    /// Repeated evaluations with the same context object must return the
+    /// same result (slot resolution skipped), and switching to a different
+    /// context object must re-resolve (no stale slots).
+    #[test]
+    fn load_var_context_identity() {
+        let prog = compile_cel("x1 + 1").unwrap();
+        let obj1 = {
+            let mut o = crate::value::Object::new();
+            o.insert(Value::from("x1"), Value::from(41));
+            o
+        };
+        let ctx1 = Value::Object(Rc::new(obj1.clone()));
+        let ctx2 = ctx1.clone(); // same underlying object (Rc clone)
+        let obj3 = {
+            let mut o = crate::value::Object::new();
+            o.insert(Value::from("x1"), Value::from(99));
+            o
+        };
+        let ctx3 = Value::Object(Rc::new(obj3)); // different object, same key
+
+        let mut vm = RegoVM::new();
+        vm.load_program(prog.program.clone());
+        vm.set_strict_builtin_errors(false);
+        vm.set_input(Value::Null);
+
+        vm.set_context(ctx1.clone());
+        assert_eq!(
+            vm.execute_entry_point_at(prog.entry_point_pc).unwrap(),
+            Value::from(42)
+        );
+        // Same object again (skipped resolution) — same result.
+        vm.set_context(ctx2.clone());
+        assert_eq!(
+            vm.execute_entry_point_at(prog.entry_point_pc).unwrap(),
+            Value::from(42)
+        );
+        // Different object holding a different value — must re-resolve.
+        vm.set_context(ctx3.clone());
+        assert_eq!(
+            vm.execute_entry_point_at(prog.entry_point_pc).unwrap(),
+            Value::from(100)
+        );
+        // Back to the first object — re-resolve again.
+        vm.set_context(ctx1.clone());
+        assert_eq!(
+            vm.execute_entry_point_at(prog.entry_point_pc).unwrap(),
+            Value::from(42)
+        );
+    }
+
     /// `LoadVar` slot resolution: values come from the context, a missing
     /// variable resolves to `Undefined` (surfacing as a CEL runtime error),
     /// and repeated references share one slot.

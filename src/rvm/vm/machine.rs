@@ -10,8 +10,9 @@ use crate::utils::limits::{
     fallback_execution_timer_config, fallback_execution_timer_config_generation, monotonic_now,
     ExecutionTimer, ExecutionTimerConfig, LimitError,
 };
-use crate::value::Value;
+use crate::value::{Object, Value};
 use crate::CompiledPolicy;
+use crate::Rc;
 use alloc::collections::{btree_map::Entry, BTreeMap, VecDeque};
 use alloc::ffi::CString;
 #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
@@ -65,8 +66,14 @@ pub struct RegoVM {
 
     /// Resolved context-variable slots for `LoadVar` (slot = index into the
     /// program's `var_slots` table). Sized in `load_program`, filled once
-    /// per execution in `resolve_var_slots`.
+    /// per context object in `resolve_var_slots`.
     pub(super) var_slots: Vec<Value>,
+    /// Strong ref to the context object the `var_slots` were resolved from.
+    /// Holding it pins the object's allocation so it can never be
+    /// freed-and-reused, making `Rc::ptr_eq` with the current context object
+    /// a sound same-object proof (pointer equality implies identity, not a
+    /// recycled address).
+    pub(super) var_slots_ctx: Option<Rc<Object>>,
 
     /// Loop execution stack
     /// Note: Loops are either at the outermost level (rule body) or within the topmost comprehension.
@@ -238,6 +245,7 @@ impl RegoVM {
             input: Value::Null,
             context: Value::Undefined,
             var_slots: Vec::new(),
+            var_slots_ctx: None,
             loop_stack: Vec::new(),
             call_rule_stack: Vec::new(),
             register_stack: Vec::new(),
@@ -297,9 +305,10 @@ impl RegoVM {
         self.registers.clear();
         self.registers.resize(dispatch_size, Value::Undefined);
 
-        // Slot storage for `LoadVar`; resolved from the context once per
-        // execution (see `resolve_var_slots`).
+        // Slot storage for `LoadVar`; resolved lazily per context object
+        // (see `resolve_var_slots`).
         self.var_slots = vec![Value::Undefined; self.program.var_slots.len()];
+        self.var_slots_ctx = None;
 
         // Initialize rule cache
         self.rule_cache = vec![(false, Value::Undefined); program.rule_infos.len()];
@@ -356,11 +365,30 @@ impl RegoVM {
     }
 
     /// Resolve the program's context-variable slots from the evaluation
-    /// context: one lookup per distinct variable per execution, instead of
-    /// one per reference. Missing variables (and an unset/non-object
-    /// context) resolve to `Value::Undefined`, mirroring the lookup-miss
+    /// context. One lookup per distinct variable per *context object*, not
+    /// per reference or per execution: when the current context is the same
+    /// `Object` the slots were last resolved from (`Rc::ptr_eq`, sound because
+    /// `var_slots_ctx` pins the old allocation), resolution is skipped. A
+    /// non-object context always yields `Undefined` for every slot, so a
+    /// previously non-object context needs no re-resolution either. Missing
+    /// variables resolve to `Value::Undefined`, mirroring the lookup-miss
     /// behavior of the instruction-stream context lookups this replaces.
     pub(super) fn resolve_var_slots(&mut self) {
+        if self.program.var_slots.is_empty() {
+            return;
+        }
+        let current = if let Value::Object(ref obj) = self.context {
+            Some(obj)
+        } else {
+            None
+        };
+        match (current, self.var_slots_ctx.as_ref()) {
+            // Same object as the last resolution: slots are still valid.
+            (Some(cur), Some(saved)) if Rc::ptr_eq(cur, saved) => return,
+            // Both non-object: slots are (and stay) all `Undefined`.
+            (None, None) => return,
+            _ => {}
+        }
         let names = self.program.var_slots.clone();
         for (slot, name) in names.iter().enumerate() {
             let key = Value::from(name.as_str());
@@ -371,6 +399,13 @@ impl RegoVM {
                 *value = self.context[&key].clone();
             }
         }
+        // Pin the resolved-from object so its address can never be reused
+        // while this VM is alive (see `var_slots_ctx`).
+        self.var_slots_ctx = if let Value::Object(ref obj) = self.context {
+            Some(obj.clone())
+        } else {
+            None
+        };
     }
 
     /// Get the number of entry points available

@@ -37,6 +37,14 @@ use std::hint::black_box;
 /// shared context supplies every variable any of them references.
 const BENCH_EXPRESSIONS: &[(&str, &str)] = &[
     (
+        "var_load",
+        "x1",
+    ),
+    (
+        "var_add",
+        "x1 + x2",
+    ),
+    (
         "arithmetic",
         "x1 + x2 * 2 - x3 / x4 + 10 % 7",
     ),

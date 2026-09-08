@@ -183,6 +183,32 @@ impl Compiler {
     /// Emit a `cel.*` builtin call; the destination register holds the
     /// result (or `Undefined` for a CEL error).
     fn builtin(&mut self, name: &str, args: &[u8], span: &Span) -> Result<u8, CelError> {
+        // Fast path: 2-argument string builtins become `CelString`
+        // register-to-register instructions, bypassing the builtin-call
+        // machinery (identical semantics, including `Undefined` on
+        // non-string operands).
+        if args.len() == 2 {
+            use crate::rvm::instructions::CelStringOp;
+            let op = match name {
+                "cel.starts_with" => Some(CelStringOp::StartsWith),
+                "cel.contains" => Some(CelStringOp::Contains),
+                "cel.ends_with" => Some(CelStringOp::EndsWith),
+                _ => None,
+            };
+            if let (Some(op), Some(left), Some(right)) = (op, args.first(), args.get(1)) {
+                let dest = self.alloc()?;
+                self.emit(
+                    Instruction::CelString {
+                        dest,
+                        left: *left,
+                        right: *right,
+                        op,
+                    },
+                    span,
+                );
+                return Ok(dest);
+            }
+        }
         if args.len() > 8 {
             return Err(CelError::Compile(format!(
                 "call to `{name}` exceeds the 8-argument limit"

@@ -195,6 +195,26 @@ impl RegoVM {
                 instruction: alloc::format!("{instruction:?} requires the cel-core feature"),
                 pc: self.pc,
             }),
+            #[cfg(feature = "cel-core")]
+            CelString {
+                dest,
+                left,
+                right,
+                op,
+            } => {
+                let a = self.get_register(left)?;
+                let b = self.get_register(right)?;
+                // Non-string or `Undefined` operands yield `Undefined`,
+                // mirroring the `cel.*` builtin implementations.
+                let result = crate::builtins::cel::cel_string_op(op, a, b)?;
+                self.set_register(dest, result)?;
+                Ok(InstructionOutcome::Continue)
+            }
+            #[cfg(not(feature = "cel-core"))]
+            instruction @ CelString { .. } => Err(VmError::UnhandledInstruction {
+                instruction: alloc::format!("{instruction:?} requires the cel-core feature"),
+                pc: self.pc,
+            }),
             other => self.execute_comparison_instruction(program, other),
         }
     }

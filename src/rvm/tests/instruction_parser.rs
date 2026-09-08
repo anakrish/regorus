@@ -10,7 +10,7 @@
 )] // tests unwrap conversions and slice math for brevity
 
 use crate::rvm::instructions::{
-    CelBinaryOp, GuardMode, Instruction, LogicalBlockMode, LoopMode, PolicyOp,
+    CelBinaryOp, CelStringOp, GuardMode, Instruction, LogicalBlockMode, LoopMode, PolicyOp,
 };
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -87,6 +87,7 @@ pub fn parse_instruction(text: &str) -> Result<Instruction> {
             "ReturnUndefinedIfNotTrue" => parse_return_undefined_if_not_true(params_text),
             "CoalesceUndefinedToNull" => parse_coalesce_undefined_to_null(params_text),
             "CelBinary" => parse_cel_binary(params_text),
+            "CelString" => parse_cel_string(params_text),
             // Azure Policy condition operators
             "PolicyEquals" => parse_policy_condition(params_text, PolicyOp::Equals),
             "PolicyNotEquals" => parse_policy_condition(params_text, PolicyOp::NotEquals),
@@ -783,6 +784,31 @@ fn parse_cel_binary(params_text: &str) -> Result<Instruction> {
         other => bail!("Unknown CelBinary op: {other}"),
     };
     Ok(Instruction::CelBinary {
+        dest,
+        left,
+        right,
+        op,
+    })
+}
+
+/// Parser for the CEL fast-path string operator instruction.
+fn parse_cel_string(params_text: &str) -> Result<Instruction> {
+    let params = parse_params(params_text)?;
+    let dest: u8 = get_param_u16(&params, "dest")?.try_into().unwrap();
+    let left: u8 = get_param_u16(&params, "left")?.try_into().unwrap();
+    let right: u8 = get_param_u16(&params, "right")?.try_into().unwrap();
+    let op_text = params
+        .iter()
+        .find(|(key, _)| key == "op")
+        .map(|(_, v)| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing parameter: op"))?;
+    let op = match op_text {
+        "StartsWith" => CelStringOp::StartsWith,
+        "EndsWith" => CelStringOp::EndsWith,
+        "Contains" => CelStringOp::Contains,
+        other => bail!("Unknown CelString op: {other}"),
+    };
+    Ok(Instruction::CelString {
         dest,
         left,
         right,

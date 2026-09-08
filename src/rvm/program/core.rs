@@ -98,6 +98,10 @@ pub struct Program {
 impl Program {
     /// Current serialization format version.
     ///
+    /// v9: added the `CelString` instruction variant (appended at the end
+    /// of the instruction enum, so no postcard index shift) for the CEL
+    /// 2-argument string fast path.
+    ///
     /// v8: added the `var_slots` program field and the `LoadVar`
     /// instruction variant. `LoadVar` was appended to the end of the
     /// instruction enum (no index shift), but the new program field
@@ -108,7 +112,7 @@ impl Program {
     /// encodes enum variants by index, so the indices of every variant
     /// after the insertion point shifted — v6 program blobs must not be
     /// fully parsed by v7 code and fall back to `needs_recompilation`.
-    pub const SERIALIZATION_VERSION: u32 = 8;
+    pub const SERIALIZATION_VERSION: u32 = 9;
     /// Magic bytes to identify Regorus program files
     pub const MAGIC: [u8; 4] = *b"REGO";
     /// Maximum instructions supported (matches u16 jump targets)

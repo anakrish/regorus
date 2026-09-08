@@ -246,4 +246,73 @@ mod tests {
             .evaluate(ctx(&[]), Value::Null)
             .unwrap_err();
     }
+
+    /// The `CelString` fast path: 2-argument string builtins are emitted as
+    /// `CelString` instructions (no `BuiltinCall` params) and evaluate with
+    /// builtin-identical semantics, including errors on non-string operands.
+    #[test]
+    fn cel_string_fast_path() {
+        use crate::rvm::instructions::{CelStringOp, Instruction};
+
+        let prog =
+            compile_cel("s.startsWith(\"a\") && s.contains(\"b\") && s.endsWith(\"c\")").unwrap();
+        let mut starts = 0_usize;
+        let mut contains = 0_usize;
+        let mut ends = 0_usize;
+        for instruction in prog.program.instructions.iter() {
+            if let Instruction::CelString { op, .. } = *instruction {
+                match op {
+                    CelStringOp::StartsWith => starts += 1,
+                    CelStringOp::Contains => contains += 1,
+                    CelStringOp::EndsWith => ends += 1,
+                }
+            }
+        }
+        assert_eq!((starts, contains, ends), (1, 1, 1));
+        // The fast-pathed builtins leave no entries in the builtin info
+        // table (the remaining params are the `&&` conjunction calls).
+        let fast_pathed_in_table = prog.program.builtin_info_table.iter().any(|info| {
+            matches!(
+                info.name.as_str(),
+                "cel.starts_with" | "cel.contains" | "cel.ends_with"
+            )
+        });
+        assert!(!fast_pathed_in_table);
+
+        let abc = Value::from("abc");
+        assert_eq!(
+            compile_cel("s.startsWith(\"a\")")
+                .unwrap()
+                .evaluate(ctx(&[("s", abc.clone())]), Value::Null)
+                .unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            compile_cel("s.contains(\"b\")")
+                .unwrap()
+                .evaluate(ctx(&[("s", abc.clone())]), Value::Null)
+                .unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            compile_cel("s.endsWith(\"c\")")
+                .unwrap()
+                .evaluate(ctx(&[("s", abc.clone())]), Value::Null)
+                .unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            compile_cel("s.startsWith(\"z\")")
+                .unwrap()
+                .evaluate(ctx(&[("s", abc.clone())]), Value::Null)
+                .unwrap(),
+            Value::Bool(false)
+        );
+        // Non-string operand: same error behavior as the builtin path.
+        let non_string = compile_cel("s.startsWith(\"a\")")
+            .unwrap()
+            .evaluate(ctx(&[("s", Value::from(1))]), Value::Null);
+        let is_error = non_string.is_err();
+        assert!(is_error, "non-string operand must surface as a CEL error");
+    }
 }

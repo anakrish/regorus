@@ -37,6 +37,7 @@ mod strings;
 /// pure CEL binary operators with the same cores as the `cel.*` builtins,
 /// skipping the builtin-call machinery.
 pub(crate) use numbers::cel_binary_op;
+pub(crate) use strings::cel_string_op;
 
 /// Register all CEL builtins.
 pub fn register(m: &mut BuiltinsMap<&'static str, BuiltinFcn>) {

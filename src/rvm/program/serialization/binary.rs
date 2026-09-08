@@ -150,6 +150,12 @@ impl Program {
             ));
         }
 
+        // v8 and v9 share the same binary layout: v9 only appended the
+        // `CelString` instruction variant (no index shift, no new program
+        // fields), so v9 blobs parse with the v8 full-parse code and v8
+        // blobs (which never contain `CelString`) parse unchanged by v9
+        // code. Older versions fall back to a partial program that
+        // requires recompilation.
         match version {
             // v7 and earlier: v6 instruction blobs are incompatible with
             // the post-`CelBinary` variant indices and v7 blobs predate
@@ -162,7 +168,7 @@ impl Program {
                 program.rego_v0 = Self::legacy_rego_v0(data, version).unwrap_or(false);
                 Ok(DeserializationResult::Partial(program))
             }
-            8 => {
+            8..=9 => {
                 if data.len() < 29 {
                     return Err("Data too short for header".to_string());
                 }
@@ -321,6 +327,51 @@ mod tests {
         assert!(
             is_partial,
             "v6 blob must fall back to a partial program requiring recompilation"
+        );
+    }
+
+    /// A program containing the v9 `CelString` instruction must round-trip
+    /// through the binary format as a full parse (not a partial fallback).
+    #[test]
+    fn v9_cel_string_round_trip() {
+        use crate::rvm::instructions::{CelStringOp, Instruction};
+
+        let mut program = Program::new();
+        program.instructions.push(Instruction::CelString {
+            dest: 0,
+            left: 1,
+            right: 2,
+            op: CelStringOp::Contains,
+        });
+
+        let serialized = program.serialize_binary();
+        let is_ok = serialized.is_ok();
+        assert!(is_ok, "v9 program must serialize");
+        let Some(blob) = serialized.ok() else {
+            return;
+        };
+
+        // The v9 blob must fully parse (not fall back to partial);
+        // `CelString` round-trips through the shared v8/v9 layout.
+        let parsed = match Program::deserialize_binary(&blob) {
+            Ok(DeserializationResult::Complete(p)) => Some(p),
+            _ => None,
+        };
+        assert!(
+            parsed.is_some(),
+            "v9 blob must fully parse (not fall back to partial)"
+        );
+        let Some(parsed) = parsed else {
+            return;
+        };
+        let first = parsed.instructions.first();
+        let is_cel_string = matches!(
+            first,
+            Some(Instruction::CelString { op, .. }) if *op == CelStringOp::Contains
+        );
+        assert!(
+            is_cel_string,
+            "CelString instruction must survive the round trip"
         );
     }
 }

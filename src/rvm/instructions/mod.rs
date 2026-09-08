@@ -11,8 +11,8 @@ pub use params::{
     VirtualDataDocumentLookupParams,
 };
 pub use types::{
-    CelBinaryOp, ComprehensionMode, GuardMode, LiteralOrRegister, LogicalBlockMode, LoopMode,
-    PolicyOp,
+    CelBinaryOp, CelStringOp, ComprehensionMode, GuardMode, LiteralOrRegister, LogicalBlockMode,
+    LoopMode, PolicyOp,
 };
 
 use serde::{Deserialize, Serialize};
@@ -442,6 +442,17 @@ pub enum Instruction {
     LoadVar {
         dest: u8,
         var_slot: u16,
+    },
+
+    /// CEL fast-path 2-argument string operator (see `CelStringOp`):
+    /// evaluated directly register-to-register in the VM, bypassing the
+    /// builtin-call machinery. Appended at the end of the enum for the
+    /// same postcard-index reason as `LoadVar`.
+    CelString {
+        dest: u8,
+        left: u8,
+        right: u8,
+        op: CelStringOp,
     },
 }
 

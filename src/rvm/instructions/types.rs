@@ -216,3 +216,33 @@ impl CelBinaryOp {
         self.display_name()
     }
 }
+
+/// CEL 2-argument string operator stored inside `Instruction::CelString`.
+///
+/// Evaluated directly register-to-register in the VM, bypassing the
+/// builtin-call machinery. Semantics are identical to the `cel.*` builtins
+/// in `crate::builtins::cel::strings` (`cel-core` feature): non-string or
+/// `Undefined` operands yield `Undefined`; the result is a `Bool`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CelStringOp {
+    StartsWith,
+    EndsWith,
+    Contains,
+}
+
+impl CelStringOp {
+    /// Upper-case name for instruction display/listing output.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::StartsWith => "CEL_STARTS_WITH",
+            Self::EndsWith => "CEL_ENDS_WITH",
+            Self::Contains => "CEL_CONTAINS",
+        }
+    }
+
+    /// Compact name for instruction listings.
+    pub const fn compact_name(self) -> &'static str {
+        self.display_name()
+    }
+}

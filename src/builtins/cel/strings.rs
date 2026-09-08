@@ -81,6 +81,25 @@ fn starts_with(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Resul
     })
 }
 
+/// CEL 2-argument string operator evaluated directly by the RVM
+/// `CelString` fast-path instruction (mirrors `starts_with`/`ends_with`/
+/// `contains` above, including the `Undefined`-on-non-string result).
+pub fn cel_string_op(
+    op: crate::rvm::instructions::CelStringOp,
+    a: &Value,
+    b: &Value,
+) -> Result<Value> {
+    let (hay, needle) = match (as_str(a), as_str(b)) {
+        (Some(h), Some(n)) => (h, n),
+        _ => return Ok(fail()),
+    };
+    Ok(match op {
+        crate::rvm::instructions::CelStringOp::StartsWith => Value::Bool(hay.starts_with(needle)),
+        crate::rvm::instructions::CelStringOp::EndsWith => Value::Bool(hay.ends_with(needle)),
+        crate::rvm::instructions::CelStringOp::Contains => Value::Bool(hay.contains(needle)),
+    })
+}
+
 fn ends_with(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
     Ok(match two_strings(a) {
         Some((hay, needle)) => Value::Bool(hay.ends_with(needle)),

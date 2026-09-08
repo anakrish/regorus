@@ -81,6 +81,40 @@ fn size(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value
     })
 }
 
+/// CEL 1-argument operators evaluated directly by the RVM `CelUnary`
+/// fast-path instruction (mirrors `size`/`is_empty` above, including the
+/// `Undefined`-on-unsupported-operand result).
+pub fn cel_unary_op(op: crate::rvm::instructions::CelUnaryOp, a: &Value) -> Result<Value> {
+    use crate::rvm::instructions::CelUnaryOp;
+    match op {
+        CelUnaryOp::Size => match a {
+            Value::String(s) => Ok(Value::Number(to_int(s.chars().count() as u64))),
+            Value::Array(l) => Ok(Value::Number(to_int(l.len() as u64))),
+            Value::Set(s) => Ok(Value::Number(to_int(s.len() as u64))),
+            Value::Object(m) => Ok(Value::Number(to_int(m.len() as u64))),
+            _ => Ok(fail()),
+        },
+        CelUnaryOp::IsEmpty => match a {
+            Value::String(s) => Ok(Value::Bool(s.is_empty())),
+            Value::Array(l) => Ok(Value::Bool(l.is_empty())),
+            Value::Set(s) => Ok(Value::Bool(s.is_empty())),
+            Value::Object(m) => Ok(Value::Bool(m.is_empty())),
+            _ => Ok(fail()),
+        },
+    }
+}
+
+/// CEL `in` evaluated directly by the RVM `CelIn` fast-path instruction
+/// (mirrors `in_` above, including the `Undefined`-on-non-container result).
+pub fn cel_in_op(key: &Value, container: &Value) -> Result<Value> {
+    Ok(match container {
+        Value::Array(list) => Value::Bool(list.iter().any(|e| heterogeneous_eq(key, e))),
+        Value::Object(map) => Value::Bool(map.get(key).is_some()),
+        Value::Set(set) => Value::Bool(set.contains(key)),
+        _ => fail(),
+    })
+}
+
 /// `is_iterable(x)`: true for lists/maps/sets; the CEL error value for any
 /// other operand. Used to turn "macro/comprehension over a scalar" into a
 /// CEL error rather than a silent empty/false result.

@@ -11,8 +11,8 @@ pub use params::{
     VirtualDataDocumentLookupParams,
 };
 pub use types::{
-    CelBinaryOp, CelStringOp, ComprehensionMode, GuardMode, LiteralOrRegister, LogicalBlockMode,
-    LoopMode, PolicyOp,
+    CelBinaryOp, CelStringOp, CelUnaryOp, ComprehensionMode, GuardMode, LiteralOrRegister,
+    LogicalBlockMode, LoopMode, PolicyOp,
 };
 
 use serde::{Deserialize, Serialize};
@@ -453,6 +453,23 @@ pub enum Instruction {
         left: u8,
         right: u8,
         op: CelStringOp,
+    },
+
+    /// CEL fast-path 1-argument operator (see `CelUnaryOp`): evaluated
+    /// directly register-to-register in the VM (appended for the same
+    /// postcard-index reason as `LoadVar`).
+    CelUnary {
+        dest: u8,
+        src: u8,
+        op: CelUnaryOp,
+    },
+
+    /// CEL fast-path `in` operator: `key in container` over lists, maps,
+    /// and sets (appended for the same postcard-index reason as `LoadVar`).
+    CelIn {
+        dest: u8,
+        key: u8,
+        container: u8,
     },
 }
 

@@ -246,3 +246,31 @@ impl CelStringOp {
         self.display_name()
     }
 }
+
+/// CEL 1-argument operator stored inside `Instruction::CelUnary`.
+///
+/// Evaluated directly register-to-register in the VM, bypassing the
+/// builtin-call machinery. Semantics are identical to the `cel.*` builtins
+/// in `crate::builtins::cel` (`cel-core` feature); unsupported operands
+/// yield `Undefined`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CelUnaryOp {
+    Size,
+    IsEmpty,
+}
+
+impl CelUnaryOp {
+    /// Upper-case name for instruction display/listing output.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Size => "CEL_SIZE",
+            Self::IsEmpty => "CEL_IS_EMPTY",
+        }
+    }
+
+    /// Compact name for instruction listings.
+    pub const fn compact_name(self) -> &'static str {
+        self.display_name()
+    }
+}

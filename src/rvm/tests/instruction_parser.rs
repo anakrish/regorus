@@ -10,7 +10,8 @@
 )] // tests unwrap conversions and slice math for brevity
 
 use crate::rvm::instructions::{
-    CelBinaryOp, CelStringOp, GuardMode, Instruction, LogicalBlockMode, LoopMode, PolicyOp,
+    CelBinaryOp, CelStringOp, CelUnaryOp, GuardMode, Instruction, LogicalBlockMode, LoopMode,
+    PolicyOp,
 };
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -88,6 +89,8 @@ pub fn parse_instruction(text: &str) -> Result<Instruction> {
             "CoalesceUndefinedToNull" => parse_coalesce_undefined_to_null(params_text),
             "CelBinary" => parse_cel_binary(params_text),
             "CelString" => parse_cel_string(params_text),
+            "CelUnary" => parse_cel_unary(params_text),
+            "CelIn" => parse_cel_in(params_text),
             // Azure Policy condition operators
             "PolicyEquals" => parse_policy_condition(params_text, PolicyOp::Equals),
             "PolicyNotEquals" => parse_policy_condition(params_text, PolicyOp::NotEquals),
@@ -813,6 +816,37 @@ fn parse_cel_string(params_text: &str) -> Result<Instruction> {
         left,
         right,
         op,
+    })
+}
+
+/// Parser for the CEL fast-path unary operator instruction.
+fn parse_cel_unary(params_text: &str) -> Result<Instruction> {
+    let params = parse_params(params_text)?;
+    let dest: u8 = get_param_u16(&params, "dest")?.try_into().unwrap();
+    let src: u8 = get_param_u16(&params, "src")?.try_into().unwrap();
+    let op_text = params
+        .iter()
+        .find(|(key, _)| key == "op")
+        .map(|(_, v)| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing parameter: op"))?;
+    let op = match op_text {
+        "Size" => CelUnaryOp::Size,
+        "IsEmpty" => CelUnaryOp::IsEmpty,
+        other => bail!("Unknown CelUnary op: {other}"),
+    };
+    Ok(Instruction::CelUnary { dest, src, op })
+}
+
+/// Parser for the CEL fast-path `in` instruction.
+fn parse_cel_in(params_text: &str) -> Result<Instruction> {
+    let params = parse_params(params_text)?;
+    let dest: u8 = get_param_u16(&params, "dest")?.try_into().unwrap();
+    let key: u8 = get_param_u16(&params, "key")?.try_into().unwrap();
+    let container: u8 = get_param_u16(&params, "container")?.try_into().unwrap();
+    Ok(Instruction::CelIn {
+        dest,
+        key,
+        container,
     })
 }
 

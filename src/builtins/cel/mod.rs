@@ -33,6 +33,7 @@ mod convert;
 mod numbers;
 mod strings;
 
+pub(crate) use collections::{cel_in_op, cel_unary_op};
 /// VM fast path for the `Instruction::CelBinary` opcode: evaluates the 11
 /// pure CEL binary operators with the same cores as the `cel.*` builtins,
 /// skipping the builtin-call machinery.

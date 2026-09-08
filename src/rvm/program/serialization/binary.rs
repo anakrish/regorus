@@ -150,11 +150,12 @@ impl Program {
             ));
         }
 
-        // v8 and v9 share the same binary layout: v9 only appended the
-        // `CelString` instruction variant (no index shift, no new program
-        // fields), so v9 blobs parse with the v8 full-parse code and v8
-        // blobs (which never contain `CelString`) parse unchanged by v9
-        // code. Older versions fall back to a partial program that
+        // v8..=v10 share the same binary layout: v9 appended the
+        // `CelString` instruction variant and v10 appended `CelUnary` and
+        // `CelIn` (no index shift, no new program fields), so v10 blobs
+        // parse with the v8 full-parse code and older blobs (which never
+        // contain the newer variants) parse unchanged by newer code.
+        // Versions v7 and earlier fall back to a partial program that
         // requires recompilation.
         match version {
             // v7 and earlier: v6 instruction blobs are incompatible with
@@ -168,7 +169,7 @@ impl Program {
                 program.rego_v0 = Self::legacy_rego_v0(data, version).unwrap_or(false);
                 Ok(DeserializationResult::Partial(program))
             }
-            8..=9 => {
+            8..=10 => {
                 if data.len() < 29 {
                     return Err("Data too short for header".to_string());
                 }
@@ -330,11 +331,13 @@ mod tests {
         );
     }
 
-    /// A program containing the v9 `CelString` instruction must round-trip
-    /// through the binary format as a full parse (not a partial fallback).
+    /// A program containing the `CelString`, `CelUnary`, and `CelIn`
+    /// instructions must round-trip through the binary format as a full
+    /// parse (not a partial fallback); all three variants share the v8+
+    /// layout.
     #[test]
     fn v9_cel_string_round_trip() {
-        use crate::rvm::instructions::{CelStringOp, Instruction};
+        use crate::rvm::instructions::{CelStringOp, CelUnaryOp, Instruction};
 
         let mut program = Program::new();
         program.instructions.push(Instruction::CelString {
@@ -342,6 +345,16 @@ mod tests {
             left: 1,
             right: 2,
             op: CelStringOp::Contains,
+        });
+        program.instructions.push(Instruction::CelUnary {
+            dest: 0,
+            src: 1,
+            op: CelUnaryOp::Size,
+        });
+        program.instructions.push(Instruction::CelIn {
+            dest: 0,
+            key: 1,
+            container: 2,
         });
 
         let serialized = program.serialize_binary();
@@ -365,13 +378,18 @@ mod tests {
             return;
         };
         let first = parsed.instructions.first();
+        let second = parsed.instructions.get(1);
+        let third = parsed.instructions.get(2);
         let is_cel_string = matches!(
             first,
             Some(Instruction::CelString { op, .. }) if *op == CelStringOp::Contains
         );
+        let is_cel_unary =
+            matches!(second, Some(Instruction::CelUnary { op, .. }) if *op == CelUnaryOp::Size);
+        let is_cel_in = matches!(third, Some(Instruction::CelIn { .. }));
         assert!(
-            is_cel_string,
-            "CelString instruction must survive the round trip"
+            is_cel_string && is_cel_unary && is_cel_in,
+            "fast-path instructions must survive the round trip"
         );
     }
 }

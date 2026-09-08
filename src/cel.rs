@@ -315,4 +315,86 @@ mod tests {
         let is_error = non_string.is_err();
         assert!(is_error, "non-string operand must surface as a CEL error");
     }
+
+    /// The `CelUnary`/`CelIn` fast paths: `size`/`isEmpty`/`in` are emitted
+    /// as dedicated instructions and evaluate with builtin-identical
+    /// semantics.
+    #[test]
+    fn cel_unary_in_fast_path() {
+        use crate::rvm::instructions::{CelUnaryOp, Instruction};
+
+        let prog = compile_cel("s.size() > 0 && !s.isEmpty() && \"k\" in m").unwrap();
+        let mut unaries = alloc::vec::Vec::new();
+        let mut ins = 0_usize;
+        for instruction in prog.program.instructions.iter() {
+            if let Instruction::CelUnary { op, .. } = *instruction {
+                unaries.push(op);
+            } else if matches!(instruction, Instruction::CelIn { .. }) {
+                ins += 1;
+            }
+        }
+        assert_eq!(unaries, alloc::vec![CelUnaryOp::Size, CelUnaryOp::IsEmpty]);
+        assert_eq!(ins, 1);
+
+        let abc = Value::from("abc");
+        let m = Value::Object(Rc::new({
+            let mut o = crate::value::Object::new();
+            o.insert(Value::from("k"), Value::from(1));
+            o
+        }));
+        let full = ctx(&[("s", abc.clone()), ("m", m.clone())]);
+        assert_eq!(
+            compile_cel("s.size()")
+                .unwrap()
+                .evaluate(full.clone(), Value::Null)
+                .unwrap(),
+            Value::from(3)
+        );
+        assert_eq!(
+            compile_cel("s.isEmpty()")
+                .unwrap()
+                .evaluate(full.clone(), Value::Null)
+                .unwrap(),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            compile_cel("\"k\" in m")
+                .unwrap()
+                .evaluate(full.clone(), Value::Null)
+                .unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            compile_cel("\"z\" in m")
+                .unwrap()
+                .evaluate(full.clone(), Value::Null)
+                .unwrap(),
+            Value::Bool(false)
+        );
+        // `in` over a list: element membership.
+        assert_eq!(
+            compile_cel("\"b\" in [\"a\", \"b\"]")
+                .unwrap()
+                .evaluate(ctx(&[]), Value::Null)
+                .unwrap(),
+            Value::Bool(true)
+        );
+        // Unsupported operands: same error behavior as the builtin path.
+        let non_container = compile_cel("\"k\" in 1")
+            .unwrap()
+            .evaluate(ctx(&[]), Value::Null);
+        let is_error = non_container.is_err();
+        assert!(
+            is_error,
+            "non-container operand must surface as a CEL error"
+        );
+        let bad_size = compile_cel("s.size()")
+            .unwrap()
+            .evaluate(ctx(&[("s", Value::from(1))]), Value::Null);
+        let is_error = bad_size.is_err();
+        assert!(
+            is_error,
+            "size on a non-string/list/map/set must surface as a CEL error"
+        );
+    }
 }

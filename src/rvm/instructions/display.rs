@@ -326,6 +326,20 @@ impl core::fmt::Display for Instruction {
                 format!("{} R({}) R({}) R({})", op.display_name(), dest, left, right)
             }
 
+            // CEL fast-path unary operator
+            Instruction::CelUnary { dest, src, op } => {
+                format!("{} R({}) R({})", op.display_name(), dest, src)
+            }
+
+            // CEL fast-path `in` operator
+            Instruction::CelIn {
+                dest,
+                key,
+                container,
+            } => {
+                format!("CEL_IN R({}) R({}) R({})", dest, key, container)
+            }
+
             // AllOf / AnyOf structured instructions
             Instruction::LogicalBlockStart {
                 mode,

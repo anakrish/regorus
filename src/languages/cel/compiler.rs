@@ -188,7 +188,22 @@ impl Compiler {
         // machinery (identical semantics, including `Undefined` on
         // non-string operands).
         if args.len() == 2 {
-            use crate::rvm::instructions::CelStringOp;
+            use crate::rvm::instructions::{CelStringOp, Instruction as Ins};
+            if name == "cel.in" {
+                // `x in y`: membership over lists/maps/sets.
+                if let (Some(key), Some(container)) = (args.first(), args.get(1)) {
+                    let dest = self.alloc()?;
+                    self.emit(
+                        Ins::CelIn {
+                            dest,
+                            key: *key,
+                            container: *container,
+                        },
+                        span,
+                    );
+                    return Ok(dest);
+                }
+            }
             let op = match name {
                 "cel.starts_with" => Some(CelStringOp::StartsWith),
                 "cel.contains" => Some(CelStringOp::Contains),
@@ -198,10 +213,31 @@ impl Compiler {
             if let (Some(op), Some(left), Some(right)) = (op, args.first(), args.get(1)) {
                 let dest = self.alloc()?;
                 self.emit(
-                    Instruction::CelString {
+                    Ins::CelString {
                         dest,
                         left: *left,
                         right: *right,
+                        op,
+                    },
+                    span,
+                );
+                return Ok(dest);
+            }
+        }
+        // Fast path: 1-argument builtins become `CelUnary` instructions.
+        if args.len() == 1 {
+            use crate::rvm::instructions::{CelUnaryOp, Instruction as Ins};
+            let op = match name {
+                "cel.size" => Some(CelUnaryOp::Size),
+                "cel.isEmpty" => Some(CelUnaryOp::IsEmpty),
+                _ => None,
+            };
+            if let (Some(op), Some(src)) = (op, args.first()) {
+                let dest = self.alloc()?;
+                self.emit(
+                    Ins::CelUnary {
+                        dest,
+                        src: *src,
                         op,
                     },
                     span,

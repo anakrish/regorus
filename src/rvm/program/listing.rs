@@ -927,7 +927,9 @@ fn format_instruction_readable(
         | instruction @ Instruction::AnyOfNext { .. }
         | instruction @ Instruction::LogicalBlockEnd { .. }
         | instruction @ Instruction::CelBinary { .. }
-        | instruction @ Instruction::CelString { .. } => {
+        | instruction @ Instruction::CelString { .. }
+        | instruction @ Instruction::CelUnary { .. }
+        | instruction @ Instruction::CelIn { .. } => {
             format!("{}{}", indent, instruction)
         }
     }
@@ -1071,6 +1073,10 @@ const fn get_instruction_name(instruction: &Instruction) -> &'static str {
         Instruction::CelBinary { op, .. } => op.compact_name(),
         // CEL fast-path string operator
         Instruction::CelString { op, .. } => op.compact_name(),
+        // CEL fast-path unary operator
+        Instruction::CelUnary { op, .. } => op.compact_name(),
+        // CEL fast-path `in` operator
+        Instruction::CelIn { .. } => "CEL_IN",
         // AllOf / AnyOf
         Instruction::LogicalBlockStart { mode, .. } => match mode {
             crate::rvm::instructions::LogicalBlockMode::AllOf => "ALL_OF_START",

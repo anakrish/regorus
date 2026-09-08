@@ -213,6 +213,13 @@ impl Compiler {
         Ok(dest)
     }
 
+    /// Load the VM input value (bound to CEL's conventional `input` variable).
+    fn load_input(&mut self, span: &Span) -> Result<u8, CelError> {
+        let dest = self.alloc()?;
+        self.emit(Instruction::LoadInput { dest }, span);
+        Ok(dest)
+    }
+
     /// Chained index: a root register plus literal and/or register keys.
     /// Lenient: a missing key yields `Undefined` (the CEL error value).
     fn chained_index(
@@ -504,9 +511,13 @@ impl Compiler {
             },
             CelExpr::Ident(name, span) => {
                 // Loop variables (comprehensions/quantifiers) resolve to the
-                // register bound for them; anything else is a context lookup.
+                // register bound for them; `input` loads the VM input value;
+                // anything else is a context lookup.
                 if let Some((_, reg)) = self.var_bindings.iter().rev().find(|(n, _)| n == name) {
                     return Ok(*reg);
+                }
+                if name == "input" {
+                    return self.load_input(span);
                 }
                 let ctx = self.load_context(span)?;
                 let idx = u16::try_from(self.program.add_literal_typed(Value::from(name.as_str())))

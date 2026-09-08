@@ -9,14 +9,15 @@
 //! # Example
 //!
 //! ```
-//! use regorus::cel::{compile_cel, CelProgram};
+//! use regorus::cel::compile_cel;
 //! use regorus::Value;
+//! use std::collections::HashMap;
 //!
-//! let program: CelProgram = compile_cel("a + b * 2").unwrap();
-//! let mut context = regorus::Map::new();
-//! context.insert("a".into(), Value::Number(1.into()));
-//! context.insert("b".into(), Value::Number(10.into()));
-//! assert_eq!(program.evaluate_json(context, Value::Null).unwrap(), 21);
+//! let program = compile_cel("a + b * 2").unwrap();
+//! let mut context: HashMap<String, Value> = HashMap::new();
+//! context.insert("a".to_string(), Value::from(1));
+//! context.insert("b".to_string(), Value::from(10));
+//! assert_eq!(program.evaluate(context, Value::Null).unwrap(), Value::from(21));
 //! ```
 
 #![allow(clippy::indexing_slicing)]
@@ -24,6 +25,7 @@
 
 use crate::languages::cel::ast::CelExpr;
 use crate::languages::cel::error::CelError;
+use crate::number::Number;
 use crate::rvm::program::Program;
 use crate::rvm::vm::RegoVM;
 use crate::{Map, Rc, Source, Value};
@@ -99,4 +101,39 @@ pub fn compile_cel(expression: &str) -> Result<CelProgram, CelError> {
         program: Rc::new(program),
         source_text: expression.to_string(),
     })
+}
+
+/// Recursively normalize unsigned 64-bit numbers that fit in `i64` to signed
+/// [`Number::Int`], descending into arrays and objects.
+///
+/// JSON/YAML integer values are 64-bit signed by convention, but `serde`
+/// surfaces non-negative integers as unsigned, so a file-loaded value like
+/// `1` arrives as `uint`. CEL's default numeric type is `int`, and mixing
+/// `int` and `uint` operands is a CEL type error (`1 + 1u`). Applying this to
+/// values loaded from external data makes them behave as the `int` literals a
+/// user would expect. Values that already fit `int` (or exceed it) and all
+/// non-numeric values are left unchanged.
+pub fn normalize_numbers(v: Value) -> Value {
+    match v {
+        // Convert unsigned integers that fit in `i64` to signed `int`; larger
+        // unsigned values keep their type.
+        Value::Number(Number::UInt(u)) => i64::try_from(u)
+            .map(Number::Int)
+            .map_or(Value::Number(Number::UInt(u)), Value::Number),
+        Value::Array(arr) => {
+            let items: alloc::vec::Vec<Value> = arr
+                .iter()
+                .map(|item| normalize_numbers(item.clone()))
+                .collect();
+            Value::from(items)
+        }
+        Value::Object(obj) => {
+            let mut out = crate::value::Object::new();
+            for (k, val) in obj.iter() {
+                out.insert(normalize_numbers(k.clone()), normalize_numbers(val.clone()));
+            }
+            Value::Object(Rc::new(out))
+        }
+        other => other,
+    }
 }

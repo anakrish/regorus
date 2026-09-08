@@ -208,6 +208,81 @@ fn rego_ast(file: String) -> Result<()> {
     }
 }
 
+/// Merge a JSON/YAML object into the CEL variable context.
+///
+/// Each top-level key becomes a CEL variable name and its value the variable's
+/// value. Non-object data is rejected since a CEL context is a set of named
+/// variables.
+#[cfg(feature = "cel")]
+fn merge_cel_context(
+    context: &mut std::collections::HashMap<String, regorus::Value>,
+    value: regorus::Value,
+) -> Result<()> {
+    // JSON/YAML integers arrive as unsigned; normalize to CEL's default `int`
+    // so that e.g. `a + 1` (int) composes with a file-loaded `a`.
+    let value = regorus::cel::normalize_numbers(value);
+    let regorus::Value::Object(obj) = value else {
+        bail!("CEL context data must be a JSON/YAML object of variables");
+    };
+
+    for (key, val) in obj.iter() {
+        // JSON object keys are strings; fall back to Display for others.
+        let name = match key {
+            regorus::Value::String(s) => s.to_string(),
+            other => other.to_string(),
+        };
+        context.insert(name, val.clone());
+    }
+
+    Ok(())
+}
+
+/// Evaluate a CEL expression against optional context variables and input.
+#[cfg(feature = "cel")]
+fn cel_eval(expression: String, data: &[String], input: Option<String>) -> Result<()> {
+    use regorus::cel::compile_cel;
+
+    // Compile the CEL expression to RVM bytecode.
+    let program = compile_cel(&expression).map_err(|e| anyhow!("CEL compile error: {e}"))?;
+
+    // Build the variable context from the given data files.
+    let mut context: std::collections::HashMap<String, regorus::Value> =
+        std::collections::HashMap::new();
+    for file in data {
+        let value = if file.ends_with(".json") {
+            read_value_from_json_file(file)?
+        } else if file.ends_with(".yaml") {
+            read_value_from_yaml_file(file)?
+        } else {
+            bail!("Unsupported data file `{file}`. Must be json or yaml.");
+        };
+        merge_cel_context(&mut context, value)?;
+    }
+
+    // Read the input value (defaults to `null`).
+    let input_value = match input {
+        Some(file) => {
+            let v = if file.ends_with(".json") {
+                read_value_from_json_file(&file)?
+            } else if file.ends_with(".yaml") {
+                read_value_from_yaml_file(&file)?
+            } else {
+                bail!("Unsupported input file `{file}`. Must be json or yaml.");
+            };
+            regorus::cel::normalize_numbers(v)
+        }
+        None => regorus::Value::Null,
+    };
+
+    let result = program
+        .evaluate(context, input_value)
+        .map_err(|e| anyhow!("CEL runtime error: {e}"))?;
+
+    println!("{}", serde_json::to_string_pretty(&result)?);
+
+    Ok(())
+}
+
 #[derive(clap::Subcommand)]
 enum RegorusCommand {
     /// Parse a Rego policy and dump AST.
@@ -269,6 +344,22 @@ enum RegorusCommand {
         /// Turn on Rego language v0.
         #[arg(long)]
         v0: bool,
+    },
+
+    /// Evaluate a CEL (Common Expression Language) expression.
+    #[cfg(feature = "cel")]
+    CelEval {
+        /// The CEL expression to evaluate.
+        expression: String,
+
+        /// Context/data files (json or yaml). Each top-level key becomes a
+        /// CEL variable.
+        #[arg(long, short, value_name = "data.json|data.yaml")]
+        data: Vec<String>,
+
+        /// Input value file (json or yaml). Defaults to `null`.
+        #[arg(long, short, value_name = "input.json|input.yaml")]
+        input: Option<String>,
     },
 
     /// Evaluate an Azure Policy definition against a resource.
@@ -345,6 +436,12 @@ fn main() -> Result<()> {
         RegorusCommand::Lex { file, verbose } => rego_lex(file, verbose),
         RegorusCommand::Parse { file, v0 } => rego_parse(file, v0),
         RegorusCommand::Ast { file } => rego_ast(file),
+        #[cfg(feature = "cel")]
+        RegorusCommand::CelEval {
+            expression,
+            data,
+            input,
+        } => cel_eval(expression, &data, input),
         #[cfg(feature = "azure_policy")]
         RegorusCommand::AzurePolicyEval {
             policy_definition,

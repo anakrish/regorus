@@ -4,7 +4,7 @@
 //! CEL smoke tests: literals, operators, numbers, control flow,
 //! collections, comprehensions, macros, and builtin functions.
 
-use regorus::cel::compile_cel;
+use regorus::cel::{compile_cel, normalize_numbers};
 use regorus::{Rc, Value};
 use std::collections::HashMap;
 
@@ -52,6 +52,14 @@ fn with_ctx(expr: &str, ctx: &Ctx) -> Value {
     let prog =
         compile_cel(expr).unwrap_or_else(|e| panic!("parse/compile failed for `{expr}`: {e}"));
     prog.evaluate(ctx.clone(), Value::Null)
+        .unwrap_or_else(|e| panic!("runtime error for `{expr}`: {e}"))
+}
+
+/// Evaluate with an empty context and a non-null `input` value.
+fn with_input(expr: &str, input: &Value) -> Value {
+    let prog =
+        compile_cel(expr).unwrap_or_else(|e| panic!("parse/compile failed for `{expr}`: {e}"));
+    prog.evaluate(Ctx::new(), input.clone())
         .unwrap_or_else(|e| panic!("runtime error for `{expr}`: {e}"))
 }
 
@@ -367,4 +375,68 @@ fn nan_and_equality() {
     assert_eq!(ok("1.0 == 1.0"), Value::from(true));
     assert_eq!(ok("double(\"inf\") > 1e300"), Value::from(true));
     assert_eq!(ok("1.0 / 0.0"), Value::from(f64::INFINITY));
+}
+
+#[test]
+fn input_binding() {
+    // `input` is bound to the VM input value (not a context variable).
+    let input = obj(&[("x", 5), ("y", 7)]);
+    assert_eq!(with_input("input.x + input.y", &input), Value::from(12));
+    assert_eq!(with_input("size(input)", &input), Value::from(2));
+    assert_eq!(with_input("has(input.z) ? 1 : 2", &input), Value::from(2));
+    // List input with macros and indexing.
+    let arr = list(&[1, 2, 3]);
+    assert_eq!(
+        with_input("input.map(v, v * 10)", &arr),
+        list(&[10, 20, 30])
+    );
+    assert_eq!(with_input("input[0] + input[2]", &arr), Value::from(4));
+    assert_eq!(with_input("input.all(v, v > 0)", &arr), Value::from(true));
+}
+
+#[test]
+fn test_normalize_numbers() {
+    // A `type()` probe: heterogeneous equality can't tell int from uint.
+    fn type_of(v: Value) -> Value {
+        let prog = compile_cel("type(x)").unwrap();
+        let mut m: HashMap<String, Value> = HashMap::new();
+        m.insert("x".to_string(), v);
+        prog.evaluate(m, Value::Null).unwrap()
+    }
+
+    // Unsigned ints that fit in i64 become `int`.
+    assert_eq!(
+        type_of(normalize_numbers(Value::from(1u64))),
+        Value::from("int")
+    );
+    // Unsigned ints beyond i64::MAX stay `uint`.
+    assert_eq!(
+        type_of(normalize_numbers(Value::from(u64::MAX))),
+        Value::from("uint")
+    );
+    // Already-signed ints are untouched; non-numbers are untouched.
+    assert_eq!(
+        type_of(normalize_numbers(Value::from(-5))),
+        Value::from("int")
+    );
+    assert_eq!(normalize_numbers(Value::from("s")), Value::from("s"));
+
+    // Nested arrays/objects are normalized recursively (from JSON, where
+    // non-negative integers arrive as unsigned).
+    let v = Value::from_json_str(r#"{"m": {"x": 42}, "arr": [1, 2]}"#).unwrap();
+    let norm = normalize_numbers(v);
+    let prog = compile_cel("m.x + 1 == 43 && arr[0] + 1 == 2").unwrap();
+    let m: Ctx = norm
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, val)| {
+            let name = match k {
+                Value::String(s) => s.to_string(),
+                other => other.to_string(),
+            };
+            (name, val.clone())
+        })
+        .collect();
+    assert_eq!(prog.evaluate(m, Value::Null).unwrap(), Value::from(true));
 }

@@ -707,15 +707,16 @@ impl<'source> Lexer<'source> {
         let (line, col) = (self.line, self.col);
         self.iter.next(); // opening quote
         self.advance_col(1)?;
-        let (start, _) = self.peek();
 
-        // Triple-quoted literals may span newlines.
+        // Triple-quoted literals may span newlines. `start` is captured
+        // *after* the extra delimiters so the span covers content only.
         let triple = self.peek().1 == quote && self.peekahead(1).1 == quote;
         if triple {
             self.iter.next();
             self.iter.next();
             self.advance_col(2)?;
         }
+        let (start, _) = self.peek();
 
         loop {
             let (offset, ch) = self.peek();
@@ -807,7 +808,10 @@ impl<'source> Lexer<'source> {
                     }
                 }
                 _ => {
-                    if !triple && !raw && !('\u{0020}'..='\u{10FFFF}').contains(&ch) {
+                    // CEL allows raw control characters unescaped in string
+                    // literals, except NUL (a source sentinel) and LF/CR
+                    // (line structure).
+                    if !triple && !raw && matches!(ch, '\u{0000}' | '\n' | '\r') {
                         return Err(self.source.error(
                             line,
                             cursor_col,

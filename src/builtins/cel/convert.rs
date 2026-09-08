@@ -26,6 +26,14 @@ pub fn register(m: &mut BuiltinsMap<&'static str, BuiltinFcn>) {
     m.insert("cel.ip", (ip, 1));
     m.insert("cel.ip_address", (ip_address, 1));
     m.insert("cel.email", (email, 1));
+    m.insert("cel.dyn", (dyn_, 1));
+}
+
+/// `dyn(x)`: the identity cast to the dynamic type. With no static type
+/// system in v1, `dynamic` values are indistinguishable from plain values,
+/// so this is a no-op (the cast never fails).
+fn dyn_(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
+    Ok(a[0].clone())
 }
 
 fn fail() -> Value {
@@ -62,7 +70,9 @@ fn int_(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value
             .unwrap_or(fail()),
         Value::Number(Number::Float(f)) => {
             let f = *f;
-            if f.is_nan() || f.is_infinite() || f < i64::MIN as f64 || f >= i64::MAX as f64 + 1.0 {
+            // The boundary doubles (±2^63) are out of range per the
+            // conformance corpus: `int(±9223372036854775808.0)` is an error.
+            if f.is_nan() || f.is_infinite() || f <= i64::MIN as f64 || f >= i64::MAX as f64 {
                 fail()
             } else {
                 Value::Number(Number::from(f as i64))
@@ -150,8 +160,8 @@ fn bool_(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Valu
     Ok(match &a[0] {
         Value::Bool(b) => Value::Bool(*b),
         Value::String(s) => match s.as_ref() {
-            "true" => Value::Bool(true),
-            "false" => Value::Bool(false),
+            "true" | "True" | "TRUE" | "t" | "1" => Value::Bool(true),
+            "false" | "False" | "FALSE" | "f" | "0" => Value::Bool(false),
             _ => fail(),
         },
         _ => fail(),

@@ -30,6 +30,15 @@ pub fn register(m: &mut BuiltinsMap<&'static str, BuiltinFcn>) {
     m.insert("cel.list_create", (list_create, 0));
     m.insert("cel.map_create", (map_create, 0));
     m.insert("cel.entry", (entry, 3));
+    m.insert("cel.index_op", (index_op, 2));
+    m.insert("cel.all_fold", (all_fold, 2));
+    m.insert("cel.all_finish", (all_finish, 1));
+    m.insert("cel.exists_fold", (exists_fold, 2));
+    m.insert("cel.exists_finish", (exists_finish, 1));
+    m.insert("cel.exists_one_fold", (exists_one_fold, 2));
+    m.insert("cel.exists_one_finish", (exists_one_finish, 1));
+    m.insert("cel.filter_fold", (filter_fold, 2));
+    m.insert("cel.filter_finish", (filter_finish, 2));
 }
 
 fn fail() -> Value {
@@ -246,7 +255,13 @@ fn map_create(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result
     let mut out = Object::new();
     for pair in a.as_chunks::<2>().0 {
         let (k, v) = (&pair[0], &pair[1]);
-        if out.get(k).is_some() {
+        // CEL map keys: `int`, `uint`, `bool`, or `string` only.
+        let key_ok = match k {
+            Value::Bool(_) | Value::String(_) => true,
+            Value::Number(n) => matches!(n, Number::Int(_) | Number::UInt(_)),
+            _ => false,
+        };
+        if !key_ok || out.get(k).is_some() {
             return Ok(fail());
         }
         out.insert(k.clone(), v.clone());
@@ -261,4 +276,134 @@ fn as_nonneg_int(v: &Value) -> Option<u64> {
         Some(NumClass::UInt) => as_u64(v),
         _ => None,
     }
+}
+
+// ── indexing and macro-fold states (compiler-internal) ──────────────────
+
+/// `m[k]` / `l[i]` — CEL indexing with the spec's key-type rules: map keys
+/// must be `int`, `uint`, `bool`, or `string` (`null` and `double` keys are
+/// an error); list indices must be non-negative `int`/`uint`.
+fn index_op(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
+    Ok(match &a[0] {
+        Value::Object(map) => match &a[1] {
+            // A double key is accepted only as an integral value, looked
+            // up under its `int` then `uint` form (`{3u: 3.0}[3.0]` ->
+            // `3.0`); any other `double` or `null` key is an error.
+            Value::Number(Number::Float(f)) if f.is_finite() && f.fract() == 0.0 => {
+                match (*f >= i64::MIN as f64 && *f < i64::MAX as f64).then_some(*f as i64) {
+                    Some(i) => match map.get(&Value::Number(Number::from(i))) {
+                        Some(v) => v.clone(),
+                        None => match u64::try_from(i) {
+                            Ok(u) => match map.get(&Value::Number(Number::UInt(u))) {
+                                Some(v) => v.clone(),
+                                None => fail(),
+                            },
+                            Err(_) => fail(),
+                        },
+                    },
+                    None => fail(),
+                }
+            }
+            Value::Null | Value::Number(Number::Float(_)) => fail(),
+            k => match map.get(k) {
+                Some(v) => v.clone(),
+                None => fail(),
+            },
+        },
+        Value::Array(list) => {
+            // List indices: non-negative `int`/`uint`; an integral `double`
+            // is accepted as well (`[7, 8, 9][0.0]` -> `7`).
+            let idx: Option<usize> = match &a[1] {
+                Value::Number(Number::Int(i)) => usize::try_from(*i).ok(),
+                Value::Number(Number::UInt(u)) => usize::try_from(*u).ok(),
+                Value::Number(Number::Float(f)) if f.is_finite() && f.fract() == 0.0 => {
+                    usize::try_from(*f as i64).ok()
+                }
+                _ => None,
+            };
+            match idx.and_then(|i| list.get(i)) {
+                Some(v) => v.clone(),
+                None => fail(),
+            }
+        }
+        _ => fail(),
+    })
+}
+
+/// `all` macro fold: combines the running state with one (coalesced)
+/// predicate result. Precedence: `false` > error(`Null`) > `true`.
+fn all_fold(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
+    Ok(match (&a[0], &a[1]) {
+        (Value::Bool(false), _) | (_, Value::Bool(false)) => Value::Bool(false),
+        (Value::Null, _) | (_, Value::Null) => Value::Null,
+        _ => Value::Bool(true),
+    })
+}
+
+/// `all` fold finalization: `true` -> true, `false` -> false, error -> error.
+fn all_finish(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
+    Ok(match &a[0] {
+        Value::Bool(true) => Value::Bool(true),
+        Value::Bool(false) => Value::Bool(false),
+        _ => fail(),
+    })
+}
+
+/// `exists` macro fold: precedence `true` > error(`Null`) > `false`.
+fn exists_fold(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
+    Ok(match (&a[0], &a[1]) {
+        (Value::Bool(true), _) | (_, Value::Bool(true)) => Value::Bool(true),
+        (Value::Null, _) | (_, Value::Null) => Value::Null,
+        _ => Value::Bool(false),
+    })
+}
+
+/// `exists` fold finalization: `true` -> true, `false` -> false, error -> error.
+fn exists_finish(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
+    Ok(match &a[0] {
+        Value::Bool(true) => Value::Bool(true),
+        Value::Bool(false) => Value::Bool(false),
+        _ => fail(),
+    })
+}
+
+/// `exists_one` macro fold: counts `true` predicates (0/1/2 = "two or
+/// more"); any predicate error wins (error -> `Null`).
+fn exists_one_fold(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
+    Ok(match (&a[0], &a[1]) {
+        (Value::Null, _) | (_, Value::Null) => Value::Null,
+        (_, Value::Bool(true)) => match as_i64(&a[0]) {
+            Some(0) => Value::Number(Number::from(1_i64)),
+            _ => Value::Number(Number::from(2_i64)),
+        },
+        _ => a[0].clone(),
+    })
+}
+
+/// `exists_one` fold finalization: exactly one `true` -> true, zero or two
+/// or more -> false, error -> error.
+fn exists_one_finish(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
+    Ok(match as_i64(&a[0]) {
+        Some(1) => Value::Bool(true),
+        Some(0) | Some(2) => Value::Bool(false),
+        _ => fail(),
+    })
+}
+
+/// `filter` macro fold: once any predicate errors, the state stays errored
+/// (`Null`); `false`/`true` results leave the state unchanged.
+fn filter_fold(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
+    Ok(match (&a[0], &a[1]) {
+        (Value::Null, _) | (_, Value::Null) => Value::Null,
+        _ => a[0].clone(),
+    })
+}
+
+/// `filter` fold finalization: errored state -> error, otherwise the
+/// comprehension result.
+fn filter_finish(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
+    Ok(match &a[0] {
+        Value::Null | Value::Undefined => fail(),
+        _ => a[1].clone(),
+    })
 }

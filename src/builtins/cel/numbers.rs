@@ -42,11 +42,20 @@ pub fn register(m: &mut BuiltinsMap<&'static str, BuiltinFcn>) {
     m.insert("cel.not", (not, 1));
     m.insert("cel.to_bool", (to_bool, 1));
     m.insert("cel.select", (select, 2));
+    m.insert("cel.missing", (missing, 1));
 }
 
 /// Semantic failure: the CEL error value.
 fn fail() -> Value {
     Value::Undefined
+}
+
+/// `missing(name)` (compiler-internal): runtime failure placeholder for a
+/// call to a function that is not a known builtin. CEL reports unresolved
+/// calls at *evaluation* time, so `&&`/`||` error absorption can still
+/// apply (`f_unknown(17) || true` -> `true`).
+fn missing(_s: &Span, _p: &[Ref<Expr>], _a: &[Value], _strict: bool) -> Result<Value> {
+    Ok(fail())
 }
 
 // ── arithmetic ──────────────────────────────────────────────────────────
@@ -209,10 +218,7 @@ fn mod_(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value
             },
             _ => fail(),
         },
-        (Some(NumClass::Float), Some(NumClass::Float)) => match (as_f64(l), as_f64(r)) {
-            (Some(x), Some(y)) => Value::Number(Number::from(x % y)),
-            _ => fail(),
-        },
+        // `%` is integer-only per the CEL spec: no double or mixed operands.
         _ => fail(),
     })
 }
@@ -257,6 +263,8 @@ fn ordered_result(cmp: Option<Ordering>, predicate: impl Fn(Ordering) -> bool) -
 fn ordered_cmp(l: &Value, r: &Value) -> Option<Ordering> {
     numeric_cmp(l, r).or_else(|| match (l, r) {
         (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
+        // CEL orders booleans (false < true) for the comparison operators.
+        (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
         _ => None,
     })
 }
@@ -295,27 +303,29 @@ fn ge(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> 
 
 // ── logical ─────────────────────────────────────────────────────────────
 
-/// Strict boolean conjunction. (The VM short-circuits builtins whose
-/// arguments are `Undefined`, which implements CEL's error-absorbing
-/// `&&`/`||` together with the compiler's operand ordering.)
-/// Error-absorbing logical AND. The compiler coalesces the RHS register
-/// (its `Undefined` error value) to `Null` before the call, because the VM
-/// otherwise short-circuits the whole builtin on an `Undefined` argument.
-/// `Null` therefore stands in for "the RHS errored" (a literal `null` RHS is
-/// equally a non-boolean error, so both are handled the same).
+/// Error-absorbing logical AND. The compiler coalesces `Undefined` (the CEL
+/// error value) to `Null` in *both* operands, because the VM otherwise
+/// short-circuits the whole builtin on an `Undefined` argument. Per the CEL
+/// spec the operators are *commutative*: a `false` on either side decides
+/// the result and the other side's error is ignored; otherwise any error
+/// propagates. (A literal `null` operand is equally a non-boolean error.)
 fn and(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
     Ok(match (&a[0], &a[1]) {
-        (Value::Bool(false), _) => Value::Bool(false),
-        (Value::Bool(true), Value::Bool(y)) => Value::Bool(*y),
+        (Value::Bool(false), _) | (_, Value::Bool(false)) => Value::Bool(false),
+        (Value::Null, _) | (_, Value::Null) => fail(),
+        (Value::Bool(x), Value::Bool(y)) => Value::Bool(*x && *y),
         _ => fail(),
     })
 }
 
-/// Error-absorbing logical OR (see [`and`] for the `Null` sentinel).
+/// Error-absorbing logical OR: a `true` on either side decides the result
+/// and the other side's error is ignored; otherwise any error propagates
+/// (`x || true` -> true, `error || false` -> error; see [`and`]).
 fn or(_s: &Span, _p: &[Ref<Expr>], a: &[Value], _strict: bool) -> Result<Value> {
     Ok(match (&a[0], &a[1]) {
-        (Value::Bool(true), _) => Value::Bool(true),
-        (Value::Bool(false), Value::Bool(y)) => Value::Bool(*y),
+        (Value::Bool(true), _) | (_, Value::Bool(true)) => Value::Bool(true),
+        (Value::Null, _) | (_, Value::Null) => fail(),
+        (Value::Bool(x), Value::Bool(y)) => Value::Bool(*x || *y),
         _ => fail(),
     })
 }

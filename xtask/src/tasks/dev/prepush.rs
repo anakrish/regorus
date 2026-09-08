@@ -9,7 +9,8 @@ use clap::Args;
 
 use super::precommit::PrecommitCommand;
 use crate::tasks::util::{
-    log_step, opa_passing_arguments, run_cargo_step, run_command, workspace_root,
+    cel_passing_arguments, log_step, opa_passing_arguments, run_cargo_step, run_command,
+    workspace_root,
 };
 
 /// Runs the repository's pre-push validation sequence.
@@ -113,8 +114,31 @@ impl PrepushCommand {
                 .to_string()
         })?;
 
+        run_cel_conformance(&workspace).with_context(|| {
+            "pre-push: cargo test --features cel-full --test cel_conformance failed".to_string()
+        })?;
+
         Ok(())
     }
+}
+
+/// Runs the committed CEL conformance test files (`tests/cel.passing`) from
+/// the `google/cel-spec` corpus pinned by the runner.
+fn run_cel_conformance(root: &Path) -> Result<()> {
+    let tests = cel_passing_arguments(root)?;
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root);
+    cmd.arg("test");
+    cmd.arg("--features");
+    cmd.arg("cel-full");
+    cmd.arg("--test");
+    cmd.arg("cel_conformance");
+    cmd.arg("--");
+    for entry in tests {
+        cmd.arg(entry);
+    }
+
+    run_command(cmd, "cargo test --features cel-full --test cel_conformance")
 }
 
 fn run_opa_conformance(root: &Path) -> Result<()> {

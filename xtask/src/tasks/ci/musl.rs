@@ -9,7 +9,8 @@ use anyhow::{anyhow, Result};
 use clap::Args;
 
 use crate::tasks::util::{
-    opa_passing_arguments, run_cargo_step as util_run_cargo_step, workspace_root,
+    cel_passing_arguments, opa_passing_arguments, run_cargo_step as util_run_cargo_step,
+    workspace_root,
 };
 
 /// Exercises the MUSL build and test matrix used in CI.
@@ -48,7 +49,8 @@ impl TestMuslCommand {
             self.release,
             self.frozen,
             &self.opa_features,
-        )
+        )?;
+        run_cel_tests(&workspace, &self.target, self.release, self.frozen)
     }
 }
 
@@ -128,6 +130,27 @@ fn run_opa_tests(
     }
 
     let mut label = format!("cargo test --test opa --features {} (musl)", features);
+    if release {
+        label.push_str(" --release");
+    }
+
+    util_run_cargo_step(workspace, &label, args)
+}
+
+/// Runs the committed CEL conformance test files (`tests/cel.passing`).
+fn run_cel_tests(workspace: &Path, target: &str, release: bool, frozen: bool) -> Result<()> {
+    let tests = cel_passing_arguments(workspace)?;
+    let mut args = cargo_target_args("test", target, release, frozen);
+    args.push(OsString::from("--features"));
+    args.push(OsString::from("cel-full"));
+    args.push(OsString::from("--test"));
+    args.push(OsString::from("cel_conformance"));
+    args.push(OsString::from("--"));
+    for entry in tests {
+        args.push(OsString::from(entry));
+    }
+
+    let mut label = "cargo test --test cel_conformance --features cel-full (musl)".to_string();
     if release {
         label.push_str(" --release");
     }

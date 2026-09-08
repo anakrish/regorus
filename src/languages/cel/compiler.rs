@@ -54,6 +54,15 @@ enum CompResult<'a> {
     },
 }
 
+/// Which quantifier macro a fold loop lowers (`all`, `exists`,
+/// `exists_one`); see [`Compiler::emit_quantifier_loop`].
+#[derive(Clone, Copy)]
+enum QuantKind {
+    All,
+    Exists,
+    ExistsOne,
+}
+
 /// Compile a parsed CEL expression to an RVM program with a `main` entry
 /// point at PC 0.
 pub fn compile(ast: &CelExpr) -> Result<Program, CelError> {
@@ -204,6 +213,47 @@ impl Compiler {
         });
         self.emit(Instruction::BuiltinCall { params_index }, span);
         Ok(dest)
+    }
+
+    /// Like [`builtin`] but writes the result into the given register,
+    /// which may also appear among the arguments (in-place folds).
+    fn builtin_into(
+        &mut self,
+        name: &str,
+        dest: u8,
+        args: &[u8],
+        span: &Span,
+    ) -> Result<(), CelError> {
+        if args.len() > 8 {
+            return Err(CelError::Compile(format!(
+                "call to `{name}` exceeds the 8-argument limit"
+            )));
+        }
+        let num_args = u16::try_from(args.len()).unwrap_or(u16::MAX);
+        let key = (name.to_string(), num_args);
+        let bidx = match self.builtin_index.get(&key) {
+            Some(i) => *i,
+            None => {
+                let i = self.program.add_builtin_info(BuiltinInfo {
+                    name: name.to_string(),
+                    num_args,
+                });
+                self.builtin_index.insert(key, i);
+                i
+            }
+        };
+        let mut slots = [0_u8; 8];
+        for (slot, a) in slots.iter_mut().zip(args.iter()) {
+            *slot = *a;
+        }
+        let params_index = self.program.add_builtin_call_params(BuiltinCallParams {
+            dest,
+            builtin_index: bidx,
+            num_args: args.len() as u8,
+            args: slots,
+        });
+        self.emit(Instruction::BuiltinCall { params_index }, span);
+        Ok(())
     }
 
     /// Load the evaluation context.
@@ -525,23 +575,51 @@ impl Compiler {
                 self.chained_index(ctx, vec![LiteralOrRegister::Literal(idx)], span)
             }
             CelExpr::List { elements, span } => {
-                let mut regs = Vec::with_capacity(elements.len());
-                for elem in elements {
-                    regs.push(self.emit_expr(elem)?);
-                }
-                if regs.is_empty() {
-                    self.load_literal(Value::new_array(), span)
+                // The VM caps a single builtin call at 8 arguments; build
+                // longer literals by appending one element at a time.
+                if elements.len() <= 8 {
+                    let mut regs = Vec::with_capacity(elements.len());
+                    for elem in elements {
+                        regs.push(self.emit_expr(elem)?);
+                    }
+                    match regs.is_empty() {
+                        true => self.load_literal(Value::new_array(), span),
+                        false => Ok(self.builtin("cel.list_create", &regs, span)?),
+                    }
                 } else {
-                    self.builtin("cel.list_create", &regs, span)
+                    let mut cur = self.load_literal(Value::new_array(), span)?;
+                    for elem in elements {
+                        let e = self.emit_expr(elem)?;
+                        cur = self.builtin("cel.append", &[cur, e], span)?;
+                    }
+                    Ok(cur)
                 }
             }
             CelExpr::Map { pairs, span } => {
-                let mut regs = Vec::with_capacity(pairs.len() * 2);
-                for (k, v) in pairs {
-                    regs.push(self.emit_expr(k)?);
-                    regs.push(self.emit_expr(v)?);
+                // The VM caps a single builtin call at 8 arguments (4 pairs);
+                // build larger literals by merging one-pair maps.
+                if pairs.len() <= 4 {
+                    let mut regs = Vec::with_capacity(pairs.len() * 2);
+                    for (k, v) in pairs {
+                        regs.push(self.emit_expr(k)?);
+                        regs.push(self.emit_expr(v)?);
+                    }
+                    self.builtin("cel.map_create", &regs, span)
+                } else {
+                    let mut regs = Vec::new();
+                    for (k, v) in pairs.iter().take(4) {
+                        regs.push(self.emit_expr(k)?);
+                        regs.push(self.emit_expr(v)?);
+                    }
+                    let mut cur = self.builtin("cel.map_create", &regs, span)?;
+                    for (k, v) in pairs.iter().skip(4) {
+                        let kreg = self.emit_expr(k)?;
+                        let vreg = self.emit_expr(v)?;
+                        let pair = self.builtin("cel.map_create", &[kreg, vreg], span)?;
+                        cur = self.builtin("cel.merge", &[cur, pair], span)?;
+                    }
+                    Ok(cur)
                 }
-                self.builtin("cel.map_create", &regs, span)
             }
             CelExpr::Unary { op, operand, span } => {
                 let a = self.emit_expr(operand)?;
@@ -559,10 +637,12 @@ impl Compiler {
                 let r = self.emit_expr(rhs)?;
                 if matches!(op, CelBinaryOp::And | CelBinaryOp::Or) {
                     // The VM short-circuits a builtin call when any argument
-                    // is `Undefined`, which would turn CEL's error-absorbing
-                    // `false && e` / `true || e` into errors. Coalesce the
-                    // RHS error value to the `Null` sentinel; `cel.and` /
-                    // `cel.or` absorb it when the LHS decides the outcome.
+                    // is `Undefined`. Coalesce *both* operands' error value
+                    // to the `Null` sentinel; `cel.and` / `cel.or` use it to
+                    // implement CEL's error-absorbing semantics:
+                    // `false && e` -> false, `true || e` -> true, and an
+                    // errored LHS absorbs to the RHS (`e || true` -> true).
+                    self.emit(Instruction::CoalesceUndefinedToNull { register: l }, span);
                     self.emit(Instruction::CoalesceUndefinedToNull { register: r }, span);
                 }
                 self.builtin(binary_name(*op), &[l, r], span)
@@ -599,16 +679,7 @@ impl Compiler {
                 let mut cur = self.emit_expr(target)?;
                 for idx in indices {
                     let key = self.emit_expr(idx)?;
-                    let dest = self.alloc()?;
-                    self.emit(
-                        Instruction::Index {
-                            dest,
-                            container: cur,
-                            key,
-                        },
-                        span,
-                    );
-                    cur = dest;
+                    cur = self.builtin("cel.index_op", &[cur, key], span)?;
                 }
                 Ok(cur)
             }
@@ -627,7 +698,15 @@ impl Compiler {
                     let list = self.array_from_regs(&regs, span)?;
                     return self.builtin("cel.concat", &[list], span);
                 }
-                self.builtin(&cel_call_name(function, args.len()), &regs, span)
+                let name = cel_call_name(function, args.len());
+                if crate::builtins::BUILTINS.get(name.as_str()).is_none() {
+                    // Unknown function: a *runtime* error (CEL reports
+                    // unresolved calls at evaluation time), so `&&`/`||`
+                    // error absorption can still apply.
+                    let name_reg = self.load_literal(Value::from(function.to_string()), span)?;
+                    return self.builtin("cel.missing", &[name_reg], span);
+                }
+                self.builtin(&name, &regs, span)
             }
             CelExpr::Ternary {
                 condition,
@@ -669,6 +748,9 @@ impl Compiler {
             } => {
                 let collection = self.emit_expr(iter_target)?;
                 let value_reg = self.alloc()?;
+                // Predicate errors must propagate: fold them into an error
+                // state and finalize it after the comprehension.
+                let state_reg = self.load_literal(Value::from(false), span)?;
                 let comp = match value {
                     Some(v) => self.emit_comprehension(
                         collection,
@@ -680,6 +762,7 @@ impl Compiler {
                         },
                         predicates,
                         true,
+                        Some(state_reg),
                         span,
                     )?,
                     None => self.emit_comprehension(
@@ -689,13 +772,15 @@ impl Compiler {
                         CompResult::Expr(result),
                         predicates,
                         false,
+                        Some(state_reg),
                         span,
                     )?,
                 };
+                let finished = self.builtin("cel.filter_finish", &[state_reg, comp], span)?;
                 // A comprehension over a non-collection target is a CEL
                 // error; the machinery would otherwise yield an empty result.
                 let chk = self.builtin("cel.is_iterable", &[collection], span)?;
-                self.builtin("cel.select", &[chk, comp], span)
+                self.builtin("cel.select", &[chk, finished], span)
             }
             CelExpr::Macro {
                 kind,
@@ -723,6 +808,7 @@ impl Compiler {
         result: CompResult<'_>,
         predicates: &[CelExpr],
         is_map: bool,
+        fold_state: Option<u8>,
         span: &Span,
     ) -> Result<u8, CelError> {
         let result_reg = self.alloc()?;
@@ -753,6 +839,12 @@ impl Compiler {
         self.var_bindings.push((iter_var.to_string(), var_reg));
         for pred in predicates {
             let pv = self.emit_expr(pred)?;
+            if let Some(state) = fold_state {
+                // Coalesce an errored predicate to `Null` and record it in
+                // the error state before the guard discards it.
+                self.emit(Instruction::CoalesceUndefinedToNull { register: pv }, span);
+                self.builtin_into("cel.filter_fold", state, &[state, pv], span)?;
+            }
             self.emit(
                 Instruction::Guard {
                     register: pv,
@@ -775,6 +867,19 @@ impl Compiler {
             }
         };
         self.var_bindings.pop();
+        if let Some(state) = fold_state {
+            // An errored transform result must poison the error state
+            // (CEL: "any evaluation error for any element causes the
+            // macro to raise an error").
+            let mut poison = |pv: u8| -> Result<(), CelError> {
+                self.emit(Instruction::CoalesceUndefinedToNull { register: pv }, span);
+                self.builtin_into("cel.filter_fold", state, &[state, pv], span)
+            };
+            poison(rv)?;
+            if let Some(k) = kv {
+                poison(k)?;
+            }
+        }
         if let Some(k) = kv {
             self.emit(
                 Instruction::ComprehensionYield {
@@ -804,29 +909,40 @@ impl Compiler {
         Ok(result_reg)
     }
 
-    /// A `ForEach`-free quantifier loop: `LoopStart` + a guarded predicate
-    /// body. `Every` exits false on the first failed iteration (vacuously
-    /// true over an empty collection); `Any` exits true on the first
-    /// successful one (false over an empty collection).
-    ///
-    /// v1 deviation from CEL: a predicate that *errors* is treated as
-    /// `false` (the guard conflates `false` and the error value). Non-
-    /// collection targets are handled by the caller's `cel.is_iterable`
+    /// A `ForEach` quantifier loop: `LoopStart` + a fold body. Each
+    /// predicate result (coalesced: error -> `Null`) is folded into a state
+    /// register with the CEL error-absorbing semantics of the macro, and the
+    /// final state is resolved by the matching `*_finish` builtin:
+    ///   all:        false > error > true     (identity: true)
+    ///   exists:     true  > error > false    (identity: false)
+    ///   exists_one: exactly one true and the rest false; any error is an
+    ///                error (state: 0/1/2 true-count, error -> `Null`)
+    /// Non-collection targets are handled by the caller's `cel.is_iterable`
     /// wrapper, which does produce the CEL error value.
     fn emit_quantifier_loop(
         &mut self,
         collection: u8,
         iter_var: &str,
         predicate: &CelExpr,
-        mode: LoopMode,
+        kind: QuantKind,
         span: &Span,
     ) -> Result<u8, CelError> {
+        let (identity, fold, finish) = match kind {
+            QuantKind::All => (Value::from(true), "cel.all_fold", "cel.all_finish"),
+            QuantKind::Exists => (Value::from(false), "cel.exists_fold", "cel.exists_finish"),
+            QuantKind::ExistsOne => (
+                Value::from(0),
+                "cel.exists_one_fold",
+                "cel.exists_one_finish",
+            ),
+        };
+        let state_reg = self.load_literal(identity, span)?;
         let key_reg = self.alloc()?;
         let value_reg = self.alloc()?;
         let result_reg = self.alloc()?;
 
         let params_index = self.program.add_loop_params(LoopStartParams {
-            mode,
+            mode: LoopMode::ForEach,
             collection,
             key_reg,
             value_reg,
@@ -843,13 +959,12 @@ impl Compiler {
         self.var_bindings.push((iter_var.to_string(), var_reg));
         let pv = self.emit_expr(predicate)?;
         self.var_bindings.pop();
-        self.emit(
-            Instruction::Guard {
-                register: pv,
-                mode: GuardMode::Condition,
-            },
-            span,
-        );
+        // An errored predicate (Undefined) is coalesced to a `Null`
+        // sentinel so the fold builtin sees it without being
+        // short-circuited by the VM.
+        self.emit(Instruction::CoalesceUndefinedToNull { register: pv }, span);
+        self.builtin_into(fold, state_reg, &[state_reg, pv], span)?;
+
         let loop_end = self.pc().saturating_add(1) as u16;
         self.emit(
             Instruction::LoopNext {
@@ -863,7 +978,7 @@ impl Compiler {
             p.loop_end = loop_end;
         });
 
-        Ok(result_reg)
+        self.builtin(finish, &[state_reg], span)
     }
 
     // ── quantifier / transform macros ─────────────────────────────────
@@ -883,56 +998,47 @@ impl Compiler {
 
         let core = match kind {
             MacroKind::All => {
-                self.emit_quantifier_loop(collection, iter_var, body, LoopMode::Every, span)?
+                self.emit_quantifier_loop(collection, iter_var, body, QuantKind::All, span)?
             }
             MacroKind::Exists => {
-                self.emit_quantifier_loop(collection, iter_var, body, LoopMode::Any, span)?
+                self.emit_quantifier_loop(collection, iter_var, body, QuantKind::Exists, span)?
             }
             MacroKind::ExistsOne => {
-                // exactly one element satisfies the predicate:
-                // size([1 | x in e : p]) == 1
-                let value_reg = self.alloc()?;
-                let lit_one = CelExpr::Literal(LiteralKind::Number(Value::from(1)), span.clone());
-                let comp = self.emit_comprehension(
-                    collection,
-                    iter_var,
-                    value_reg,
-                    CompResult::Expr(&lit_one),
-                    core::slice::from_ref(body),
-                    false,
-                    span,
-                )?;
-                let n = self.builtin("cel.size", &[comp], span)?;
-                let one = self.load_literal(Value::from(1), span)?;
-                self.builtin("cel.eq", &[n, one], span)?
+                self.emit_quantifier_loop(collection, iter_var, body, QuantKind::ExistsOne, span)?
             }
-            MacroKind::Filter => {
-                // [x | x in e : p]
+            MacroKind::Filter | MacroKind::Map => {
+                // [x | x in e : p] / [t | x in e : p?]: the comprehension
+                // folds predicate errors into the state register; finalize
+                // them afterwards so an errored predicate is a CEL error.
                 let value_reg = self.alloc()?;
-                self.emit_comprehension(
-                    collection,
-                    iter_var,
-                    value_reg,
-                    CompResult::IterValue,
-                    core::slice::from_ref(body),
-                    false,
-                    span,
-                )?
-            }
-            MacroKind::Map => {
-                // [t | x in e : p?] (identity-free transform; the filter is
-                // applied as the comprehension predicate when present).
-                let value_reg = self.alloc()?;
-                let preds: Vec<CelExpr> = filter.map(|f| vec![f.clone()]).unwrap_or_default();
-                self.emit_comprehension(
-                    collection,
-                    iter_var,
-                    value_reg,
-                    CompResult::Expr(body),
-                    &preds,
-                    false,
-                    span,
-                )?
+                let state_reg = self.load_literal(Value::from(false), span)?;
+                let comp = match kind {
+                    MacroKind::Filter => self.emit_comprehension(
+                        collection,
+                        iter_var,
+                        value_reg,
+                        CompResult::IterValue,
+                        core::slice::from_ref(body),
+                        false,
+                        Some(state_reg),
+                        span,
+                    )?,
+                    _ => {
+                        let preds: Vec<CelExpr> =
+                            filter.map(|f| vec![f.clone()]).unwrap_or_default();
+                        self.emit_comprehension(
+                            collection,
+                            iter_var,
+                            value_reg,
+                            CompResult::Expr(body),
+                            &preds,
+                            false,
+                            Some(state_reg),
+                            span,
+                        )?
+                    }
+                };
+                self.builtin("cel.filter_finish", &[state_reg, comp], span)?
             }
         };
 

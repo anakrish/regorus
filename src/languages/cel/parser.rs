@@ -47,7 +47,10 @@ use super::error::CelError;
 /// Maximum nesting depth (parentheses, sub-expressions).
 const MAX_DEPTH: usize = 32;
 /// Maximum number of elements in a list/map literal.
-const MAX_LITERAL_ELEMENTS: usize = 24;
+/// The conformance corpus requires literals of up to 32 elements/entries
+/// (and 12 nesting levels); anything larger is a parse error, which also
+/// bounds the pressure a single literal can put on the program's tables.
+const MAX_LITERAL_ELEMENTS: usize = 32;
 /// Maximum number of arguments in a function call.
 const MAX_CALL_ARGS: usize = 12;
 
@@ -362,10 +365,16 @@ impl Parser {
             if self.peek_symbol(".") {
                 self.next();
                 let field_tok = self.next();
-                let TokenKind::Ident = field_tok.0 else {
-                    return Err(self.err(&field_tok.1, "expected field name after `.`"));
+                let name = match field_tok.0 {
+                    TokenKind::Ident => field_tok.1.text().to_string(),
+                    // Backtick-quoted field name (`` m.`/api/v1` ``); the
+                    // span covers the raw content, which we decode like a
+                    // string literal.
+                    TokenKind::RawString => {
+                        decode_cel_string(&self.source, &field_tok.1, field_tok.1.text())?
+                    }
+                    _ => return Err(self.err(&field_tok.1, "expected field name after `.`")),
                 };
-                let name = field_tok.1.text().to_string();
                 if self.peek_symbol("(") {
                     // `e.name(...)` — a macro desugars; otherwise CEL has no
                     // methods, so this is a call where the subject becomes
@@ -994,7 +1003,7 @@ pub fn decode_cel_string(source: &Source, span: &Span, raw: &str) -> Result<Stri
             '"' => out.push('"'),
             '\'' => out.push('\''),
             '`' => out.push('`'),
-            'x' => {
+            'x' | 'X' => {
                 let cp = read_hex(&mut chars, 2)?;
                 push_code_point(&mut out, cp)?;
             }

@@ -179,6 +179,12 @@ test=false
 required-features = ["full-opa"]
 
 [[test]]
+name="cel_conformance"
+harness=false
+test=false
+required-features = ["cel-full"]
+
+[[test]]
 name="aci"
 harness=false
 test=false

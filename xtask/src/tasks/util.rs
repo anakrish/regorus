@@ -149,3 +149,20 @@ pub fn opa_passing_arguments(root: &Path) -> Result<Vec<String>> {
         .map(|entry| entry.to_string())
         .collect())
 }
+
+/// Loads the list of passing CEL conformance test files from the repository.
+pub fn cel_passing_arguments(root: &Path) -> Result<Vec<String>> {
+    let listing = root.join("tests/cel.passing");
+    let contents = fs::read_to_string(&listing).with_context(|| {
+        format!(
+            "failed to read list of passing CEL conformance tests from {}",
+            listing.display()
+        )
+    })?;
+
+    Ok(contents
+        .split_whitespace()
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| entry.to_string())
+        .collect())
+}

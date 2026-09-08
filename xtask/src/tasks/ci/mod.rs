@@ -8,7 +8,8 @@ use anyhow::Result;
 use clap::Args;
 
 use crate::tasks::util::{
-    opa_passing_arguments, run_cargo_step as util_run_cargo_step, workspace_root,
+    cel_passing_arguments, opa_passing_arguments, run_cargo_step as util_run_cargo_step,
+    workspace_root,
 };
 
 pub mod musl;
@@ -218,6 +219,8 @@ fn run_ci_suite(config: CiSuiteConfig) -> Result<()> {
         &config.opa_features,
     )?;
 
+    run_cel_tests(&workspace, config.release, config.frozen)?;
+
     if config.include_azure_policy {
         run_ci_cargo_step(
             &workspace,
@@ -344,6 +347,21 @@ fn run_opa_tests(workspace: &Path, release: bool, frozen: bool, features: &str) 
     }
 
     let label = format!("cargo test --test opa --features {} (ci)", features);
+    util_run_cargo_step(workspace, &label, args)
+}
+
+/// Runs the committed CEL conformance test files (`tests/cel.passing`).
+fn run_cel_tests(workspace: &Path, release: bool, frozen: bool) -> Result<()> {
+    let tests = cel_passing_arguments(workspace)?;
+    let mut args = base_cargo_args("test", release, frozen, Some("cel-full"));
+    args.push(OsString::from("--test"));
+    args.push(OsString::from("cel_conformance"));
+    args.push(OsString::from("--"));
+    for entry in tests {
+        args.push(OsString::from(entry));
+    }
+
+    let label = "cargo test --test cel_conformance --features cel-full (ci)";
     util_run_cargo_step(workspace, &label, args)
 }
 

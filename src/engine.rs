@@ -10,7 +10,10 @@ use crate::parser::*;
 use crate::scheduler::*;
 use crate::utils::gather_functions;
 use crate::utils::limits::PolicyLengthConfig;
-use crate::utils::limits::{self, fallback_execution_timer_config, ExecutionTimerConfig};
+use crate::utils::limits::{
+    self, fallback_execution_timer_config, fallback_execution_timer_config_generation,
+    ExecutionTimerConfig,
+};
 use crate::value::*;
 use crate::*;
 use crate::{Extension, QueryResults};
@@ -27,6 +30,12 @@ pub struct Engine {
     prepared: bool,
     rego_v1: bool,
     execution_timer_config: Option<ExecutionTimerConfig>,
+    /// Last-observed generation of the process-wide fallback timer config;
+    /// while unchanged, `fallback_timer_cache` is current (no mutex lock).
+    fallback_timer_generation: u64,
+    /// Cached process-wide fallback timer config; refreshed only when the
+    /// fallback generation advances.
+    fallback_timer_cache: Option<ExecutionTimerConfig>,
     policy_length_config: PolicyLengthConfig,
 }
 
@@ -67,9 +76,20 @@ impl Default for Engine {
 }
 
 impl Engine {
-    fn effective_execution_timer_config(&self) -> Option<ExecutionTimerConfig> {
-        self.execution_timer_config
-            .or_else(fallback_execution_timer_config)
+    fn effective_execution_timer_config(&mut self) -> Option<ExecutionTimerConfig> {
+        if let Some(config) = self.execution_timer_config {
+            return Some(config);
+        }
+
+        let generation = fallback_execution_timer_config_generation();
+        if generation == self.fallback_timer_generation {
+            return self.fallback_timer_cache;
+        }
+
+        let config = fallback_execution_timer_config();
+        self.fallback_timer_cache = config;
+        self.fallback_timer_generation = generation;
+        config
     }
 
     fn apply_effective_execution_timer_config(&mut self) {
@@ -79,12 +99,16 @@ impl Engine {
 
     /// Create an instance of [Engine].
     pub fn new() -> Self {
+        let fallback_timer_generation = fallback_execution_timer_config_generation();
+        let fallback_timer = fallback_execution_timer_config();
         let mut engine = Self {
             modules: Rc::new(vec![]),
             interpreter: Interpreter::new(),
             prepared: false,
             rego_v1: true,
             execution_timer_config: None,
+            fallback_timer_generation,
+            fallback_timer_cache: fallback_timer,
             policy_length_config: PolicyLengthConfig::default(),
         };
         engine.apply_effective_execution_timer_config();
@@ -1619,12 +1643,16 @@ impl Engine {
         compiled_policy: Rc<crate::compiled_policy::CompiledPolicyData>,
     ) -> Self {
         let modules = compiled_policy.modules.clone();
+        let fallback_timer_generation = fallback_execution_timer_config_generation();
+        let fallback_timer = fallback_execution_timer_config();
         let mut engine = Self {
             modules,
             interpreter: Interpreter::new_from_compiled_policy(compiled_policy),
             rego_v1: true, // Value doesn't matter since this is used only for policy parsing
             prepared: true,
             execution_timer_config: None,
+            fallback_timer_generation,
+            fallback_timer_cache: fallback_timer,
             policy_length_config: PolicyLengthConfig::default(), // Compiled policies are already parsed, so these length limits are not used
         };
         engine.apply_effective_execution_timer_config();

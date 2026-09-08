@@ -27,8 +27,8 @@ pub use memory::{
 
 #[allow(unused_imports)]
 pub use time::{
-    fallback_execution_timer_config, monotonic_now, set_fallback_execution_timer_config,
-    ExecutionTimer, ExecutionTimerConfig, TimeSource,
+    fallback_execution_timer_config, fallback_execution_timer_config_generation, monotonic_now,
+    set_fallback_execution_timer_config, ExecutionTimer, ExecutionTimerConfig, TimeSource,
 };
 
 pub use length::PolicyLengthConfig;

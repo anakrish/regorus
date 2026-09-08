@@ -7,8 +7,8 @@ use crate::utils::limits;
 #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
 use crate::utils::limits::MemoryBudgetConfig;
 use crate::utils::limits::{
-    fallback_execution_timer_config, monotonic_now, ExecutionTimer, ExecutionTimerConfig,
-    LimitError,
+    fallback_execution_timer_config, fallback_execution_timer_config_generation, monotonic_now,
+    ExecutionTimer, ExecutionTimerConfig, LimitError,
 };
 use crate::value::Value;
 use crate::CompiledPolicy;
@@ -138,6 +138,14 @@ pub struct RegoVM {
 
     /// Optional override for the execution timer configuration
     pub(super) execution_timer_config: Option<ExecutionTimerConfig>,
+    /// Last-observed generation of the process-wide fallback timer config.
+    /// While `fallback_execution_timer_config_generation()` equals this,
+    /// `fallback_timer_cache` is current and the fallback mutex is never
+    /// locked. See `effective_execution_timer_config`.
+    fallback_timer_generation: u64,
+    /// Cached process-wide fallback timer config; refreshed only when the
+    /// fallback generation advances.
+    fallback_timer_cache: Option<ExecutionTimerConfig>,
 
     /// Cooperative execution timer used to enforce wall-clock limits
     pub(super) execution_timer: ExecutionTimer,
@@ -209,6 +217,10 @@ impl Default for RegoVM {
 impl RegoVM {
     /// Create a new virtual machine
     pub fn new() -> Self {
+        // Read the generation before the config: if the fallback changes in
+        // between, the cached pair is stale and the next
+        // `effective_execution_timer_config` call re-locks once.
+        let fallback_timer_generation = fallback_execution_timer_config_generation();
         let fallback_timer = fallback_execution_timer_config();
 
         RegoVM {
@@ -230,8 +242,8 @@ impl RegoVM {
             executed_instructions: 0,
             #[cfg(test)]
             memory_check_count: 0,
-            evaluated: Value::new_object(), // Initialize evaluation cache
-            cache_hits: 0,                  // Initialize cache hit counter
+            evaluated: Value::Undefined, // Lazy evaluation cache: materialized on first write
+            cache_hits: 0,               // Initialize cache hit counter
             execution_stack: ExecutionStack::new(),
             execution_state: ExecutionState::Ready,
             breakpoints: BreakpointSet::new(),
@@ -243,6 +255,8 @@ impl RegoVM {
             builtins_cache: BTreeMap::new(),
             execution_timer_config: None,
             execution_timer: ExecutionTimer::new(fallback_timer),
+            fallback_timer_generation,
+            fallback_timer_cache: fallback_timer,
             execution_timer_elapsed_at_suspend: None,
             #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
             memory_budget_config: None,
@@ -695,9 +709,24 @@ impl RegoVM {
         }
     }
 
-    fn effective_execution_timer_config(&self) -> Option<ExecutionTimerConfig> {
-        self.execution_timer_config
-            .or_else(fallback_execution_timer_config)
+    /// Resolve the effective execution timer config: the VM-level override
+    /// wins; otherwise the process-wide fallback. The fallback is cached
+    /// together with its generation so steady-state calls are a plain
+    /// atomic load instead of a mutex lock.
+    fn effective_execution_timer_config(&mut self) -> Option<ExecutionTimerConfig> {
+        if let Some(config) = self.execution_timer_config {
+            return Some(config);
+        }
+
+        let generation = fallback_execution_timer_config_generation();
+        if generation == self.fallback_timer_generation {
+            return self.fallback_timer_cache;
+        }
+
+        let config = fallback_execution_timer_config();
+        self.fallback_timer_cache = config;
+        self.fallback_timer_generation = generation;
+        config
     }
 
     pub(super) fn execution_timer_tick(&mut self, work_units: u32) -> Result<()> {

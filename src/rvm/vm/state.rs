@@ -63,7 +63,10 @@ impl RegoVM {
         // Reset basic execution state
         self.executed_instructions = 0;
         self.pc = 0;
-        self.evaluated = Value::new_object();
+        // Keep the evaluated-paths cache lazy: `Value::Undefined` until the
+        // first write (`set_nested_value_static` materializes it), so plain
+        // executions pay no per-call object allocation.
+        self.evaluated = Value::Undefined;
         self.cache_hits = 0;
 
         self.execution_state = ExecutionState::Ready;

@@ -30,6 +30,7 @@ time source without paying for per-interpreter callbacks or unsafe code.
 */
 
 use core::num::NonZeroU32;
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 
 use spin::Mutex;
@@ -117,6 +118,11 @@ impl core::fmt::Display for TimeSourceRegistrationError {
 impl core::error::Error for TimeSourceRegistrationError {}
 
 static FALLBACK_EXECUTION_TIMER_CONFIG: Mutex<Option<ExecutionTimerConfig>> = Mutex::new(None);
+/// Generation counter bumped on every change of the process-wide fallback
+/// configuration. Callers (VMs/engines) cache the resolved configuration
+/// together with this generation and only re-lock the mutex when the
+/// generation advances, avoiding a mutex lock on every execution.
+static FALLBACK_EXECUTION_TIMER_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 static LIMITS_TEST_LOCK: StdMutex<()> = StdMutex::new(());
@@ -187,6 +193,16 @@ pub fn set_time_source(source: &'static dyn TimeSource) -> Result<(), TimeSource
 /// ```
 pub fn set_fallback_execution_timer_config(config: Option<ExecutionTimerConfig>) {
     *FALLBACK_EXECUTION_TIMER_CONFIG.lock() = config;
+    FALLBACK_EXECUTION_TIMER_CONFIG_GENERATION.fetch_add(1, Ordering::Release);
+}
+
+/// Returns the generation of the process-wide fallback execution timer
+/// configuration. Increments on every [`set_fallback_execution_timer_config`]
+/// call, so a caller-cached configuration remains valid while this value
+/// is unchanged. Reading this is a plain atomic load — no lock.
+#[inline]
+pub fn fallback_execution_timer_config_generation() -> u64 {
+    FALLBACK_EXECUTION_TIMER_CONFIG_GENERATION.load(Ordering::Acquire)
 }
 
 /// Returns the process-wide fallback configuration for the execution time limiter, if any.

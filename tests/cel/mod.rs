@@ -400,8 +400,11 @@ fn conversions_and_type() {
 
 #[test]
 fn nan_and_equality() {
-    // Per the CEL spec, all NaN values compare equal.
-    assert_eq!(ok("double(\"nan\") == double(\"nan\")"), Value::from(true));
+    // Per the CEL spec, NaN compares unequal to everything, including itself.
+    assert_eq!(ok("double(\"nan\") == double(\"nan\")"), Value::from(false));
+    assert_eq!(ok("double(\"nan\") != double(\"nan\")"), Value::from(true));
+    assert_eq!(ok("1 == double(\"nan\")"), Value::from(false));
+    assert_eq!(ok("1 != double(\"nan\")"), Value::from(true));
     assert_eq!(ok("1.0 == 1.0"), Value::from(true));
     assert_eq!(ok("double(\"inf\") > 1e300"), Value::from(true));
     assert_eq!(ok("1.0 / 0.0"), Value::from(f64::INFINITY));

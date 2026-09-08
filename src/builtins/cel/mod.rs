@@ -138,11 +138,23 @@ pub(crate) fn as_f64(n: &Value) -> Option<f64> {
     }
 }
 
+/// Whether a value is a `double` NaN.
+pub(crate) fn is_nan(v: &Value) -> bool {
+    matches!(v, Value::Number(Number::Float(f)) if f.is_nan())
+}
+
 /// Heterogeneous CEL equality: `1 == 1.0 == 1u`, `NaN != NaN`, list/map
 /// structural equality, and `false` for mismatched types (never an error).
 pub(crate) fn heterogeneous_eq(l: &Value, r: &Value) -> bool {
     match (l, r) {
-        (Value::Number(_), Value::Number(_)) => matches!(numeric_cmp(l, r), Some(Ordering::Equal)),
+        (Value::Number(_), Value::Number(_)) => {
+            // Per the CEL spec, NaN compares unequal to everything, including
+            // itself: `NaN == NaN` is false and `NaN != NaN` is true.
+            if is_nan(l) || is_nan(r) {
+                return false;
+            }
+            matches!(numeric_cmp(l, r), Some(Ordering::Equal))
+        }
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::String(a), Value::String(b)) => a == b,
         (Value::Null, Value::Null) => true,

@@ -4,12 +4,22 @@
 //! CEL (Common Expression Language) benchmarks covering the CEL frontend
 //! and the RVM execution of compiled CEL programs.
 //!
-//! | Group            | What it measures                                              |
-//! |------------------|---------------------------------------------------------------|
-//! | `compilation`    | `compile_cel`: parse + compile source → RVM `Program`         |
-//! | `cold`           | Public API `CelProgram::evaluate`: new VM per iteration       |
-//! | `hot`            | VM reused; per-iteration `set_context` + `set_input` + exec   |
-//! | `serialization`  | `Program` binary serialize / deserialize + size stats table   |
+//! | Group                    | What it measures                                       |
+//! |--------------------------|--------------------------------------------------------|
+//! | `compilation`            | `compile_cel`: parse + compile source → RVM `Program`  |
+//! | `cold/{case}`            | Cold RVM: new RegoVM + load + set + execute per iter   |
+//! | `hot/{case}`             | Hot RVM: VM reused, set + execute per iter             |
+//! | `cold_fast/{case}`       | Cold fast: new fast evaluator + set + evaluate per iter|
+//! | `hot_fast/{case}`        | Hot fast: fast evaluator reused, set + evaluate per iter|
+//! | `input/{case}`           | Cold RVM: resource access on `input` (new VM per iter) |
+//! | `input_cold_fast/{case}` | Cold fast: `input` access (new evaluator per iter)     |
+//! | `input_fast/{case}`      | Hot fast: `input` access (evaluator reused)            |
+//! | `serialization`          | `Program` binary serialize / deserialize + size stats  |
+//!
+//! The timed path drives the executors directly (`RegoVM` / fast evaluator)
+//! with pre-built `Value`s — the same shape as `benches/rvm_benchmark.rs` —
+//! so the public `CelProgram::evaluate` wrapper (map→object conversion,
+//! error mapping) is excluded from the measured cost.
 //!
 //! Expressions are fixed, named CEL snippets drawn from the spec corpus
 //! families (arithmetic, strings, comprehensions, quantifiers, maps,
@@ -134,21 +144,31 @@ fn bench_compilation(c: &mut Criterion) {
 }
 
 // ---------------------------------------------------------------------------
-// Cold evaluation — public API, new VM per iteration
+// Cold evaluation — direct RVM, new VM per iteration
+//
+// Same shape as `benches/rvm_benchmark.rs` cold: a fresh `RegoVM` per
+// iteration drives the compiled program; the pre-built context value is
+// re-bound per iteration (Rc bump).
 // ---------------------------------------------------------------------------
 
 fn bench_cold(c: &mut Criterion) {
     let programs = compile_all();
     let context = build_context();
+    let context_value = context_value(&context);
     let mut group = c.benchmark_group("cold");
     for (name, program) in &programs {
+        let entry_point_pc = program
+            .program
+            .get_entry_point("main")
+            .expect("main entry point");
         group.bench_function(BenchmarkId::new("evaluate", name), |b| {
             b.iter(|| {
-                black_box(
-                    program
-                        .evaluate(black_box(context.clone()), black_box(Value::Null))
-                        .unwrap(),
-                )
+                let mut vm = RegoVM::new();
+                vm.load_program(black_box(program.program.clone()));
+                vm.set_strict_builtin_errors(false);
+                vm.set_context(black_box(context_value.clone()));
+                vm.set_input(black_box(Value::Null));
+                black_box(vm.execute_entry_point_at(entry_point_pc).unwrap())
             })
         });
     }
@@ -187,6 +207,62 @@ fn bench_hot(c: &mut Criterion) {
                 vm.set_context(black_box(context_value.clone()));
                 vm.set_input(black_box(Value::Null));
                 black_box(vm.execute_entry_point_at(entry_point_pc).unwrap())
+            })
+        });
+    }
+    group.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Cold evaluation, fast path — direct fast evaluator, new evaluator per
+// iteration (mirrors `bench_cold`'s shape)
+// ---------------------------------------------------------------------------
+
+fn bench_cold_fast(c: &mut Criterion) {
+    let programs = compile_all();
+    let context = build_context();
+    let context_value = context_value(&context);
+    let mut group = c.benchmark_group("cold_fast");
+    for (name, program) in &programs {
+        group.bench_function(BenchmarkId::new("evaluate", name), |b| {
+            b.iter(|| {
+                let mut ev = program.fast_evaluator();
+                ev.set_context_value(black_box(context_value.clone()));
+                ev.set_input(black_box(Value::Null));
+                black_box(ev.evaluate().unwrap())
+            })
+        });
+    }
+    group.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Hot evaluation, fast path — evaluator reused across iterations
+//
+// Mirrors `bench_hot`: the evaluator is created once; each iteration only
+// rebinds context + input (the fast evaluator's per-evaluation reset is
+// bounded stack clears, so this is the representative hot-path shape).
+// ---------------------------------------------------------------------------
+
+fn bench_hot_fast(c: &mut Criterion) {
+    let programs = compile_all();
+    let context_value = context_value(&build_context());
+    let mut group = c.benchmark_group("hot_fast");
+    for (name, program) in &programs {
+        group.bench_function(BenchmarkId::new("evaluate", name), |b| {
+            let mut ev = program.fast_evaluator();
+            // Warm-up run (fills the registers; no pools to warm in the
+            // fast evaluator).
+            ev.set_context_value(context_value.clone());
+            ev.set_input(Value::Null);
+            ev.evaluate().expect("warm-up failed");
+
+            b.iter(|| {
+                // `Rc`-bumped context (same object pointer): matches the
+                // `hot` group's per-iteration rebind cost.
+                ev.set_context_value(black_box(context_value.clone()));
+                ev.set_input(black_box(Value::Null));
+                black_box(ev.evaluate().unwrap())
             })
         });
     }
@@ -235,11 +311,128 @@ fn bench_serialization(c: &mut Criterion) {
     group.finish();
 }
 
+// ---------------------------------------------------------------------------
+// Input resource access — policies evaluate `input.*` (LoadInput +
+// ChainedIndex over the input value), which the context-variable cases
+// never touch.
+// ---------------------------------------------------------------------------
+
+const INPUT_EXPRESSIONS: &[(&str, &str)] = &[
+    ("input_load", "input.a"),
+    ("input_deep", "input.a.b.c.d.e"),
+    ("input_mixed", "input.a.b.c.d.e + input.d.e.size() > 1"),
+];
+
+/// The shared input resource: a 5-level nested object plus a list field.
+fn input_value() -> Value {
+    let deep: Object = [(
+        Value::from("c"),
+        Value::Object(Rc::new(
+            [
+                (
+                    Value::from("d"),
+                    Value::Object(Rc::new(
+                        [(Value::from("e"), Value::from(5))].into_iter().collect(),
+                    )),
+                ),
+                (Value::from("f"), Value::from(6)),
+            ]
+            .into_iter()
+            .collect(),
+        )),
+    )]
+    .into_iter()
+    .collect();
+    let b_obj: Object = [(Value::from("b"), Value::Object(Rc::new(deep)))]
+        .into_iter()
+        .collect();
+    let list: Object = [(
+        Value::from("e"),
+        Value::Array(Rc::new(vec![Value::from(1), Value::from(2)].into())),
+    )]
+    .into_iter()
+    .collect();
+    let obj: Object = [
+        (Value::from("a"), Value::Object(Rc::new(b_obj))),
+        (Value::from("d"), Value::Object(Rc::new(list))),
+    ]
+    .into_iter()
+    .collect();
+    Value::Object(Rc::new(obj))
+}
+
+fn bench_input(c: &mut Criterion) {
+    let programs: Vec<(&str, CelProgram)> = INPUT_EXPRESSIONS
+        .iter()
+        .map(|(n, e)| (*n, compile_cel(e).unwrap()))
+        .collect();
+    let input = input_value();
+    let empty_obj = Value::Object(Rc::new(Object::from(BTreeMap::<Value, Value>::new())));
+
+    // Cold: direct RVM, new VM per iteration; the input value is re-bound
+    // per iteration (Rc bump) exactly like a real request-scoped evaluation.
+    let mut group = c.benchmark_group("input");
+    for (name, program) in &programs {
+        let entry_point_pc = program
+            .program
+            .get_entry_point("main")
+            .expect("main entry point");
+        group.bench_function(BenchmarkId::new("evaluate", name), |b| {
+            b.iter(|| {
+                let mut vm = RegoVM::new();
+                vm.load_program(black_box(program.program.clone()));
+                vm.set_strict_builtin_errors(false);
+                vm.set_context(black_box(empty_obj.clone()));
+                vm.set_input(black_box(input.clone()));
+                black_box(vm.execute_entry_point_at(entry_point_pc).unwrap())
+            })
+        });
+    }
+    group.finish();
+
+    // Cold fast: direct fast evaluator per iteration — fresh evaluator
+    // (program clone + builtin pre-resolution) like a cold RVM call, but
+    // the tight dispatch loop.
+    let mut group = c.benchmark_group("input_cold_fast");
+    for (name, program) in &programs {
+        group.bench_function(BenchmarkId::new("evaluate", name), |b| {
+            b.iter(|| {
+                let mut ev = program.fast_evaluator();
+                ev.set_context_value(black_box(empty_obj.clone()));
+                ev.set_input(black_box(input.clone()));
+                black_box(ev.evaluate().unwrap())
+            })
+        });
+    }
+    group.finish();
+
+    // Hot: reusable fast evaluator; the input value is re-bound per iteration
+    // (Rc bump), matching the request-scoped hot shape.
+    let mut group = c.benchmark_group("input_fast");
+    for (name, program) in &programs {
+        group.bench_function(BenchmarkId::new("evaluate", name), |b| {
+            let mut ev = program.fast_evaluator();
+            ev.set_context_value(empty_obj.clone());
+            ev.set_input(input.clone());
+            ev.evaluate().expect("warm-up failed");
+
+            b.iter(|| {
+                ev.set_input(black_box(input.clone()));
+                black_box(ev.evaluate().unwrap())
+            })
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     cel_benches,
     bench_compilation,
     bench_cold,
     bench_hot,
+    bench_cold_fast,
+    bench_hot_fast,
+    bench_input,
     bench_serialization,
 );
 

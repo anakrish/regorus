@@ -77,6 +77,37 @@ impl CelProgram {
     ) -> Result<Value, CelError> {
         self.evaluate(context, input)
     }
+
+    /// Evaluate the expression with the dedicated CEL fast evaluator.
+    ///
+    /// Same semantics as [`evaluate`](Self::evaluate) (identical compiler,
+    /// value model, and builtins) but runs a tight dispatch loop without the
+    /// RVM's generic execution-state apparatus. Useful when the expression
+    /// is evaluated repeatedly: create a `CelFastEvaluator` once and call
+    /// [`CelFastEvaluator::evaluate`](crate::cel_fast::CelFastEvaluator::evaluate)
+    /// per evaluation.
+    pub fn evaluate_fast(
+        &self,
+        context: Map<String, Value>,
+        input: Value,
+    ) -> Result<Value, CelError> {
+        let mut ev =
+            crate::cel_fast::CelFastEvaluator::new(self.program.clone(), self.entry_point_pc);
+        ev.set_context(context);
+        ev.set_input(input);
+        match ev.evaluate() {
+            Ok(Value::Undefined) => {
+                Err(CelError::Runtime("expression evaluated to an error".into()))
+            }
+            other => other,
+        }
+    }
+
+    /// Create a reusable [`CelFastEvaluator`](crate::cel_fast::CelFastEvaluator)
+    /// for this program (avoids per-evaluation evaluator construction).
+    pub fn fast_evaluator(&self) -> crate::cel_fast::CelFastEvaluator {
+        crate::cel_fast::CelFastEvaluator::new(self.program.clone(), self.entry_point_pc)
+    }
 }
 
 /// Convert a variable map into the VM context value (a JSON object keyed

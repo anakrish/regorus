@@ -157,6 +157,8 @@ pub mod languages {
 
 #[cfg(feature = "cel-core")]
 pub mod cel;
+#[cfg(feature = "cel-core")]
+pub mod cel_fast;
 
 mod lexer;
 pub(crate) mod lookup;

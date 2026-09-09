@@ -318,15 +318,34 @@ impl RegoVM {
             self.assert_vm_invariants();
             self.memory_check()?;
             self.frame_pc_overridden = false;
-            let should_finalize_rule = self.execution_stack.last().is_some_and(|frame| {
-                matches!(
+            // Read the top frame once and derive every per-instruction
+            // predicate from it, so the hot loop performs a single stack
+            // access per iteration instead of one per check.
+            let (frame_pc, should_finalize_rule, comprehension_end_check) = {
+                let frame = self
+                    .execution_stack
+                    .last()
+                    .ok_or(VmError::MissingExecutionFrame {
+                        context: "determining pc",
+                        pc: self.pc,
+                    })?;
+                let should_finalize_rule = matches!(
                     frame.kind,
                     FrameKind::Rule(RuleFrameData {
                         phase: RuleFramePhase::Finalizing,
                         ..
                     })
-                )
-            });
+                );
+                let comprehension_end_check = match frame.kind {
+                    FrameKind::Comprehension { ref context, .. }
+                        if context.iteration_state.is_none() =>
+                    {
+                        Some(usize::from(context.comprehension_end))
+                    }
+                    _ => None,
+                };
+                (frame.pc, should_finalize_rule, comprehension_end_check)
+            };
 
             if should_finalize_rule {
                 let frame = self
@@ -343,18 +362,8 @@ impl RegoVM {
                 continue;
             }
 
-            let frame_pc = {
-                let frame = self
-                    .execution_stack
-                    .last()
-                    .ok_or(VmError::MissingExecutionFrame {
-                        context: "determining pc",
-                        pc: self.pc,
-                    })?;
-                frame.pc
-            };
-
             if self.execution_mode == ExecutionMode::Suspendable
+                && !self.breakpoints.is_empty()
                 && self.breakpoints.contains(&frame_pc)
             {
                 self.pc = frame_pc;
@@ -408,27 +417,22 @@ impl RegoVM {
                     instruction_count: program.instructions.len(),
                 },
             )?;
-            if let Some(frame_info) = self.execution_stack.last() {
-                if let FrameKind::Comprehension { ref context, .. } = frame_info.kind {
-                    if context.iteration_state.is_none()
-                        && frame_pc == usize::from(context.comprehension_end)
-                        && !matches!(instruction, Instruction::ComprehensionEnd { .. })
-                    {
-                        let resume_pc = frame_pc;
-                        let _completed =
-                            self.execution_stack
-                                .pop()
-                                .ok_or(VmError::MissingExecutionFrame {
-                                    context: "unwinding comprehension",
-                                    pc: self.pc,
-                                })?;
-                        if let Some(parent) = self.execution_stack.last_mut() {
-                            parent.pc = resume_pc;
-                            self.frame_pc_overridden = true;
-                        }
-                        continue;
-                    }
+            if comprehension_end_check == Some(frame_pc)
+                && !matches!(instruction, Instruction::ComprehensionEnd { .. })
+            {
+                let resume_pc = frame_pc;
+                let _completed =
+                    self.execution_stack
+                        .pop()
+                        .ok_or(VmError::MissingExecutionFrame {
+                            context: "unwinding comprehension",
+                            pc: self.pc,
+                        })?;
+                if let Some(parent) = self.execution_stack.last_mut() {
+                    parent.pc = resume_pc;
+                    self.frame_pc_overridden = true;
                 }
+                continue;
             }
             self.executed_instructions = self.executed_instructions.saturating_add(1);
 

@@ -19,7 +19,11 @@
 //! The timed path drives the executors directly (`RegoVM` / fast evaluator)
 //! with pre-built `Value`s — the same shape as `benches/rvm_benchmark.rs` —
 //! so the public `CelProgram::evaluate` wrapper (map→object conversion,
-//! error mapping) is excluded from the measured cost.
+//! error mapping) is excluded from the measured cost. Per-iteration inputs
+//! are pre-built values (Rc-bump rebind via `set_input`); document parsing
+//! (`Value::from_json_str`) is caller-side data preparation and is
+//! deliberately out of scope — this benchmark measures the engine/evaluator,
+//! not end-to-end request latency.
 //!
 //! Expressions are fixed, named CEL snippets drawn from the spec corpus
 //! families (arithmetic, strings, comprehensions, quantifiers, maps,

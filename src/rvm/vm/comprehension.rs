@@ -200,6 +200,9 @@ impl RegoVM {
             },
         );
         self.execution_stack.push(frame);
+        // The new comprehension frame owns control from here on.
+        self.pc = next_pc;
+        self.pc_redirected = true;
 
         Ok(())
     }
@@ -438,7 +441,8 @@ impl RegoVM {
             if has_next {
                 if let Some(frame) = self.execution_stack.get_mut(comprehension_index) {
                     frame.pc = usize::from(body_start);
-                    self.frame_pc_overridden = true;
+                    self.pc = usize::from(body_start);
+                    self.pc_redirected = true;
                 }
             } else if let Some(frame) = self.execution_stack.get_mut(comprehension_index) {
                 if let &mut FrameKind::Comprehension {
@@ -448,7 +452,8 @@ impl RegoVM {
                     context.iteration_state = None;
                 }
                 frame.pc = usize::from(comprehension_end);
-                self.frame_pc_overridden = true;
+                self.pc = usize::from(comprehension_end);
+                self.pc_redirected = true;
             }
         }
 
@@ -573,6 +578,11 @@ impl RegoVM {
                     while let Some(restored) = unwound_frames.pop() {
                         self.execution_stack.push(restored);
                     }
+                    // Control resumes from the new top: a restored loop frame's
+                    // checkpoint pc if one was restored, else the computed
+                    // resume point on the parent frame.
+                    self.pc = self.execution_stack.last().map_or(resume_pc, |top| top.pc);
+                    self.pc_redirected = true;
                     return Ok(());
                 }
                 FrameKind::Loop { return_pc, context } => {

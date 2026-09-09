@@ -48,13 +48,14 @@ cases:
 
   - note: instruction_limit_in_comprehension
     description: Instruction limit exceeded during comprehension
-    example_rego: "[x | x := [1, 2, 3, 4, 5][_]]"
+    example_rego: "[x | x := [1, 2, 3, 4, 5, 6][_]]"
     literals:
       - 1
       - 2
       - 3
       - 4
       - 5
+      - 6
     max_instructions: 25
     instruction_params:
       comprehension_begin_params:
@@ -63,16 +64,16 @@ cases:
           result_reg: 0
           key_reg: 10
           value_reg: 11
-          body_start: 13
-          comprehension_end: 17
+          body_start: 15
+          comprehension_end: 19
       loop_params:
         - mode: "ForEach"
           collection: 6
           key_reg: 10
           value_reg: 11
           result_reg: 12
-          body_start: 13
-          loop_end: 17
+          body_start: 15
+          loop_end: 19
     instructions:
       - "ArrayNew { dest: 6 }"
       - "Load { dest: 1, literal_idx: 0 }"
@@ -85,10 +86,12 @@ cases:
       - "ArrayPush { arr: 6, value: 4 }"
       - "Load { dest: 5, literal_idx: 4 }"
       - "ArrayPush { arr: 6, value: 5 }"
+      - "Load { dest: 7, literal_idx: 5 }"
+      - "ArrayPush { arr: 6, value: 7 }"
       - "ComprehensionBegin { params_index: 0 }"
       - "LoopStart { params_index: 0 }"
       - "ComprehensionYield { value_reg: 11 }"
-      - "LoopNext { body_start: 13, loop_end: 17 }"
+      - "LoopNext { body_start: 15, loop_end: 19 }"
       - "ComprehensionEnd"
       - "Return { value: 0 }"
     want_error: "exceeded maximum instruction limit"

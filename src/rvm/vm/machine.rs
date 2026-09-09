@@ -132,8 +132,10 @@ pub struct RegoVM {
     /// Current execution mode (run-to-completion vs suspendable)
     pub(super) execution_mode: ExecutionMode,
 
-    /// Tracks whether the current top-of-stack frame PC was explicitly set by an instruction
-    pub(super) frame_pc_overridden: bool,
+    /// Tracks whether the last executed instruction repositioned `self.pc`
+    /// (branch/call/return), so the dispatch loop must not apply the
+    /// sequential pc advance after it. Reset at the top of each iteration.
+    pub(super) pc_redirected: bool,
 
     /// Whether builtins should raise errors strictly or return undefined on failure
     pub(super) strict_builtin_errors: bool,
@@ -266,7 +268,7 @@ impl RegoVM {
             step_mode: false,
             host_await_responses: BTreeMap::new(),
             execution_mode: ExecutionMode::RunToCompletion,
-            frame_pc_overridden: false,
+            pc_redirected: false,
             strict_builtin_errors: false,
             builtins_cache: BTreeMap::new(),
             execution_timer_config: None,

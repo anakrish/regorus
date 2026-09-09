@@ -520,6 +520,9 @@ impl RegoVM {
 
         let frame = ExecutionFrame::new(initial_pc, FrameKind::Rule(frame_data));
         self.execution_stack.push(frame);
+        // The new rule frame owns control from here on.
+        self.pc = initial_pc;
+        self.pc_redirected = true;
 
         Ok(())
     }

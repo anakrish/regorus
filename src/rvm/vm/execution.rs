@@ -294,6 +294,7 @@ impl RegoVM {
 
         self.execution_stack.clear();
         self.execution_stack.push(ExecutionFrame::main(start_pc, 0));
+        self.pc = start_pc;
 
         let mut last_result = self.registers.first().cloned().unwrap_or(Value::Undefined);
 
@@ -317,11 +318,11 @@ impl RegoVM {
             #[cfg(debug_assertions)]
             self.assert_vm_invariants();
             self.memory_check()?;
-            self.frame_pc_overridden = false;
-            // Read the top frame once and derive every per-instruction
-            // predicate from it, so the hot loop performs a single stack
-            // access per iteration instead of one per check.
-            let (frame_pc, should_finalize_rule, comprehension_end_check) = {
+            self.pc_redirected = false;
+            // Derive the per-instruction frame predicates from a single
+            // top-frame read. The frame's `pc` is a checkpoint only; `self.pc`
+            // is the authoritative program counter for dispatch.
+            let (should_finalize_rule, comprehension_end_check) = {
                 let frame = self
                     .execution_stack
                     .last()
@@ -344,7 +345,7 @@ impl RegoVM {
                     }
                     _ => None,
                 };
-                (frame.pc, should_finalize_rule, comprehension_end_check)
+                (should_finalize_rule, comprehension_end_check)
             };
 
             if should_finalize_rule {
@@ -364,19 +365,24 @@ impl RegoVM {
 
             if self.execution_mode == ExecutionMode::Suspendable
                 && !self.breakpoints.is_empty()
-                && self.breakpoints.contains(&frame_pc)
+                && self.breakpoints.contains(&self.pc)
             {
-                self.pc = frame_pc;
                 let snapshot = (*last_result).clone();
                 self.execution_state = ExecutionState::Suspended {
-                    reason: SuspendReason::Breakpoint { pc: frame_pc },
-                    pc: frame_pc,
+                    reason: SuspendReason::Breakpoint { pc: self.pc },
+                    pc: self.pc,
                     last_result: snapshot,
                 };
                 return Ok(());
             }
 
-            if frame_pc >= program.instructions.len() {
+            // An out-of-range pc marks the end sentinel of the current
+            // frame's region: finalize that frame and let the live pc stand.
+            // If it is still out of range for the parent, the same check
+            // cascades one frame up per iteration; when the main frame
+            // finalizes this is normal completion, matching run-to-completion
+            // where `while self.pc < len` simply ends the loop.
+            if self.pc >= program.instructions.len() {
                 let frame = self
                     .execution_stack
                     .pop()
@@ -396,17 +402,16 @@ impl RegoVM {
                     error: VmError::InstructionLimitExceeded {
                         limit: self.max_instructions,
                         executed: self.executed_instructions,
-                        pc: frame_pc,
+                        pc: self.pc,
                     },
                 };
                 return Err(VmError::InstructionLimitExceeded {
                     limit: self.max_instructions,
                     executed: self.executed_instructions,
-                    pc: frame_pc,
+                    pc: self.pc,
                 });
             }
 
-            self.pc = frame_pc;
             if let Err(err) = self.execution_timer_tick(1) {
                 self.execution_state = ExecutionState::Error { error: err.clone() };
                 return Err(err);
@@ -417,10 +422,9 @@ impl RegoVM {
                     instruction_count: program.instructions.len(),
                 },
             )?;
-            if comprehension_end_check == Some(frame_pc)
+            if comprehension_end_check == Some(self.pc)
                 && !matches!(instruction, Instruction::ComprehensionEnd { .. })
             {
-                let resume_pc = frame_pc;
                 let _completed =
                     self.execution_stack
                         .pop()
@@ -429,25 +433,28 @@ impl RegoVM {
                             pc: self.pc,
                         })?;
                 if let Some(parent) = self.execution_stack.last_mut() {
-                    parent.pc = resume_pc;
-                    self.frame_pc_overridden = true;
+                    parent.pc = self.pc;
                 }
                 continue;
             }
             self.executed_instructions = self.executed_instructions.saturating_add(1);
 
-            let stack_depth_before = self.execution_stack.len();
+            let pre_pc = self.pc;
 
             match self.execute_instruction(program, instruction) {
                 Ok(InstructionOutcome::Continue) => {
-                    let stack_depth_after = self.execution_stack.len();
-                    if stack_depth_after == stack_depth_before && !self.frame_pc_overridden {
-                        if let Some(frame) = self.execution_stack.last_mut() {
-                            frame.pc = self.pc.saturating_add(1);
-                        }
+                    if !self.pc_redirected {
+                        self.pc = self.pc.saturating_add(1);
                     }
                     if self.step_mode {
-                        self.handle_instruction_suspend(SuspendReason::Step, &*last_result);
+                        // The sequential advance above already positioned
+                        // `self.pc` past the stepped instruction.
+                        self.handle_instruction_suspend(
+                            SuspendReason::Step,
+                            pre_pc,
+                            last_result,
+                            false,
+                        );
                         return Ok(());
                     }
                 }
@@ -458,17 +465,17 @@ impl RegoVM {
                     }
                 }
                 Ok(InstructionOutcome::Break) => {
-                    self.handle_instruction_break(last_result)?;
+                    self.handle_instruction_break(last_result, pre_pc)?;
                     if self.execution_stack.is_empty() {
                         break;
                     }
                 }
                 Ok(InstructionOutcome::Suspend { reason }) => {
-                    self.handle_instruction_suspend(reason, last_result);
+                    self.handle_instruction_suspend(reason, pre_pc, last_result, true);
                     return Ok(());
                 }
                 Err(err) => {
-                    if self.handle_instruction_error(err.clone(), last_result)? {
+                    if self.handle_instruction_error(err.clone(), last_result, pre_pc)? {
                         if self.execution_stack.is_empty() {
                             break;
                         }
@@ -483,17 +490,28 @@ impl RegoVM {
         Ok(())
     }
 
-    fn handle_instruction_suspend(&mut self, reason: SuspendReason, last_result: &Value) {
+    fn handle_instruction_suspend(
+        &mut self,
+        reason: SuspendReason,
+        suspended_pc: usize,
+        last_result: &Value,
+        advance_pc: bool,
+    ) {
+        // Position `self.pc` at the resume point: past the suspended
+        // instruction unless it already repositioned the pc itself. The frame
+        // checkpoint mirrors it for inspection; resume continues from
+        // `self.pc` directly.
+        if advance_pc && !self.pc_redirected {
+            self.pc = self.pc.saturating_add(1);
+        }
         if let Some(frame) = self.execution_stack.last_mut() {
-            if !self.frame_pc_overridden && frame.pc <= self.pc {
-                frame.pc = self.pc.saturating_add(1);
-            }
+            frame.pc = self.pc;
         }
 
         self.snapshot_execution_timer_on_suspend();
         self.execution_state = ExecutionState::Suspended {
             reason,
-            pc: self.pc,
+            pc: suspended_pc,
             last_result: last_result.clone(),
         };
     }
@@ -544,8 +562,12 @@ impl RegoVM {
                     let result = self.finalize_rule_frame_data(data)?;
                     *last_result = result.clone();
 
+                    // `finalize_rule_frame_data` positioned `self.pc` at the
+                    // rule-call instruction; resume just past it.
+                    let next_pc = self.pc.saturating_add(1);
+                    self.pc = next_pc;
                     if let Some(parent_frame) = self.execution_stack.last_mut() {
-                        parent_frame.pc = self.pc.saturating_add(1);
+                        parent_frame.pc = next_pc;
                     }
                     return Ok(());
                 }
@@ -564,6 +586,7 @@ impl RegoVM {
                     return Ok(());
                 }
                 FrameKind::Loop { return_pc, .. } | FrameKind::Comprehension { return_pc, .. } => {
+                    self.pc = return_pc;
                     if let Some(parent_frame) = self.execution_stack.last_mut() {
                         parent_frame.pc = return_pc;
                     }
@@ -573,25 +596,25 @@ impl RegoVM {
         }
     }
 
-    fn handle_instruction_break(&mut self, last_result: &mut Value) -> Result<()> {
+    fn handle_instruction_break(&mut self, last_result: &mut Value, pre_pc: usize) -> Result<()> {
         if let Some(frame) = self.execution_stack.pop() {
             match frame.kind {
                 FrameKind::Rule(mut data) => {
-                    let current_pc = frame.pc;
                     let next_pc = self.handle_rule_break_event(&mut data)?;
                     if let Some(pc) = next_pc {
+                        self.pc = pc;
                         self.execution_stack
                             .push(ExecutionFrame::new(pc, FrameKind::Rule(data)));
                     } else {
                         self.finalize_rule_execution_frame(
-                            ExecutionFrame::new(current_pc, FrameKind::Rule(data)),
+                            ExecutionFrame::new(pre_pc, FrameKind::Rule(data)),
                             last_result,
                         )?;
                     }
                 }
                 other_kind => {
                     self.handle_break_non_rule(
-                        ExecutionFrame::new(frame.pc, other_kind),
+                        ExecutionFrame::new(pre_pc, other_kind),
                         last_result,
                     );
                 }
@@ -601,7 +624,12 @@ impl RegoVM {
         Ok(())
     }
 
-    fn handle_instruction_error(&mut self, err: VmError, last_result: &mut Value) -> Result<bool> {
+    fn handle_instruction_error(
+        &mut self,
+        err: VmError,
+        last_result: &mut Value,
+        pre_pc: usize,
+    ) -> Result<bool> {
         // Resource-limit errors must never be absorbed by rule evaluation.
         // They represent engine-level constraints, not rule-level failures.
         // Returning Ok(false) causes the caller to clear execution_stack and
@@ -613,14 +641,14 @@ impl RegoVM {
         if let Some(frame) = self.execution_stack.pop() {
             match frame.kind {
                 FrameKind::Rule(mut data) => {
-                    let current_pc = frame.pc;
                     let next_pc = self.handle_rule_error_event(&mut data)?;
                     if let Some(pc) = next_pc {
+                        self.pc = pc;
                         self.execution_stack
                             .push(ExecutionFrame::new(pc, FrameKind::Rule(data)));
                     } else {
                         self.finalize_rule_execution_frame(
-                            ExecutionFrame::new(current_pc, FrameKind::Rule(data)),
+                            ExecutionFrame::new(pre_pc, FrameKind::Rule(data)),
                             last_result,
                         )?;
                     }
@@ -628,7 +656,7 @@ impl RegoVM {
                 }
                 other_kind => {
                     self.execution_stack
-                        .push(ExecutionFrame::new(frame.pc, other_kind));
+                        .push(ExecutionFrame::new(pre_pc, other_kind));
                 }
             }
         }
@@ -648,6 +676,7 @@ impl RegoVM {
                     .unwrap_or(Value::Undefined);
             }
             FrameKind::Loop { return_pc, .. } | FrameKind::Comprehension { return_pc, .. } => {
+                self.pc = return_pc;
                 if let Some(parent_frame) = self.execution_stack.last_mut() {
                     parent_frame.pc = return_pc;
                 }
@@ -666,8 +695,12 @@ impl RegoVM {
             FrameKind::Rule(data) => {
                 let result = self.finalize_rule_frame_data(data)?;
                 *last_result = result.clone();
+                // `finalize_rule_frame_data` positioned `self.pc` at the
+                // rule-call instruction; resume just past it.
+                let next_pc = self.pc.saturating_add(1);
+                self.pc = next_pc;
                 if let Some(parent_frame) = self.execution_stack.last_mut() {
-                    parent_frame.pc = self.pc.saturating_add(1);
+                    parent_frame.pc = next_pc;
                 }
             }
             other_kind => {

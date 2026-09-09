@@ -234,6 +234,9 @@ impl RegoVM {
             },
         );
         self.execution_stack.push(frame);
+        // The new loop frame owns control from the body start.
+        self.pc = usize::from(params.body_start);
+        self.pc_redirected = true;
 
         Ok(())
     }
@@ -256,7 +259,8 @@ impl RegoVM {
                     target_pc = self.pc.saturating_add(1);
                 }
                 frame.pc = target_pc;
-                self.frame_pc_overridden = true;
+                self.pc = target_pc;
+                self.pc_redirected = true;
             }
             return Ok(());
         }
@@ -295,8 +299,9 @@ impl RegoVM {
                     .ok_or(VmError::AssertionFailed { pc: self.pc })?;
                 if let Some(parent) = self.execution_stack.last_mut() {
                     parent.pc = resume_pc;
-                    self.frame_pc_overridden = true;
+                    self.pc_redirected = true;
                 }
+                self.pc = resume_pc;
                 drop(completed_frame);
                 Ok(())
             }
@@ -370,10 +375,12 @@ impl RegoVM {
                     if let Some(frame) = self.execution_stack.last_mut() {
                         if let FrameKind::Loop { ref context, .. } = frame.kind {
                             frame.pc = context.body_resume_pc;
+                            self.pc = context.body_resume_pc;
                         } else {
                             frame.pc = usize::from(body_start);
+                            self.pc = usize::from(body_start);
                         }
-                        self.frame_pc_overridden = true;
+                        self.pc_redirected = true;
                     }
                     Ok(())
                 } else {
@@ -391,8 +398,9 @@ impl RegoVM {
                         .ok_or(VmError::AssertionFailed { pc: self.pc })?;
                     if let Some(parent) = self.execution_stack.last_mut() {
                         parent.pc = resume_pc;
-                        self.frame_pc_overridden = true;
+                        self.pc_redirected = true;
                     }
+                    self.pc = resume_pc;
                     drop(completed_frame);
 
                     Ok(())
@@ -706,8 +714,9 @@ impl RegoVM {
                         .ok_or(VmError::AssertionFailed { pc: self.pc })?;
                     if let Some(parent) = self.execution_stack.last_mut() {
                         parent.pc = resume_pc;
-                        self.frame_pc_overridden = true;
+                        self.pc_redirected = true;
                     }
+                    self.pc = resume_pc;
                     drop(completed_frame);
                     Ok(())
                 }

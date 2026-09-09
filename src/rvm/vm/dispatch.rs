@@ -86,6 +86,12 @@ impl RegoVM {
                 Ok(InstructionOutcome::Continue)
             }
             LoadMetadata { dest } => {
+                // Materialize on first use; `load_program` leaves the
+                // `Undefined` sentinel in place (no frontend emits this
+                // instruction today, so real programs never pay for it).
+                if matches!(self.metadata_value, Value::Undefined) {
+                    self.metadata_value = self.program.metadata.to_value();
+                }
                 self.set_register(dest, self.metadata_value.clone())?;
                 Ok(InstructionOutcome::Continue)
             }

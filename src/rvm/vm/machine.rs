@@ -196,8 +196,10 @@ pub struct RegoVM {
     /// `false`).  Automatically set from `program.metadata.language`.
     pub(super) virtual_element_on_non_collection: bool,
 
-    /// Cached `Value` representation of `program.metadata`, computed once in
-    /// `load_program()` and reused by `LoadMetadata` instructions.
+    /// Cached `Value` representation of `program.metadata`. Holds
+    /// `Value::Undefined` (a sentinel `to_value` can never produce) until the
+    /// first `LoadMetadata` execution materializes it; reset on every
+    /// `load_program` so a reloaded program never reads stale metadata.
     pub(super) metadata_value: Value,
 }
 
@@ -321,8 +323,10 @@ impl RegoVM {
         // (instead of vacuously succeeding over an empty collection).
         self.virtual_element_on_non_collection = program.metadata.language == "azure_policy";
 
-        // Cache the metadata as a Value for LoadMetadata instructions
-        self.metadata_value = program.metadata.to_value();
+        // Metadata is materialized lazily on first `LoadMetadata` execution
+        // (see the dispatch arm); the `Undefined` sentinel doubles as the
+        // per-load reset for reloaded programs.
+        self.metadata_value = Value::Undefined;
     }
 
     /// Set the compiled policy for default rule evaluation

@@ -172,14 +172,12 @@ pub fn flush_thread_counters() {
 
 /// Returns true if this thread published allocator deltas since the last call.
 pub fn take_thread_flushed_since_check_flag() -> bool {
-    THREAD_COUNTERS.with(|_| {
-        THREAD_FLUSHED_SINCE_CHECK.with(|flag| {
-            let flagged = flag.get();
-            if flagged {
-                flag.set(false);
-            }
-            flagged
-        })
+    THREAD_FLUSHED_SINCE_CHECK.with(|flag| {
+        let flagged = flag.get();
+        if flagged {
+            flag.set(false);
+        }
+        flagged
     })
 }
 

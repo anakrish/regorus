@@ -946,6 +946,12 @@ impl RegoVM {
         {
             self.memory_check_count = self.memory_check_count.saturating_add(1);
         }
+        // Fast path: neither the per-VM budget nor the global limit is
+        // configured. Same early-out the sub-checks would take, but without
+        // the per-instruction call and lifecycle/budget field reads.
+        if self.memory_budget_config.is_none() && limits::global_memory_limit().is_none() {
+            return Ok(());
+        }
         self.check_memory_budget()?;
         limits::check_memory_limit_if_needed()
             .map_err(|err| match err {

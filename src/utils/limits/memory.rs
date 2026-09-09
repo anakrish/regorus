@@ -72,6 +72,16 @@ thread_local! {
 /// ```
 pub fn set_global_memory_limit(limit: Option<u64>) {
     let value = limit.unwrap_or(u64::MAX);
+    if limit.is_some() {
+        // Enforcement is being enabled (or re-enabled): consume the stale
+        // per-thread check state accumulated on this thread while no limit
+        // was configured. Without this, the disabled fast path would never
+        // reset the tick counter or the flushed-since-check flag. Worst
+        // case is one immediate full sample on the first enabled check —
+        // never a missed detection.
+        MEMORY_CHECK_TICKS.with(|ticks| ticks.set(0));
+        let _ = mimalloc::limits::take_thread_flushed_since_check_flag();
+    }
     GLOBAL_MEMORY_LIMIT.store(value, Ordering::Relaxed);
 }
 
@@ -175,10 +185,11 @@ pub fn enforce_memory_limit() -> Result<(), LimitError> {
 /// The global limit is only evaluated when the stride expires or the pending delta crosses
 /// the configured watermark.
 pub(super) fn check_memory_limit_if_needed() -> Result<(), LimitError> {
+    // Fast path: no global limit configured. Return after the single atomic
+    // load — the stale per-thread check state is reset at the enable
+    // transition (`set_global_memory_limit`) instead of paying a thread-local
+    // write and a flag take on every call.
     if global_memory_limit().is_none() {
-        // Reset state when enforcement is disabled to avoid stale counters.
-        MEMORY_CHECK_TICKS.with(|ticks| ticks.set(0));
-        let _ = mimalloc::limits::take_thread_flushed_since_check_flag();
         return Ok(());
     }
 

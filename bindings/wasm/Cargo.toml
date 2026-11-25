@@ -15,6 +15,7 @@ crate-type = ["cdylib"]
 
 [features]
 default = [
+	"cedar",
 	"ast",
 	"coverage",
 	"regorus/std",
@@ -36,6 +37,7 @@ default = [
 	"regorus/yaml",
 	"cache"
 ]
+cedar = ["regorus/cedar"]
 ast = ["regorus/ast"]
 cache = ["regorus/cache"]
 coverage = ["regorus/coverage"]

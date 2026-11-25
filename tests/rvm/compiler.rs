@@ -651,36 +651,20 @@ fn registered_host_await_round_trip_preserves_array_payload() {
 }
 
 #[test]
-fn registered_host_await_legacy_program_keeps_raw_payload() {
+fn registered_host_await_legacy_program_requires_recompilation() {
     // Captured before array packing at e39a1d16; SHA-256:
     // 43DFCEED1CFD2761D385F9CAE518CDCBB385F04FB3AA1ADC7DF312E7884DD547.
-    let program = match Program::deserialize_binary(include_bytes!(
+    match Program::deserialize_binary(include_bytes!(
         "fixtures/host_await_registered_raw_e39a1d16.rvm"
     ))
     .expect("failed to deserialize baseline program")
     {
-        DeserializationResult::Complete(program) => std::sync::Arc::new(program),
-        DeserializationResult::Partial(_) => panic!("expected a complete baseline program"),
-    };
-    let mut vm = RegoVM::new();
-    vm.set_execution_mode(ExecutionMode::Suspendable);
-    vm.load_program(program);
-    let _ = vm.execute().expect("failed to execute baseline program");
-
-    match vm.execution_state() {
-        ExecutionState::Suspended {
-            reason:
-                SuspendReason::HostAwait {
-                    identifier,
-                    argument,
-                    ..
-                },
-            ..
-        } => {
-            assert_eq!(identifier, &Value::from("lookup"));
-            assert_eq!(argument, &Value::from("legacy"));
+        DeserializationResult::Partial(program) => {
+            assert!(program.needs_recompilation);
         }
-        state => panic!("expected raw-payload HostAwait suspension, got {state:?}"),
+        DeserializationResult::Complete(_) => {
+            panic!("expected legacy bytecode to need recompilation")
+        }
     }
 }
 

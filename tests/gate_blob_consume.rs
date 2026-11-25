@@ -101,7 +101,7 @@ fn future_version_is_rejected() {
 fn legacy_versions_still_take_the_recompile_path() {
     // Pinned on purpose: the decision above is about CURRENT-version blobs only. Do not turn the
     // documented legacy path into an error.
-    for v in 1..=5u32 {
+    for v in 1..=6u32 {
         let mut blob = sample();
         blob[4..8].copy_from_slice(&v.to_le_bytes());
         match consume(&blob)
@@ -180,6 +180,7 @@ fn unresolved_builtins_still_require_recompilation() {
         .push(regorus::rvm::program::BuiltinInfo {
             name: "unknown.future_builtin".to_string(),
             num_args: 0,
+            kind: regorus::rvm::program::BuiltinKind::Standard,
         });
     let blob = program.serialize_binary().unwrap();
     match consume(&blob).unwrap() {

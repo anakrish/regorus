@@ -7,6 +7,12 @@ use super::errors::{Result, VmError};
 use super::execution_model::ExecutionMode;
 use super::machine::RegoVM;
 
+enum ResolvedBuiltin {
+    Standard(builtins::BuiltinFcn),
+    #[cfg(feature = "cedar")]
+    Contexted(builtins::BuiltinCtxFcn),
+}
+
 impl RegoVM {
     pub(super) fn execute_function_call(&mut self, params_index: u16) -> Result<()> {
         let params = self
@@ -89,8 +95,27 @@ impl RegoVM {
         }
 
         // Extract everything we need from program before releasing the borrow.
-        let builtin_fn = match program.get_resolved_builtin(params.builtin_index) {
-            Some(fcn) => fcn.0,
+        let builtin_fn = match builtin_info.kind {
+            crate::rvm::program::BuiltinKind::Standard => program
+                .get_resolved_builtin(params.builtin_index)
+                .copied()
+                .map(ResolvedBuiltin::Standard),
+            crate::rvm::program::BuiltinKind::Contexted => {
+                #[cfg(feature = "cedar")]
+                {
+                    program
+                        .get_resolved_context_builtin(params.builtin_index)
+                        .copied()
+                        .map(ResolvedBuiltin::Contexted)
+                }
+                #[cfg(not(feature = "cedar"))]
+                {
+                    None
+                }
+            }
+        };
+        let builtin_fn = match builtin_fn {
+            Some(fcn) => fcn,
             None => {
                 self.cached_builtin_args = args;
                 return Err(VmError::BuiltinNotResolved {
@@ -123,12 +148,28 @@ impl RegoVM {
             }
         }
 
-        let result = match builtin_fn(
-            &dummy_span,
-            dummy_exprs.get(..args.len()).unwrap_or(&[]),
-            &args,
-            self.strict_builtin_errors,
-        ) {
+        let builtin_result = match builtin_fn {
+            ResolvedBuiltin::Standard(fcn) => (fcn.0)(
+                &dummy_span,
+                dummy_exprs.get(..args.len()).unwrap_or(&[]),
+                &args,
+                self.strict_builtin_errors,
+            ),
+            #[cfg(feature = "cedar")]
+            ResolvedBuiltin::Contexted(fcn) => {
+                let context = builtins::BuiltinContext {
+                    cedar_cache: self.cedar_cache.clone(),
+                };
+                (fcn.0)(
+                    &context,
+                    &dummy_span,
+                    dummy_exprs.get(..args.len()).unwrap_or(&[]),
+                    &args,
+                    self.strict_builtin_errors,
+                )
+            }
+        };
+        let result = match builtin_result {
             Ok(value) => value,
             // Resource-limit errors must always propagate, even in non-strict
             // mode, to prevent `not builtin(...)` from silently flipping to true.

@@ -208,6 +208,10 @@ fn rego_ast(file: String) -> Result<()> {
     }
 }
 
+#[cfg(feature = "cedar")]
+#[path = "../cedar/cli.rs"]
+mod cedar_cli;
+
 #[derive(clap::Subcommand)]
 enum RegorusCommand {
     /// Parse a Rego policy and dump AST.
@@ -306,6 +310,13 @@ enum RegorusCommand {
         #[arg(long)]
         resource_type: Option<String>,
     },
+
+    /// Cedar policy tools.
+    #[cfg(feature = "cedar")]
+    Cedar {
+        #[command(subcommand)]
+        command: cedar_cli::CedarCommand,
+    },
 }
 
 #[derive(clap::Parser)]
@@ -364,5 +375,7 @@ fn main() -> Result<()> {
             aliases,
             resource_type,
         } => azure_policy::azure_policy_aliases(aliases, resource_type),
+        #[cfg(feature = "cedar")]
+        RegorusCommand::Cedar { command } => cedar_cli::run(command),
     }
 }

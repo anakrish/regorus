@@ -463,6 +463,7 @@ fn semantic_container_formatting_preserves_memory_error_identity() {
         let builtin_index = program.add_builtin_info(BuiltinInfo {
             name: "azure.policy.fn.format".into(),
             num_args: 2,
+            kind: regorus::rvm::program::BuiltinKind::Standard,
         });
         let params_index = program.add_builtin_call_params(BuiltinCallParams {
             dest: 2,

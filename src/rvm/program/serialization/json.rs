@@ -230,6 +230,8 @@ impl Program {
             },
             rule_tree,
             resolved_builtins: Vec::new(),
+            #[cfg(feature = "cedar")]
+            resolved_context_builtins: Vec::new(),
             needs_runtime_recursion_check,
             has_host_await,
             needs_recompilation,

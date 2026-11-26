@@ -11,19 +11,19 @@ cases:
         forbid(principal in User::"admins", action == Action::"login", resource == App::"portal")
         when { context.suspended == true };
     input:
-      principal: "User::alice"
-      action: "Action::login"
-      resource: "App::portal"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "login"}}
+      resource: {__entity: {type: "App", id: "portal"}}
       context:
         mfa: true
         ip: "10.2.3.4"
         suspended: false
       entities:
-        "User::alice":
+        - uid: {__entity: {type: "User", id: "alice"}}
           parents:
-            - "User::admins"
+            - {__entity: {type: "User", id: "admins"}}
           attrs: {}
-        "User::admins":
+        - uid: {__entity: {type: "User", id: "admins"}}
           parents: []
           attrs: {}
     want_result: "permit"

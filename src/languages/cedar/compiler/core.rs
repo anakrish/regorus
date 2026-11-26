@@ -11,12 +11,14 @@ use crate::rvm::Instruction;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString as _};
-use alloc::vec::Vec;
+
+pub(super) type RegisterSet = [bool; u8::MAX as usize];
 
 #[derive(Debug)]
 pub struct Compiler {
     pub(super) program: Program,
-    pub(super) next_reg: u8,
+    pub(super) register_high_water: u8,
+    pub(super) live_registers: RegisterSet,
     pub(super) builtin_index_map: BTreeMap<String, u16>,
     pub(super) source_to_index: BTreeMap<String, usize>,
     pub(super) current_span: Option<Span>,
@@ -26,6 +28,7 @@ pub struct Compiler {
     pub(super) resource_reg: Option<u8>,
     pub(super) context_reg: Option<u8>,
     pub(super) entities_reg: Option<u8>,
+    pub(super) boolean_check_reg: Option<u8>,
 }
 
 impl Default for Compiler {
@@ -40,7 +43,8 @@ impl Compiler {
         program.metadata.language = String::from("cedar");
         Self {
             program,
-            next_reg: 0,
+            register_high_water: 0,
+            live_registers: [false; u8::MAX as usize],
             builtin_index_map: BTreeMap::new(),
             source_to_index: BTreeMap::new(),
             current_span: None,
@@ -50,29 +54,36 @@ impl Compiler {
             resource_reg: None,
             context_reg: None,
             entities_reg: None,
+            boolean_check_reg: None,
         }
     }
 
     pub fn compile(mut self, policies: &[Policy]) -> Result<Program> {
-        let mut permit_regs = Vec::new();
-        let mut deny_regs = Vec::new();
+        let permit_any = self.emit_load_bool(false)?;
+        let deny_any = self.emit_load_bool(false)?;
 
         for policy in policies {
-            let match_reg = self.with_span(&policy.span, |this| {
-                let scope_reg = this.compile_scope(&policy.scope)?;
-                let conditions_reg = this.compile_conditions(&policy.conditions)?;
-                this.emit_and(scope_reg, conditions_reg)
+            self.with_register_scope(|this| {
+                let match_reg = this.with_span(&policy.span, |this| {
+                    let scope_reg = this.compile_scope(&policy.scope)?;
+                    this.compile_short_circuit(scope_reg, false, |this| {
+                        this.compile_conditions(&policy.conditions)
+                    })
+                })?;
+                let aggregate = match policy.effect {
+                    Effect::Permit => permit_any,
+                    Effect::Forbid => deny_any,
+                };
+                let combined = this.emit_or(aggregate, match_reg)?;
+                this.emit_instruction(Instruction::Move {
+                    dest: aggregate,
+                    src: combined,
+                });
+                Ok(aggregate)
             })?;
-
-            match policy.effect {
-                Effect::Permit => permit_regs.push(match_reg),
-                Effect::Forbid => deny_regs.push(match_reg),
-            }
         }
 
         self.current_span = None;
-        let permit_any = self.fold_or(permit_regs)?;
-        let deny_any = self.fold_or(deny_regs)?;
         let deny_not = self.emit_not(deny_any)?;
         let permit_exclusive = self.emit_and(permit_any, deny_not)?;
 
@@ -83,8 +94,8 @@ impl Compiler {
         });
 
         self.program.main_entry_point = 0;
-        self.program.dispatch_window_size = self.next_reg;
-        self.program.max_rule_window_size = self.next_reg;
+        self.program.dispatch_window_size = self.register_high_water;
+        self.program.max_rule_window_size = self.register_high_water;
         self.program
             .entry_points
             .insert(String::from("cedar.authorize"), 0);
@@ -104,39 +115,70 @@ impl Compiler {
         Ok(self.program)
     }
 
-    pub(super) fn fold_and(&mut self, regs: Vec<u8>) -> Result<u8> {
-        let mut iter = regs.into_iter();
-        let mut current = match iter.next() {
-            Some(reg) => reg,
-            None => return self.emit_load_bool(true),
-        };
-
-        for reg in iter {
-            current = self.emit_and(current, reg)?;
-        }
-        Ok(current)
-    }
-
-    pub(super) fn fold_or(&mut self, regs: Vec<u8>) -> Result<u8> {
-        let mut iter = regs.into_iter();
-        let mut current = match iter.next() {
-            Some(reg) => reg,
-            None => return self.emit_load_bool(false),
-        };
-
-        for reg in iter {
-            current = self.emit_or(current, reg)?;
-        }
-        Ok(current)
-    }
-
     pub(super) fn alloc_register(&mut self) -> Result<u8> {
-        if self.next_reg == u8::MAX {
-            return Err(CompilerError::RegisterOverflow.into());
-        }
-        let reg = self.next_reg;
-        self.next_reg = self.next_reg.saturating_add(1);
+        let (index, live) = self
+            .live_registers
+            .iter_mut()
+            .enumerate()
+            .find(|entry| !*entry.1)
+            .ok_or(CompilerError::RegisterOverflow)?;
+        let reg = u8::try_from(index).map_err(|_| CompilerError::RegisterOverflow)?;
+        *live = true;
+        self.register_high_water = self.register_high_water.max(reg.saturating_add(1));
         Ok(reg)
+    }
+
+    /// Outer values are borrowed, not consumed. Only temporaries created by this
+    /// scope die; its result and dominating cached loads escape to the caller.
+    pub(super) fn with_register_scope(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<u8>,
+    ) -> Result<u8> {
+        let saved = self.live_registers;
+        let result = f(self)?;
+        self.restore_registers(saved, result);
+        Ok(result)
+    }
+
+    pub(super) fn restore_registers(&mut self, saved: RegisterSet, result: u8) {
+        self.live_registers = saved;
+        for reg in self
+            .input_registers()
+            .into_iter()
+            .flatten()
+            .chain(self.boolean_check_reg)
+            .chain(core::iter::once(result))
+        {
+            self.retain_register(reg);
+        }
+    }
+
+    pub(super) fn retain_register(&mut self, reg: u8) {
+        if let Some(live) = self.live_registers.get_mut(usize::from(reg)) {
+            *live = true;
+        }
+    }
+
+    pub(super) const fn input_registers(&self) -> [Option<u8>; 6] {
+        [
+            self.input_reg,
+            self.principal_reg,
+            self.action_reg,
+            self.resource_reg,
+            self.context_reg,
+            self.entities_reg,
+        ]
+    }
+
+    pub(super) const fn restore_input_registers(&mut self, registers: [Option<u8>; 6]) {
+        [
+            self.input_reg,
+            self.principal_reg,
+            self.action_reg,
+            self.resource_reg,
+            self.context_reg,
+            self.entities_reg,
+        ] = registers;
     }
 
     pub(super) fn with_span<T, F>(&mut self, span: &Span, f: F) -> Result<T>

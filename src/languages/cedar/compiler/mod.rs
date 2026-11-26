@@ -26,8 +26,8 @@ pub fn compile_expr_to_program(expr: &Expr) -> Result<Program> {
     compiler.emit_instruction(Instruction::Return { value: result_reg });
 
     compiler.program.main_entry_point = 0;
-    compiler.program.dispatch_window_size = compiler.next_reg;
-    compiler.program.max_rule_window_size = compiler.next_reg;
+    compiler.program.dispatch_window_size = compiler.register_high_water;
+    compiler.program.max_rule_window_size = compiler.register_high_water;
     compiler
         .program
         .entry_points

@@ -32,6 +32,9 @@ impl Compiler {
             container: input,
             literal_idx,
         });
+        let builtin_index = self.get_builtin_index("cedar.entities", BuiltinKind::Contexted)?;
+        self.emit_builtin_call(dest, builtin_index, &[dest]);
+        self.emit_assert_not_undefined(dest);
         self.entities_reg = Some(dest);
         Ok(dest)
     }
@@ -48,6 +51,7 @@ impl Compiler {
             container: input,
             literal_idx,
         });
+        self.emit_validate_entity(dest)?;
         self.principal_reg = Some(dest);
         Ok(dest)
     }
@@ -64,6 +68,7 @@ impl Compiler {
             container: input,
             literal_idx,
         });
+        self.emit_validate_entity(dest)?;
         self.action_reg = Some(dest);
         Ok(dest)
     }
@@ -80,6 +85,7 @@ impl Compiler {
             container: input,
             literal_idx,
         });
+        self.emit_validate_entity(dest)?;
         self.resource_reg = Some(dest);
         Ok(dest)
     }
@@ -132,7 +138,15 @@ impl Compiler {
         let builtin_index = self.get_builtin_index(name, BuiltinKind::Contexted)?;
         let dest = self.alloc_register()?;
         self.emit_builtin_call(dest, builtin_index, args);
+        self.emit_assert_not_undefined(dest);
         Ok(dest)
+    }
+
+    fn emit_validate_entity(&mut self, register: u8) -> Result<()> {
+        let builtin_index = self.get_builtin_index("cedar.entity", BuiltinKind::Contexted)?;
+        self.emit_builtin_call(register, builtin_index, &[register]);
+        self.emit_assert_not_undefined(register);
+        Ok(())
     }
 
     pub(super) fn emit_to_number(&mut self, value_reg: u8) -> Result<u8> {
@@ -170,17 +184,6 @@ impl Compiler {
         });
     }
 
-    pub(super) fn emit_index_literal(&mut self, container: u8, key: Value) -> Result<u8> {
-        let literal_idx = self.add_literal(key);
-        let dest = self.alloc_register()?;
-        self.emit_instruction(Instruction::IndexLiteral {
-            dest,
-            container,
-            literal_idx,
-        });
-        Ok(dest)
-    }
-
     pub(super) fn emit_load_bool(&mut self, value: bool) -> Result<u8> {
         let dest = self.alloc_register()?;
         self.emit_instruction(Instruction::LoadBool { dest, value });
@@ -195,75 +198,99 @@ impl Compiler {
     }
 
     pub(super) fn emit_not(&mut self, operand: u8) -> Result<u8> {
+        self.emit_assert_boolean(operand)?;
         let dest = self.alloc_register()?;
         self.emit_instruction(Instruction::Not { dest, operand });
         Ok(dest)
     }
 
     pub(super) fn emit_and(&mut self, left: u8, right: u8) -> Result<u8> {
+        self.emit_assert_boolean(left)?;
+        self.emit_assert_boolean(right)?;
         let dest = self.alloc_register()?;
         self.emit_instruction(Instruction::And { dest, left, right });
         Ok(dest)
     }
 
     pub(super) fn emit_or(&mut self, left: u8, right: u8) -> Result<u8> {
+        self.emit_assert_boolean(left)?;
+        self.emit_assert_boolean(right)?;
         let dest = self.alloc_register()?;
         self.emit_instruction(Instruction::Or { dest, left, right });
         Ok(dest)
     }
 
+    pub(super) fn emit_assert_boolean(&mut self, register: u8) -> Result<()> {
+        let check = match self.boolean_check_reg {
+            Some(check) => check,
+            None => {
+                let check = self.alloc_register()?;
+                self.boolean_check_reg = Some(check);
+                check
+            }
+        };
+        let builtin = self.get_builtin_index("is_boolean", BuiltinKind::Standard)?;
+        self.emit_builtin_call(check, builtin, &[register]);
+        self.emit_instruction(Instruction::Guard {
+            register: check,
+            mode: GuardMode::Condition,
+        });
+        Ok(())
+    }
+
     pub(super) fn emit_eq(&mut self, left: u8, right: u8) -> Result<u8> {
-        let dest = self.alloc_register()?;
-        self.emit_instruction(Instruction::Eq { dest, left, right });
-        Ok(dest)
+        self.emit_ctx_builtin("cedar.eq", &[left, right])
     }
 
     pub(super) fn emit_ne(&mut self, left: u8, right: u8) -> Result<u8> {
-        let dest = self.alloc_register()?;
-        self.emit_instruction(Instruction::Ne { dest, left, right });
-        Ok(dest)
+        self.emit_ctx_builtin("cedar.ne", &[left, right])
     }
 
     pub(super) fn emit_lt(&mut self, left: u8, right: u8) -> Result<u8> {
         let dest = self.alloc_register()?;
+        self.emit_orderable(dest, left, right)?;
         self.emit_instruction(Instruction::Lt { dest, left, right });
         Ok(dest)
     }
 
     pub(super) fn emit_le(&mut self, left: u8, right: u8) -> Result<u8> {
         let dest = self.alloc_register()?;
+        self.emit_orderable(dest, left, right)?;
         self.emit_instruction(Instruction::Le { dest, left, right });
         Ok(dest)
     }
 
     pub(super) fn emit_gt(&mut self, left: u8, right: u8) -> Result<u8> {
         let dest = self.alloc_register()?;
+        self.emit_orderable(dest, left, right)?;
         self.emit_instruction(Instruction::Gt { dest, left, right });
         Ok(dest)
     }
 
     pub(super) fn emit_ge(&mut self, left: u8, right: u8) -> Result<u8> {
         let dest = self.alloc_register()?;
+        self.emit_orderable(dest, left, right)?;
         self.emit_instruction(Instruction::Ge { dest, left, right });
         Ok(dest)
     }
 
+    fn emit_orderable(&mut self, dest: u8, left: u8, right: u8) -> Result<()> {
+        let builtin = self.get_builtin_index("cedar.orderable", BuiltinKind::Contexted)?;
+        self.emit_builtin_call(dest, builtin, &[left, right]);
+        self.emit_assert_not_undefined(dest);
+        Ok(())
+    }
+
     pub(super) fn emit_add(&mut self, left: u8, right: u8) -> Result<u8> {
-        let dest = self.alloc_register()?;
-        self.emit_instruction(Instruction::Add { dest, left, right });
-        Ok(dest)
+        self.emit_ctx_builtin("cedar.add", &[left, right])
     }
 
     pub(super) fn emit_sub(&mut self, left: u8, right: u8) -> Result<u8> {
-        let dest = self.alloc_register()?;
-        self.emit_instruction(Instruction::Sub { dest, left, right });
-        Ok(dest)
+        self.emit_ctx_builtin("cedar.sub", &[left, right])
     }
 
     pub(super) fn emit_mul(&mut self, left: u8, right: u8) -> Result<u8> {
-        let dest = self.alloc_register()?;
-        self.emit_instruction(Instruction::Mul { dest, left, right });
-        Ok(dest)
+        self.emit_ctx_builtin("cedar.mul", &[left, right])
     }
 
     pub(super) fn add_literal(&mut self, value: Value) -> u16 {

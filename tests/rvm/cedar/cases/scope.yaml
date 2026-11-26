@@ -2,6 +2,202 @@
 # Licensed under the MIT License.
 
 cases:
+  - note: scope_namespaced_forbid_overrides_permit
+    policies:
+      - permit(principal, action, resource);
+      - forbid(principal is Ns::User, action, resource is Ns::Docs::File);
+    input:
+      principal: {__entity: {type: "Ns::User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "Ns::Docs::File", id: "foo"}}
+      context: {}
+      entities: {}
+    want_result: "deny"
+
+  - note: expression_namespaced_forbid_overrides_permit_without_cache
+    use_cache: false
+    policies:
+      - permit(principal, action, resource);
+      - |
+        forbid(principal, action, resource)
+        when { principal is Ns::User && resource is Ns::Docs::File };
+    input:
+      principal: {__entity: {type: "Ns::User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "Ns::Docs::File", id: "foo"}}
+      context: {}
+      entities: {}
+    want_result: "deny"
+
+  - note: scope_namespaced_is_in_reflexive_without_stored_entity
+    policies:
+      - |
+        permit(
+          principal is Ns::User in Ns::User::"alice",
+          action,
+          resource is Ns::Docs::File
+        );
+    input:
+      principal: {__entity: {type: "Ns::User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "Ns::Docs::File", id: "foo"}}
+      context: {}
+      entities: {}
+    want_result: "permit"
+
+  - note: expression_namespaced_type_requires_complete_match
+    policies:
+      - |
+        permit(principal, action, resource) when {
+          principal is Ns::User && resource is Ns::Docs::File &&
+          !(principal is Other::User) && !(principal is User) &&
+          !(principal is Ns) && !(resource is Ns::Docs)
+        };
+    input:
+      principal: {__entity: {type: "Ns::User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "Ns::Docs::File", id: "foo"}}
+      context: {}
+      entities: {}
+    want_result: "permit"
+
+  - note: scope_namespaced_type_different_namespace_does_not_match
+    policies:
+      - permit(principal is Other::User, action, resource);
+    input:
+      principal: {__entity: {type: "Ns::User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
+      context: {}
+      entities: {}
+    want_result: "deny"
+
+  - note: scope_namespace_prefix_forbid_does_not_suppress_permit
+    policies:
+      - permit(principal, action, resource);
+      - forbid(principal is Ns, action, resource);
+    input:
+      principal: {__entity: {type: "Ns::User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
+      context: {}
+      entities: {}
+    want_result: "permit"
+
+  - note: expression_different_namespace_forbid_does_not_suppress_permit
+    policies:
+      - permit(principal, action, resource);
+      - forbid(principal, action, resource) when { principal is Other::User };
+    input:
+      principal: {__entity: {type: "Ns::User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
+      context: {}
+      entities: {}
+    want_result: "permit"
+
+  - note: scope_namespaced_explicit_entity_forbid_overrides_permit
+    policies:
+      - permit(principal, action, resource);
+      - forbid(principal is Ns::User, action, resource);
+    input:
+      principal:
+        __entity: {type: "Ns::User", id: "alice"}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
+      context: {}
+      entities: {}
+    want_result: "deny"
+
+  - note: scope_unconstrained_permit
+    policies:
+      - permit(principal, action, resource);
+    input:
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
+      context: {}
+      entities: {}
+    want_result: "permit"
+
+  - note: scope_unconstrained_forbid_overrides_permit
+    policies:
+      - permit(principal, action, resource);
+      - forbid(principal, action, resource);
+    input:
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
+      context: {}
+      entities: {}
+    want_result: "deny"
+
+  - note: scope_principal_constraint_bare_action_and_resource
+    policies:
+      - permit(principal == User::"alice", action, resource);
+    input:
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
+      context: {}
+      entities: {}
+    want_result: "permit"
+
+  - note: scope_principal_constraint_mismatch_bare_action_and_resource
+    policies:
+      - permit(principal == User::"alice", action, resource);
+    input:
+      principal: {__entity: {type: "User", id: "bob"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
+      context: {}
+      entities: {}
+    want_result: "deny"
+
+  - note: scope_action_constraint_bare_principal_and_resource
+    policies:
+      - permit(principal, action == Action::"view", resource);
+    input:
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
+      context: {}
+      entities: {}
+    want_result: "permit"
+
+  - note: scope_action_constraint_mismatch_bare_principal_and_resource
+    policies:
+      - permit(principal, action == Action::"view", resource);
+    input:
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "delete"}}
+      resource: {__entity: {type: "File", id: "foo"}}
+      context: {}
+      entities: {}
+    want_result: "deny"
+
+  - note: scope_resource_constraint_bare_principal_and_action
+    policies:
+      - permit(principal, action, resource == File::"foo");
+    input:
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
+      context: {}
+      entities: {}
+    want_result: "permit"
+
+  - note: scope_unconstrained_with_false_condition
+    policies:
+      - permit(principal, action, resource) when { false };
+    input:
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
+      context: {}
+      entities: {}
+    want_result: "deny"
+
   - note: scope_principal_is_in_action_list
     policies:
       - |
@@ -11,16 +207,16 @@ cases:
           resource is File
         );
     input:
-      principal: "User::alice"
-      action: "Action::edit"
-      resource: "File::foo"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "edit"}}
+      resource: {__entity: {type: "File", id: "foo"}}
       context: {}
       entities:
-        "User::alice":
+        - uid: {__entity: {type: "User", id: "alice"}}
           parents:
-            - "User::admins"
+            - {__entity: {type: "User", id: "admins"}}
           attrs: {}
-        "User::admins":
+        - uid: {__entity: {type: "User", id: "admins"}}
           parents: []
           attrs: {}
     want_result: "permit"
@@ -34,16 +230,16 @@ cases:
           resource is File
         );
     input:
-      principal: "User::alice"
-      action: "Action::delete"
-      resource: "File::foo"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "delete"}}
+      resource: {__entity: {type: "File", id: "foo"}}
       context: {}
       entities:
-        "User::alice":
+        - uid: {__entity: {type: "User", id: "alice"}}
           parents:
-            - "User::admins"
+            - {__entity: {type: "User", id: "admins"}}
           attrs: {}
-        "User::admins":
+        - uid: {__entity: {type: "User", id: "admins"}}
           parents: []
           attrs: {}
     want_result: "deny"
@@ -57,9 +253,9 @@ cases:
           resource is File
         );
     input:
-      principal: "User::alice"
-      action: "Action::view"
-      resource: "File::foo"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
       context: {}
       entities: {}
     want_result: "deny"
@@ -73,9 +269,9 @@ cases:
           resource is File
         );
     input:
-      principal: "User::alice"
-      action: "Action::view"
-      resource: "File::foo"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
       context: {}
       entities: {}
     want_result: "permit"
@@ -89,9 +285,9 @@ cases:
           resource is File
         );
     input:
-      principal: "User::alice"
-      action: "Action::doc/read"
-      resource: "File::foo"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "doc/read"}}
+      resource: {__entity: {type: "File", id: "foo"}}
       context: {}
       entities: {}
     want_result: "permit"

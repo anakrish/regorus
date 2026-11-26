@@ -383,6 +383,374 @@ The commands mirror our GitHub Actions jobs, making it easy to dry-run CI steps 
 
 The workflows in `.github/workflows` invoke the same commands, so keeping local runs green is usually enough to satisfy the checks enforced on `main`.
 
+## Cedar Authorization and Conformance
+
+Use `languages::cedar::authorization::Authorizer` for Cedar authorization:
+
+```rust,ignore
+let policies = languages::cedar::parser::Parser::new(&source)?.parse()?;
+let authorizer = languages::cedar::authorization::Authorizer::compile(&policies)?;
+let input = languages::cedar::input::from_value(raw_input)?;
+let response = authorizer.authorize(&mut vm, input)?;
+// response.decision, response.reasons, response.diagnostics
+```
+
+For the [Cedar JSON policy format](https://docs.cedarpolicy.com/policies/json-format.html),
+`languages::cedar::json::parse_policy(&source)` reads an individual static policy;
+`parse_policy_set(&source)` reads the EST policy-set envelope (`templates`,
+`staticPolicies`, `templateLinks`) and returns `(String, Policy)` pairs. Pass those
+pairs to `Authorizer::compile_with_ids` to retain the JSON map's explicit policy
+IDs (annotations are not IDs). Both readers lower directly to the shared Cedar
+AST/compiler, without generating Cedar text. Diagnostic spans and serialized
+program sources retain the original JSON.
+
+The reader follows the pinned Cedar
+[EST policy](https://github.com/cedar-policy/cedar/blob/bcb8bd93a292b59ae8f1dcf53b9b4176a2d3405d/cedar-policy-core/src/est.rs),
+[scope](https://github.com/cedar-policy/cedar/blob/bcb8bd93a292b59ae8f1dcf53b9b4176a2d3405d/cedar-policy-core/src/est/scope_constraints.rs),
+and [expression](https://github.com/cedar-policy/cedar/blob/bcb8bd93a292b59ae8f1dcf53b9b4176a2d3405d/cedar-policy-core/src/est/expr.rs)
+formats for existing supported Cedar constructs: effects, annotations (including
+null/valueless annotations), equality/membership/type scopes, conditions, nested
+operators, sets/records, entity escapes, and the IP/decimal/datetime/duration
+constructors and methods. Bare `{type,id}` **literal values** remain records;
+only UID positions or explicit `__entity` escapes create entities.
+Templates, template links and slots are explicitly rejected, as are unknown
+operators/extensions, duplicate keys (including escaped-key collisions), unknown
+fields, missing fields, null values and non-i64 numbers. This is bounded static
+JSON support, not all JSON-format features or schema/policy/request validation.
+Limits are 16 MiB, 100000 JSON nodes, 64 JSON nesting levels and the global memory
+cap, in addition to the compiler/program limits.
+
+Following the [official authorization algorithm](https://docs.cedarpolicy.com/auth/authorization.html)
+and the suite's pinned
+[`Authorizer`](https://github.com/cedar-policy/cedar/blob/bcb8bd93a292b59ae8f1dcf53b9b4176a2d3405d/cedar-policy-core/src/authorizer.rs),
+every policy is evaluated. Policies with expression errors are excluded from the
+decision, but their IDs and typed errors (with source spans when available) are
+retained. A matching forbid overrides permits. Reasons contain **only matching
+forbids** when any match, otherwise matching permits; default-deny reasons are
+empty. All error-policy IDs are retained regardless of the final decision.
+
+Text policies receive source-order IDs `policy0`, `policy1`, etc.; annotations do
+not override identity. `Authorizer::compile_with_ids` accepts explicit unique IDs.
+The bundle uses independently compiled predicates with clean per-policy registers
+and builtin caches. Membership caching is authorization-local, so changing input
+cannot reuse stale entity-store results. VM instruction/time/memory budgets are
+shared across the whole authorization, not renewed per policy. Execution is
+synchronous and strict; the VM's ordinary strictness setting is restored afterward.
+Only explicitly typed Cedar expression errors and the compiler's missing-value/
+boolean guards are recoverable. Resource limits, unresolved builtins, invalid
+bytecode, serialization and other internal failures remain fatal errors.
+
+`Authorizer::programs` exposes the predicate programs; serialize **each** through
+the normal typed `Program` JSON/binary APIs, then use `Authorizer::from_programs`
+to restore the bundle. Policy identity/effect and an authorization contract version
+are preserved in existing program metadata, with no wire-layout/version change.
+Legacy programs without that contract are rejected by this API, not guessed.
+The existing `compile_to_program`/`RegoVM` execution API remains **fail-fast**:
+it does not recover errors or silently return Deny. Cedar arithmetic now checks
+signed-i64 types and overflow instead of using Rego's arbitrary-precision arithmetic.
+
+Policy scopes support unconstrained forms such as
+`permit(principal, action, resource);` and `forbid(principal, action, resource);`,
+as well as mixed constrained and unconstrained scope components.
+
+Scope and expression `is` checks compare the complete entity type, including
+namespaces (for example, `Ns::User`), without requiring a stored entity record.
+Matching namespaced forbids override permits. With the `cedar` feature, runtime
+UIDs are `Value::Entity(type, id)`, distinct from every string and ordinary record.
+Type and ID are stored separately, including IDs containing `::`.
+
+Native callers supply entity values and an entity-keyed `entities` object.
+For JSON/YAML input, call `languages::cedar::input::from_value` before
+`RegoVM::set_input`. Use explicit `{"__entity":{"type":"User","id":"alice"}}`
+escapes for references in context and attributes. Request UIDs, entity `uid`
+fields and parent lists also accept bare `{"type":"User","id":"alice"}` objects,
+even without a schema.
+The adapter accepts an `entities` array of `{"uid": escape, "attrs": {}, "parents": []}`
+records and builds the typed entity store. Legacy flattened string UIDs and
+string-keyed entity stores are rejected, not inferred from syntax or store contents.
+Generic Rego JSON readers continue treating escape-shaped objects as ordinary records.
+
+Entities may also have an optional `"tags": {"key": value}` metadata map.
+Following [Cedar RFC 82](https://github.com/cedar-policy/rfcs/blob/main/text/0082-entity-tags.md)
+and the [upstream evaluator](https://github.com/cedar-policy/cedar/blob/315b192a446f628b80700d3761ee6e64cf153ee5/cedar-policy-core/src/evaluator.rs),
+`entity.hasTag(string)` checks existence (including false, zero, and empty values);
+`entity.getTag(string)` retrieves the value. Keys may be computed strings, including
+empty strings and reserved JSON escape names. Missing entities make `hasTag` false;
+`getTag` errors for missing entities or tags. Both methods reject non-entity receivers,
+non-string keys, and argument counts other than one. Tags are not inherited through
+parents and never appear through attribute access or `has`; an ordinary record's
+`tags` field is just a field, not entity metadata.
+The adapter recursively accepts booleans, signed-i64 integers, strings, sets,
+records, explicit entities, and the supported extensions in tag values; malformed
+escapes, nulls, floats, and out-of-range integers are rejected.
+Tags live only in input metadata, so program serialization formats are unchanged.
+
+Attribute chains resolve entity references through the entity store at every
+hop, including mixed record/entity paths and quoted fields. Records use only
+their own fields (an `attrs` field is not an implicit wrapper). Missing entities
+or attributes produce policy evaluation errors, not false matches.
+Extended `has` paths (`resource has account.owner.name`) check each hop lazily:
+missing attributes or entities return false, while present non-record/non-entity
+intermediates raise type errors. The receiver is evaluated once, and presence
+does not depend on the final value's truthiness. Per [Cedar RFC 62](https://github.com/cedar-policy/rfcs/blob/main/text/0062-extended-has.md),
+the RHS is dotted unreserved identifiers or one quoted string; quoted/indexed
+components cannot be mixed into a path. Quoted/indexed access remains valid on
+the LHS, for example `context["contact info"] has address.zip`.
+For [schema-based input parsing](https://docs.cedarpolicy.com/auth/entities-syntax.html#schema-based-parsing),
+parse the provided schema with `input::Schema::from_cedar_str` or
+`input::Schema::from_json_str`, then call `input::from_value_with_schema`.
+Entity attributes, tag values (using the entity's declared tag type), and context
+(using the request action's declared context) are normalized recursively through
+sets, records, namespaces and common-type aliases. A bare `{type,id}` value becomes
+an entity **only** at a schema-declared entity position; the same fields under a
+record declaration remain a record. UID types must be normalized names and IDs
+are preserved verbatim, not parsed as text or inferred from stored entities.
+Extension declarations accept explicit `__extn` escapes, bare `{fn,arg}` calls,
+or constructor-implicit strings for IP, decimal, datetime and duration.
+Explicit escapes still work without a schema.
+
+This is a bounded schema **projection for normalization**, following upstream
+[`ValueParser`](https://github.com/cedar-policy/cedar/blob/315b192a446f628b80700d3761ee6e64cf153ee5/cedar-policy-core/src/entities/json/value.rs),
+not a schema validator. Unknown normalization types, cyclic/deep common types,
+malformed UID/extension encodings, and unsupported schema syntax return errors;
+there is no schema-present fallback to shape-based guessing or schema-free parsing.
+Definitions include annotations, enums, parent declarations and action contexts;
+schema linking (`external`) is unsupported. Declaration/ancestry consistency,
+enum membership, required/extra fields, primitive/nominal type conformance and
+principal/resource/action applicability are not validated. Extra input fields
+retain explicit-escape parsing, never guessed implicit types. The upstream runner
+loads each manifest's provided schema; `shouldValidate`/`validateRequest` assertions
+are compared separately by the runner, using the production validators described
+below; normalization itself does not establish either kind of validity.
+
+Expression `in` accepts an entity or a set of entities, including literal sets
+and sets read from context or entity attributes. Membership is reflexive and
+transitive through entity parents, not just element equality; order and repeated
+targets do not affect it. Invalid operands still raise runtime errors, including
+invalid set elements after a matching target.
+
+Set `.contains(value)`, `.containsAll(set)` (subset), and `.containsAny(set)`
+(nonempty intersection) use element equality, never entity hierarchy membership.
+Literal/context arrays and native runtime sets compare without regard to order
+or duplicates, recursively including sets inside records. `.isEmpty()` accepts
+only a set and tests whether it has no elements. Every set contains all of the
+empty set and no set contains any of it. Both operands are evaluated and
+validated completely, including for empty sets and after a match. Invalid receivers,
+arity, missing values, and invalid nested values remain errors, including in
+forbids. Other member methods remain unsupported. Equality and these set methods
+distinguish an entity from a string with identical `type::id` text, and from an
+ordinary `{type,id}` record. General set equality outside these methods is unchanged.
+
+Record literals support empty and nested records, identifier or escaped-string
+keys, arbitrary expression values, and an optional trailing comma. They compose
+with field/index access, sets, and conditional branches. Duplicate decoded keys,
+reserved unquoted keys, and computed keys are rejected. Records remain ordinary
+records even when their fields resemble an entity or input-adapter escape.
+Every field value is evaluated; an error in an unused field is still an error.
+
+Function and member-call argument lists and literal sets accept an optional
+trailing comma, including nested calls inside records and conditional branches.
+Call parsing preserves argument boundaries and source spans. The compiler
+explicitly whitelists Cedar constructors and methods; Rego builtins are not
+available as Cedar functions.
+
+The IP extension supports `ip(string)`, `isIpv4()`, `isIpv6()`, `isLoopback()`,
+`isMulticast()`, and `isInRange(ip, ...)` with the
+[pinned Cedar semantics](https://github.com/cedar-policy/cedar/blob/bcb8bd93a292b59ae8f1dcf53b9b4176a2d3405d/cedar-policy-core/src/extensions/ipaddr.rs).
+IP identity retains the address's host bits and prefix; range inclusion and
+classification apply to the entire CIDR range. IPv4 and IPv6 remain distinct.
+The variadic range form (one or more parents, any containing range matches)
+follows [current Cedar](https://github.com/cedar-policy/cedar/blob/315b192a446f628b80700d3761ee6e64cf153ee5/cedar-policy-core/src/extensions/ipaddr.rs)
+and the generated corpus; the suite's pinned Cedar submodule predates this API.
+Every parent is evaluated and type-checked, including after a match.
+IP call arity is checked at runtime, so skipped branches and out-of-scope
+policies do not fail on calls that are never evaluated.
+Mixed dotted IPv6 syntax, leading-zero prefixes, invalid addresses and invalid
+receiver types are errors. Typed IP values never alias strings, entities, or
+ordinary records, including inside sets and records.
+The decimal extension supports `decimal(string)` and `lessThan(decimal)`,
+`lessThanOrEqual(decimal)`, `greaterThan(decimal)`, and `greaterThanOrEqual(decimal)`.
+Following [current Cedar](https://github.com/cedar-policy/cedar/blob/315b192a446f628b80700d3761ee6e64cf153ee5/cedar-policy-core/src/extensions/decimal.rs),
+values are exact signed 64-bit integers scaled by 10,000, in the range
+`-922337203685477.5808` to `922337203685477.5807`. Input requires digits on
+both sides of `.`, an optional leading `-`, and 1–4 fractional digits.
+Leading zeros are accepted; a leading `+`, exponent, whitespace, overflow,
+and excess precision (even trailing zeros) are errors. Negative subunit values
+retain their sign, correcting a bug in the suite's old Cedar submodule.
+Canonical decimal text has four fractional digits; equivalent text produces
+equal typed values. Neither numbers nor strings are coerced. Decimals are
+distinct from IPs, entities, strings, numbers, and records, including recursively
+inside records and sets. Cedar set equality ignores order and duplicates.
+Ordering operators accept integers and matching datetime/duration types;
+decimals use their comparison methods.
+Evaluated constructor, receiver, argument, and arity errors propagate in both
+strict and non-strict modes, including in forbids.
+
+The datetime/duration pair follows
+[Cedar's time extension](https://github.com/cedar-policy/cedar/blob/315b192a446f628b80700d3761ee6e64cf153ee5/cedar-policy-core/src/extensions/datetime.rs).
+`datetime(string)` accepts `YYYY-MM-DD` (including year zero) or that date
+followed by `THH:MM:SS`, optional exactly-three-digit `.SSS`, and mandatory
+`Z` or `±hhmm`. Calendar dates are validated; leap seconds are rejected.
+Offsets have hours below 24 and minutes below 60 and normalize to UTC.
+`duration(string)` accepts optional `-` and integer `d`, `h`, `m`, `s`, `ms`
+components in that order, at most once each. Both values use exact signed-i64
+milliseconds, without floating-point rounding. Datetime methods are
+`offset(duration)`, `durationSince(datetime)`, `toDate()`, and `toTime()`;
+duration methods are `toMilliseconds()`, `toSeconds()`, `toMinutes()`,
+`toHours()`, and `toDays()`. Unit conversions truncate toward zero; `toDate()`
+floors to UTC midnight, and `toTime()` is nonnegative time since that midnight.
+Checked arithmetic errors propagate, including midnight underflow.
+Offsets can produce instants outside the constructor's four-digit year range.
+Time values support equality and ordering but not arithmetic operators;
+time arithmetic uses the official methods. Each extension remains a distinct
+scalar type, including in nested records and sets.
+
+The input adapter recognizes explicit `{"__extn":{"fn":"ip","arg":"::1"}}`
+and `{"__extn":{"fn":"decimal","arg":"1.0"}}` escapes recursively in context
+and entity attributes, as well as `datetime` and `duration` string arguments
+in the same envelope. Other extension types remain explicitly unsupported;
+malformed escapes and extra fields are rejected.
+Ordinary `{fn,arg}` records remain records.
+
+Already-parsed `if ... then ... else ...` expressions evaluate the guard once
+and only the selected branch, preserving arbitrary branch values and runtime
+errors. Guards and evaluated boolean operands must be booleans, even in non-strict
+builtin mode. `&&` and `||` short-circuit left to right. Policy scope checks run
+in principal/action/resource order, followed by successive `when` and negated
+`unless` conditions; a false check skips the rest of that policy. Out-of-scope
+permits and forbids do not evaluate their conditions. Evaluated errors propagate
+in ordinary VM execution; only the structured authorization API skips an errored
+policy and records its diagnostic.
+
+Cedar compilation reuses dead temporary registers within the existing RVM
+register window. Expression results, outer operands, evaluated collection/call
+arguments, dominating request/entity-store loads, and boolean-check scratch
+remain protected until their consumers finish. Conditional arms share temporary
+slots only after restoring branch-safe input caches; policy results accumulate
+into separate permit/forbid booleans. Register-window metadata records peak use,
+not total allocations. Frames whose simultaneously live values exceed the window
+still report register overflow; the compiler does not spill or truncate operands.
+
+Cedar programs preserve typed values (including nested literals and metadata)
+through JSON `value_encoding: "typed-v4"` and binary version 11 serialization.
+Old Cedar JSON without this encoding must be recompiled; binary versions 1–10
+return `Partial` for recompilation.
+Generic `Value` JSON output rejects entity and extension values rather than silently converting
+them to strings or records; use the typed program serialization APIs for programs.
+
+Cedar strings use Rust-style escapes (`\0`, `\t`, `\r`, `\n`, `\"`, `\'`,
+`\\`, ASCII `\xNN`, and Unicode scalar `\u{...}`), not Rego's JSON escapes.
+These are decoded in literals, annotations, entity IDs, and quoted attributes;
+`like` patterns additionally support a literal `\*`. Rego string handling is unchanged.
+
+Cedar accepts long source lines without Rego's default 1024-column lexer limit.
+Lexer spans retain UTF-8 byte offsets and one-based byte columns (with inter-token
+tabs counting as four columns); program source maps and JSON/binary serialization
+retain their existing layout. Checked cursor arithmetic, source size/line limits,
+memory limits, and expression nesting limits still apply.
+
+The Cedar test driver uses the official
+[Cedar integration tests](https://github.com/cedar-policy/cedar-integration-tests),
+pinned to revision `aff4b8b99acb71aa5b288fa236295cccbb40d541`. It downloads the
+Apache-2.0-licensed upstream corpus into `target`, including the generated tests;
+no upstream test files are vendored. Git and `tar` must be available.
+
+Run the checked-in passing baseline (also run by `cargo xtask ci-debug` and
+`cargo xtask ci-release`):
+
+```text
+cargo test --test cedar --features cedar -- --passing
+```
+
+Audit all handwritten and generated cases, including known failures:
+
+```text
+cargo test --test cedar --features cedar
+```
+
+The audit returns a nonzero exit status for any failed or unsupported requests,
+static policy validation mismatches, or validator failures/unchecked manifests.
+It writes detailed results to `target/cedar/report.json` and the completely
+passing manifests to `target/cedar.passing`. Review changes before copying that
+list to `tests/cedar.passing`; do not shrink the baseline to hide regressions.
+Baseline runs write `target/cedar/baseline-report.json`, preserving the full audit.
+Use `--handwritten-only` to exclude generated tests, positional manifest names or
+directory prefixes to select cases, or `--test-suite-path` for a local corpus root
+containing `tests` and/or extracted `corpus-tests` directories.
+
+This is **authorization coverage, not full Cedar compliance**. Every supported
+request compares its decision, exact determining-policy ID set and exact
+error-policy ID set (including empty expectations), before and after typed JSON
+and binary program serialization. Diagnostic message/kind/span equality is not an
+upstream comparison. Present `validateRequest` flags are explicitly compared
+against the production `input::Schema::validate_request` API; missing flags are
+counted as unchecked, not inferred successes. Request validity is independent of
+policy validity. Reports separate checked/unchecked counts, mismatches,
+normalization/unsupported cases and validator failures.
+`shouldValidate` is compared once per manifest against production strict static
+validation, separately from all request counts. Expected-invalid policy sets
+still compile and authorize every request; static validation never gates
+authorization. Full entity-store conformance remains unchecked.
+The pinned upstream driver uses this flag to enable schema checks; all 43,880
+present flags in this corpus are `true`. Explicit `false` expectations are covered
+by local negative regressions, not by upstream negative request fixtures.
+Static JSON-format policies use the production EST reader and the same exact
+authorization comparisons. Templates/links/slots and inputs requiring unsupported
+encodings or unspecified identifiers remain outside the supported scope.
+
+`languages::cedar::input::Schema` reads human or JSON schemas and links common
+aliases, namespaces, entity references and action declarations. After
+`input::from_value_with_schema`, call `schema.validate_request(&input)` explicitly:
+`Ok(result)` contains structured semantic errors with location segments and
+`result.is_valid()`; `Err` is a normalization-contract/resource/schema failure,
+never a negative validation result. The normalizer itself is not a validator.
+Concrete UIDs must have declared types; the action must be declared and its own
+principal/resource applicability is exact, not inherited through entity or action
+ancestry. Empty applicability lists permit no concrete types. Context checks
+include required/optional and extra fields, primitives, nominal entity/extension
+types, nested records and sets (including empty sets). Typed entities/extensions
+are not guessed from strings or records by the validator.
+
+These are the pinned Cedar
+[`Request::new` schema checks](https://github.com/cedar-policy/cedar/blob/bcb8bd93a292b59ae8f1dcf53b9b4176a2d3405d/cedar-policy-validator/src/coreschema.rs).
+UIDs need not exist in the entity store. Enum ID membership, entity attributes,
+tags and actual entity ancestry are separate entity-store conformance checks, not
+checks made by that upstream request API. Missing UIDs are invalid concrete
+requests, not partial-evaluation unknowns. Schema aliases/names are checked;
+unknown clauses, cyclic aliases/action hierarchies, `external` declarations,
+open records and action attributes are rejected explicitly.
+This bounded schema support is not a claim of full schema conformance.
+
+For static policies, call `schema.validate_policy(policy_id, &policy)` on the
+shared Cedar AST (from either text or JSON). `Ok(result).is_valid()` derives from
+structured errors containing the policy ID, source span and type issue.
+`Err` denotes a resource/schema-invariant failure or unsupported template, never
+semantic invalidity. The checker uses only linked schema metadata, not request
+values, expected flags, execution results, or the entity store. Strict typing
+covers nominal entities and enum IDs, action applicability/context alternatives,
+primitive/record/set/extension signatures, required/optional attributes, strict
+record-width and set-element joins, boolean conditions, hierarchy membership,
+equality, tags, and `has`/`is` guards. Successful `has`/`hasTag` capabilities flow
+through true edges of `if`/`&&`/`||`; false edges do not invent facts.
+Singleton boolean types prune unreachable branches. Syntactically negative
+integer literals are canonicalized in the text AST, without folding arbitrary
+arithmetic. Recursive entity shapes stay nominal; schema alias/depth limits,
+memory checks and a one-million-step per-policy analysis budget bound work.
+Diagnostics are bounded and non-exhaustive; warnings and diagnostic text are
+not upstream equality comparisons.
+
+The pinned [driver defaults to strict validation](https://github.com/cedar-policy/cedar/blob/bcb8bd93a292b59ae8f1dcf53b9b4176a2d3405d/cedar-testing/src/integration_testing.rs).
+As with the existing time/IP runtime support, the generated corpus includes
+newer language features than that old Cedar submodule. The checker therefore
+uses the official
+[current strict type rules](https://github.com/cedar-policy/cedar/blob/315b192a446f628b80700d3761ee6e64cf153ee5/cedar-policy-core/src/validator/typecheck.rs)
+and [reference/enum checks](https://github.com/cedar-policy/cedar/blob/315b192a446f628b80700d3761ee6e64cf153ee5/cedar-policy-core/src/validator/rbac.rs):
+literal equality singleton types, extended `has`, datetime/duration, variadic
+`isInRange`, and impossible scope applicability as a **warning**, not rejection.
+There is one fixed strict mode, never a mode selected from fixture expectations.
+Permissive/partial validation, templates/links/slots, action attributes and open
+schema records are outside this bounded implementation.
+
 ## OPA Conformance
 
 Regorus is tested against [OPA v1.2.0](https://github.com/open-policy-agent/opa/releases/tag/v1.2.0)

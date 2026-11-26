@@ -11,19 +11,19 @@ cases:
         forbid(principal in Role::"auditors", action == Action::"read", resource == Record::"r1")
         when { context.break_glass == true };
     input:
-      principal: "User::bob"
-      action: "Action::read"
-      resource: "Record::r1"
+      principal: {__entity: {type: "User", id: "bob"}}
+      action: {__entity: {type: "Action", id: "read"}}
+      resource: {__entity: {type: "Record", id: "r1"}}
       context:
         purpose: "audit"
         retention_ok: true
         break_glass: false
       entities:
-        "User::bob":
+        - uid: {__entity: {type: "User", id: "bob"}}
           parents:
-            - "Role::auditors"
+            - {__entity: {type: "Role", id: "auditors"}}
           attrs: {}
-        "Role::auditors":
+        - uid: {__entity: {type: "Role", id: "auditors"}}
           parents: []
           attrs: {}
     want_result: "permit"

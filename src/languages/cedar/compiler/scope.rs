@@ -2,21 +2,24 @@
 // Licensed under the MIT License.
 
 use super::error::{CompilerError, Result};
-use crate::languages::cedar::ast::*;
-use alloc::vec::Vec;
-
 use super::helpers::path_to_string;
 use super::Compiler;
+use crate::languages::cedar::ast::*;
 
 impl Compiler {
     pub(super) fn compile_scope(&mut self, scope: &Scope) -> Result<u8> {
+        self.with_register_scope(|this| this.compile_scope_inner(scope))
+    }
+
+    fn compile_scope_inner(&mut self, scope: &Scope) -> Result<u8> {
         self.with_span(&scope.span, |this| {
             let principal_match = this.compile_principal(&scope.principal)?;
-            let action_match = this.compile_action(&scope.action)?;
-            let resource_match = this.compile_resource(&scope.resource)?;
-
-            let tmp = this.emit_and(principal_match, action_match)?;
-            this.emit_and(tmp, resource_match)
+            this.compile_short_circuit(principal_match, false, |this| {
+                let action_match = this.compile_action(&scope.action)?;
+                this.compile_short_circuit(action_match, false, |this| {
+                    this.compile_resource(&scope.resource)
+                })
+            })
         })
     }
 
@@ -81,38 +84,62 @@ impl Compiler {
             } => {
                 let type_reg = this.emit_load_literal(path_to_string(path)?)?;
                 let is_reg = this.emit_cedar_is(subject_reg, type_reg)?;
-                if let Some(category) = category.as_ref() {
-                    let entity_reg = this.compile_entity_or_template(category, is_principal)?;
-                    let in_check = this.emit_cedar_in(subject_reg, entity_reg)?;
-                    this.emit_and(is_reg, in_check)
-                } else {
-                    Ok(is_reg)
-                }
+                category.as_ref().map_or(Ok(is_reg), |category| {
+                    this.compile_short_circuit(is_reg, false, |this| {
+                        let entity_reg = this.compile_entity_or_template(category, is_principal)?;
+                        this.emit_cedar_in(subject_reg, entity_reg)
+                    })
+                })
             }
         })
     }
 
     pub(super) fn compile_conditions(&mut self, conditions: &[Condition]) -> Result<u8> {
-        let mut regs = Vec::new();
+        self.with_register_scope(|this| this.compile_conditions_inner(conditions))
+    }
 
+    fn compile_conditions_inner(&mut self, conditions: &[Condition]) -> Result<u8> {
+        let registers = self.live_registers;
+        let mut conditions = conditions.iter();
+        let Some(first) = conditions.next() else {
+            return self.emit_load_bool(true);
+        };
+        let mut combined = self.compile_condition(first)?;
         for condition in conditions {
-            let reg = self.with_span(&condition.span, |this| {
-                let mut expr_regs = Vec::new();
-                for expr in &condition.exprs {
-                    expr_regs.push(this.compile_expr(expr)?);
-                }
-
-                let combined = this.fold_and(expr_regs)?;
-                let reg = match condition.ctype {
-                    ConditionType::When => combined,
-                    ConditionType::Unless => this.emit_not(combined)?,
-                };
-                Ok(reg)
+            combined = self.with_span(&condition.span, |this| {
+                this.compile_short_circuit(combined, false, |this| {
+                    this.compile_condition(condition)
+                })
             })?;
-            regs.push(reg);
+            self.restore_registers(registers, combined);
         }
+        Ok(combined)
+    }
 
-        self.fold_and(regs)
+    fn compile_condition(&mut self, condition: &Condition) -> Result<u8> {
+        self.with_register_scope(|this| this.compile_condition_inner(condition))
+    }
+
+    fn compile_condition_inner(&mut self, condition: &Condition) -> Result<u8> {
+        let registers = self.live_registers;
+        self.with_span(&condition.span, |this| {
+            let mut exprs = condition.exprs.iter();
+            let mut body = match exprs.next() {
+                Some(expr) => this.compile_expr(expr)?,
+                None => this.emit_load_bool(true)?,
+            };
+            this.emit_assert_boolean(body)?;
+            for expr in exprs {
+                body = this.with_span(expr.span(), |this| {
+                    this.compile_short_circuit(body, false, |this| this.compile_expr(expr))
+                })?;
+                this.restore_registers(registers, body);
+            }
+            match condition.ctype {
+                ConditionType::When => Ok(body),
+                ConditionType::Unless => this.emit_not(body),
+            }
+        })
     }
 
     fn compile_entity_or_template(

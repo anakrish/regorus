@@ -8,24 +8,24 @@ cases:
         permit(principal in User::"friends", action == Action::"view", resource in Photo::"album1")
         when { resource has "public" };
     input:
-      principal: "User::alice"
-      action: "Action::view"
-      resource: "Photo::p1"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "Photo", id: "p1"}}
       context: {}
       entities:
-        "User::alice":
+        - uid: {__entity: {type: "User", id: "alice"}}
           parents:
-            - "User::friends"
+            - {__entity: {type: "User", id: "friends"}}
           attrs: {}
-        "User::friends":
+        - uid: {__entity: {type: "User", id: "friends"}}
           parents: []
           attrs: {}
-        "Photo::p1":
+        - uid: {__entity: {type: "Photo", id: "p1"}}
           parents:
-            - "Photo::album1"
+            - {__entity: {type: "Photo", id: "album1"}}
           attrs:
             public: true
-        "Photo::album1":
+        - uid: {__entity: {type: "Photo", id: "album1"}}
           parents: []
           attrs: {}
     want_result: "permit"
@@ -38,9 +38,9 @@ cases:
         forbid(principal == User::"teller", action == Action::"transfer", resource == Account::"acct1")
         when { context.amount > 5000 };
     input:
-      principal: "User::teller"
-      action: "Action::transfer"
-      resource: "Account::acct1"
+      principal: {__entity: {type: "User", id: "teller"}}
+      action: {__entity: {type: "Action", id: "transfer"}}
+      resource: {__entity: {type: "Account", id: "acct1"}}
       context:
         amount: 2500
       entities: {}
@@ -54,9 +54,9 @@ cases:
         forbid(principal == User::"teller", action == Action::"transfer", resource == Account::"acct1")
         when { context.amount > 5000 };
     input:
-      principal: "User::teller"
-      action: "Action::transfer"
-      resource: "Account::acct1"
+      principal: {__entity: {type: "User", id: "teller"}}
+      action: {__entity: {type: "Action", id: "transfer"}}
+      resource: {__entity: {type: "Account", id: "acct1"}}
       context:
         amount: 9000
       entities: {}

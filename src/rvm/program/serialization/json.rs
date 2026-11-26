@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 
 use super::super::metadata::ProgramMetadata;
 use super::super::types::{BuiltinInfo, RuleInfo, SourceFile, SpanInfo};
+use super::value::{BinaryValue, BinaryValueRef, BinaryValueSlice};
 use super::Program;
 use crate::rvm::instructions::InstructionData;
 use crate::rvm::Instruction;
@@ -19,12 +20,31 @@ impl Program {
         self.validate_limits()?;
         self.validate_serialization_depth()?;
         // json! unwraps serialization errors, so convert fallible Value fields first.
-        let annotations = serde_json::to_value(&self.metadata.annotations)
-            .map_err(|e| format!("JSON serialization failed: {e}"))?;
-        let literals = serde_json::to_value(&self.literals)
-            .map_err(|e| format!("JSON serialization failed: {e}"))?;
-        let rule_tree = serde_json::to_value(&self.rule_tree)
-            .map_err(|e| format!("JSON serialization failed: {e}"))?;
+        let typed_values = self.metadata.language == "cedar";
+        let annotations = if typed_values {
+            serde_json::to_value(
+                self.metadata
+                    .annotations
+                    .iter()
+                    .map(|(key, value)| (key, BinaryValueRef(value)))
+                    .collect::<alloc::collections::BTreeMap<_, _>>(),
+            )
+        } else {
+            serde_json::to_value(&self.metadata.annotations)
+        }
+        .map_err(|e| format!("JSON serialization failed: {e}"))?;
+        let literals = if typed_values {
+            serde_json::to_value(BinaryValueSlice(&self.literals))
+        } else {
+            serde_json::to_value(&self.literals)
+        }
+        .map_err(|e| format!("JSON serialization failed: {e}"))?;
+        let rule_tree = if typed_values {
+            serde_json::to_value(BinaryValueRef(&self.rule_tree))
+        } else {
+            serde_json::to_value(&self.rule_tree)
+        }
+        .map_err(|e| format!("JSON serialization failed: {e}"))?;
         let json_data = serde_json::json!({
             "metadata": {
                 "compiler_version": self.metadata.compiler_version,
@@ -61,7 +81,8 @@ impl Program {
             "sources": self.sources,
             "rule_infos": self.rule_infos,
             "instruction_spans": self.instruction_spans,
-            "rule_tree": rule_tree
+            "rule_tree": rule_tree,
+            "value_encoding": if typed_values { "typed-v4" } else { "json" }
         });
 
         serde_json::to_string_pretty(&json_data)
@@ -70,10 +91,14 @@ impl Program {
 
     /// Deserialize program from JSON format
     pub fn deserialize_json(data: &str) -> Result<Program, String> {
-        // Leave room for the format envelope around independently bounded values.
-        let json_data =
-            crate::utils::json::from_str(data, crate::utils::depth::MAX_DEPTH.saturating_add(8))
-                .map_err(|e| format!("JSON parsing failed: {e}"))?;
+        // Typed object values add enum, sequence, and entry envelopes per level.
+        let json_data = crate::utils::json::from_str(
+            data,
+            crate::utils::depth::MAX_DEPTH
+                .saturating_mul(3)
+                .saturating_add(8),
+        )
+        .map_err(|e| format!("JSON parsing failed: {e}"))?;
 
         let metadata = json_data
             .get("metadata")
@@ -103,21 +128,29 @@ impl Program {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        #[allow(clippy::needless_borrowed_reference)]
-        let annotations: alloc::collections::BTreeMap<String, Value> = match metadata
-            .get("annotations")
-        {
-            Some(&serde_json::Value::Object(ref map)) => {
-                let mut result = alloc::collections::BTreeMap::new();
-                for (k, json_val) in map {
-                    let val = serde_json::from_value::<Value>(json_val.clone())
-                        .map_err(|e| format!("Annotation '{}' deserialization failed: {}", k, e))?;
-                    result.insert(k.clone(), val);
-                }
-                result
-            }
-            _ => alloc::collections::BTreeMap::new(),
+        let typed_values = match json_data.get("value_encoding").and_then(|v| v.as_str()) {
+            Some("typed-v4") => true,
+            Some("json") | None if language != "cedar" => false,
+            _ => return Err("Unsupported value encoding; recompile the program".to_string()),
         };
+        #[allow(clippy::needless_borrowed_reference)]
+        let annotations: alloc::collections::BTreeMap<String, Value> =
+            match metadata.get("annotations") {
+                Some(&serde_json::Value::Object(ref map)) => {
+                    let mut result = alloc::collections::BTreeMap::new();
+                    for (k, json_val) in map {
+                        let val = if typed_values {
+                            serde_json::from_value::<BinaryValue>(json_val.clone()).map(|v| v.0)
+                        } else {
+                            serde_json::from_value::<Value>(json_val.clone())
+                        }
+                        .map_err(|e| format!("Annotation '{}' deserialization failed: {}", k, e))?;
+                        result.insert(k.clone(), val);
+                    }
+                    result
+                }
+                _ => alloc::collections::BTreeMap::new(),
+            };
         let rego_v0 = metadata
             .get("rego_v0")
             .and_then(|v| v.as_bool())
@@ -169,12 +202,24 @@ impl Program {
             serde_json::from_value(instruction_data_json.clone())
                 .map_err(|e| format!("Failed to deserialize instruction_data: {}", e))?;
 
-        let literals: Vec<Value> = json_data
-            .get("literals")
-            .map(|v| serde_json::from_value(v.clone()))
-            .transpose()
-            .map_err(|e| format!("Literals deserialization failed: {e}"))?
-            .unwrap_or_default();
+        let literals: Vec<Value> = if typed_values {
+            json_data
+                .get("literals")
+                .map(|v| serde_json::from_value::<Vec<BinaryValue>>(v.clone()))
+                .transpose()
+                .map_err(|e| format!("Literals deserialization failed: {e}"))?
+                .unwrap_or_default()
+                .into_iter()
+                .map(|v| v.0)
+                .collect()
+        } else {
+            json_data
+                .get("literals")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+                .map_err(|e| format!("Literals deserialization failed: {e}"))?
+                .unwrap_or_default()
+        };
 
         let builtin_info_table: Vec<BuiltinInfo> = json_data
             .get("builtin_info_table")
@@ -201,12 +246,21 @@ impl Program {
             .map(|v| serde_json::from_value(v.clone()).unwrap_or_default())
             .unwrap_or_default();
 
-        let rule_tree: Value = json_data
-            .get("rule_tree")
-            .map(|v| serde_json::from_value(v.clone()))
-            .transpose()
-            .map_err(|e| format!("Rule tree deserialization failed: {e}"))?
-            .unwrap_or_else(Value::new_object);
+        let rule_tree: Value = if typed_values {
+            json_data
+                .get("rule_tree")
+                .map(|v| serde_json::from_value::<BinaryValue>(v.clone()))
+                .transpose()
+                .map_err(|e| format!("Rule tree deserialization failed: {e}"))?
+                .map_or_else(Value::new_object, |v| v.0)
+        } else {
+            json_data
+                .get("rule_tree")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+                .map_err(|e| format!("Rule tree deserialization failed: {e}"))?
+                .unwrap_or_else(Value::new_object)
+        };
 
         let mut program = Program {
             instructions,

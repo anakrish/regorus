@@ -1,0 +1,86 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+cases:
+  - note: strings_decode_literals_and_escaped_scope_entities
+    policies:
+      - |
+        permit(principal == User::"ali\x63e", action == Action::"\u{76}iew", resource == File::"a\0b")
+        when { context.value == "\0\t\r\n\"\\\'\x41\u{1f600}café" };
+    input:
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "a\0b"}}
+      context:
+        value: "\0\t\r\n\"\\'A😀café"
+      entities: {}
+    want_result: permit
+
+  - note: strings_decode_entity_expressions_and_attribute_names
+    policies:
+      - |
+        permit(principal, action, resource) when {
+          principal == User::"\u{61}lice" &&
+          context has "na\x6de" &&
+          context["na\u{6d}e"] == "héllo\n"
+        };
+    input:
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
+      context:
+        name: "héllo\n"
+      entities: {}
+    want_result: permit
+
+  - note: strings_decode_once_not_recursively
+    policies:
+      - |
+        permit(principal, action, resource) when { context.value == "\\n" };
+    input:
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
+      context:
+        value: "\n"
+      entities: {}
+    want_result: deny
+
+  - note: strings_decode_like_pattern_escapes
+    policies:
+      - |
+        permit(principal, action, resource) when { context.value like "\u{68}é*\n" };
+    input:
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
+      context:
+        value: "héllo\n"
+      entities: {}
+    want_result: permit
+
+  - note: strings_like_literal_star_and_backslash
+    policies:
+      - |
+        permit(principal, action, resource) when { context.value like "\\\*" };
+    input:
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
+      context:
+        value: '\*'
+      entities: {}
+    want_result: permit
+
+  - note: strings_like_escaped_star_is_not_wildcard
+    policies:
+      - |
+        permit(principal, action, resource) when { context.value like "\*" };
+    input:
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
+      context:
+        value: anything
+      entities: {}
+    want_result: deny

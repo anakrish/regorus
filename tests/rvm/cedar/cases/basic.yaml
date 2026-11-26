@@ -7,9 +7,9 @@ cases:
       - |
         permit(principal == User::"alice", action == Action::"view", resource == File::"foo");
     input:
-      principal: "User::alice"
-      action: "Action::view"
-      resource: "File::foo"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
       context: {}
       entities: {}
     want_result: "permit"
@@ -19,9 +19,9 @@ cases:
       - |
         forbid(principal == User::"alice", action == Action::"delete", resource == File::"foo");
     input:
-      principal: "User::alice"
-      action: "Action::delete"
-      resource: "File::foo"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "delete"}}
+      resource: {__entity: {type: "File", id: "foo"}}
       context: {}
       entities: {}
     want_result: "deny"
@@ -31,9 +31,9 @@ cases:
       - |
         permit(principal == User::"alice", action == Action::"view", resource == File::"foo");
     input:
-      principal: "User::bob"
-      action: "Action::view"
-      resource: "File::foo"
+      principal: {__entity: {type: "User", id: "bob"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
       context: {}
       entities: {}
     want_result: "deny"
@@ -44,18 +44,18 @@ cases:
         permit(principal in User::"admins", action == Action::"view", resource == File::"foo")
         when { context.ip like "10.*" && principal has "department" };
     input:
-      principal: "User::alice"
-      action: "Action::view"
-      resource: "File::foo"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "File", id: "foo"}}
       context:
         ip: "10.0.5.2"
       entities:
-        "User::alice":
+        - uid: {__entity: {type: "User", id: "alice"}}
           parents:
-            - "User::admins"
+            - {__entity: {type: "User", id: "admins"}}
           attrs:
             department: "eng"
-        "User::admins":
+        - uid: {__entity: {type: "User", id: "admins"}}
           parents: []
           attrs: {}
     want_result: "permit"

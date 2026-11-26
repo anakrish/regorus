@@ -12,20 +12,20 @@ cases:
         forbid(principal == User::"owner", action == Action::"update", resource == Doc::"plan")
         when { context.risk > 5 };
     input:
-      principal: "User::alice"
-      action: "Action::update"
-      resource: "Doc::plan"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "update"}}
+      resource: {__entity: {type: "Doc", id: "plan"}}
       context:
         risk: 3
       entities:
-        "User::alice":
+        - uid: {__entity: {type: "User", id: "alice"}}
           parents:
-            - "User::editors"
+            - {__entity: {type: "User", id: "editors"}}
           attrs: {}
-        "User::editors":
+        - uid: {__entity: {type: "User", id: "editors"}}
           parents: []
           attrs: {}
-        "User::suspended":
+        - uid: {__entity: {type: "User", id: "suspended"}}
           parents: []
           attrs: {}
     want_result: "permit"
@@ -40,19 +40,19 @@ cases:
         forbid(principal == User::"owner", action == Action::"update", resource == Doc::"plan")
         when { context.risk > 5 };
     input:
-      principal: "User::owner"
-      action: "Action::update"
-      resource: "Doc::plan"
+      principal: {__entity: {type: "User", id: "owner"}}
+      action: {__entity: {type: "Action", id: "update"}}
+      resource: {__entity: {type: "Doc", id: "plan"}}
       context:
         risk: 7
       entities:
-        "User::owner":
+        - uid: {__entity: {type: "User", id: "owner"}}
           parents: []
           attrs: {}
-        "User::editors":
+        - uid: {__entity: {type: "User", id: "editors"}}
           parents: []
           attrs: {}
-        "User::suspended":
+        - uid: {__entity: {type: "User", id: "suspended"}}
           parents: []
           attrs: {}
     want_result: "deny"
@@ -67,21 +67,21 @@ cases:
         forbid(principal == User::"owner", action == Action::"update", resource == Doc::"plan")
         when { context.risk > 5 };
     input:
-      principal: "User::bob"
-      action: "Action::update"
-      resource: "Doc::plan"
+      principal: {__entity: {type: "User", id: "bob"}}
+      action: {__entity: {type: "Action", id: "update"}}
+      resource: {__entity: {type: "Doc", id: "plan"}}
       context:
         risk: 2
       entities:
-        "User::bob":
+        - uid: {__entity: {type: "User", id: "bob"}}
           parents:
-            - "User::editors"
-            - "User::suspended"
+            - {__entity: {type: "User", id: "editors"}}
+            - {__entity: {type: "User", id: "suspended"}}
           attrs: {}
-        "User::editors":
+        - uid: {__entity: {type: "User", id: "editors"}}
           parents: []
           attrs: {}
-        "User::suspended":
+        - uid: {__entity: {type: "User", id: "suspended"}}
           parents: []
           attrs: {}
     want_result: "deny"
@@ -96,19 +96,19 @@ cases:
         forbid(principal == User::"owner", action == Action::"update", resource == Doc::"plan")
         when { context.risk > 5 };
     input:
-      principal: "User::charlie"
-      action: "Action::update"
-      resource: "Doc::plan"
+      principal: {__entity: {type: "User", id: "charlie"}}
+      action: {__entity: {type: "Action", id: "update"}}
+      resource: {__entity: {type: "Doc", id: "plan"}}
       context:
         risk: 1
       entities:
-        "User::charlie":
+        - uid: {__entity: {type: "User", id: "charlie"}}
           parents: []
           attrs: {}
-        "User::editors":
+        - uid: {__entity: {type: "User", id: "editors"}}
           parents: []
           attrs: {}
-        "User::suspended":
+        - uid: {__entity: {type: "User", id: "suspended"}}
           parents: []
           attrs: {}
     want_result: "deny"
@@ -121,9 +121,9 @@ cases:
         forbid(principal == User::"alice", action == Action::"read", resource == Doc::"plan")
         when { context.stage == "release" };
     input:
-      principal: "User::alice"
-      action: "Action::read"
-      resource: "Doc::plan"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "read"}}
+      resource: {__entity: {type: "Doc", id: "plan"}}
       context:
         stage: "release"
       entities: {}
@@ -136,9 +136,9 @@ cases:
         permit(principal == User::"alice", action == Action::"read", resource == Doc::"plan")
         when { context.age > "30" };
     input:
-      principal: "User::alice"
-      action: "Action::read"
-      resource: "Doc::plan"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "read"}}
+      resource: {__entity: {type: "Doc", id: "plan"}}
       context:
         age: 30
       entities: {}
@@ -151,9 +151,9 @@ cases:
         permit(principal == User::"alice", action == Action::"read", resource == Doc::"plan")
         when { context.age > "30" };
     input:
-      principal: "User::alice"
-      action: "Action::read"
-      resource: "Doc::plan"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "read"}}
+      resource: {__entity: {type: "Doc", id: "plan"}}
       context:
         age: 30
       entities: {}

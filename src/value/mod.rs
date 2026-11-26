@@ -13,8 +13,15 @@
 
 mod array;
 mod dom;
+#[cfg(feature = "cedar")]
+mod extension;
 mod object;
 mod set;
+#[cfg(feature = "cedar")]
+pub use extension::{
+    CedarDatetime, CedarDecimal, CedarDuration, CedarIp, ExtensionValue, InvalidCedarDecimal,
+    InvalidCedarIp, InvalidCedarTime,
+};
 
 #[cfg(feature = "std")]
 mod interning;
@@ -65,6 +72,9 @@ use crate::*;
 //     - [`Value::Object`] keys can be other values, not just strings.
 ///    - [`Value::Number`] has at least 100 digits of precision for computations.
 ///
+/// The `cedar` feature also adds entity UID and typed extension scalars, distinct
+/// from strings and records.
+///
 /// Value can be efficiently cloned due to the use of reference counting.
 /// Container release, comparisons, Debug formatting, and JSON output through
 /// [`Display`](fmt::Display) and [`Value::to_json_str`] use iterative traversal.
@@ -108,6 +118,15 @@ pub enum Value {
     /// Undefined value.
     /// Used to indicate the absence of a value.
     Undefined,
+
+    /// A Cedar entity UID, with its type and ID kept separate from strings and records.
+    /// Generic JSON serialization rejects this scalar; typed program serialization preserves it.
+    #[cfg(feature = "cedar")]
+    Entity(Rc<str>, Rc<str>),
+
+    /// A typed Cedar extension scalar, preserved only by typed serialization.
+    #[cfg(feature = "cedar")]
+    Extension(Rc<ExtensionValue>),
 }
 
 // Drain final owners explicitly. `into_inner` also handles concurrent Arc
@@ -225,6 +244,12 @@ fn compare_frames<E>(
                 }
                 (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
                 (Value::Number(a), Value::Number(b)) => a.cmp(b),
+                #[cfg(feature = "cedar")]
+                (Value::Entity(at, ai), Value::Entity(bt, bi)) => {
+                    at.cmp(bt).then_with(|| ai.cmp(bi))
+                }
+                #[cfg(feature = "cedar")]
+                (Value::Extension(a), Value::Extension(b)) => a.cmp(b),
                 (Value::String(a), Value::String(b)) => {
                     if equality.is_none() {
                         a.cmp(b)
@@ -380,6 +405,10 @@ impl fmt::Display for ValueSummary<'_> {
             Value::Set(s) => write!(f, "Set(len={})", s.len()),
             Value::Object(o) => write!(f, "Object(len={})", o.len()),
             Value::Undefined => f.write_str("Undefined"),
+            #[cfg(feature = "cedar")]
+            Value::Entity(_, _) => f.write_str("Entity"),
+            #[cfg(feature = "cedar")]
+            Value::Extension(_) => f.write_str("Extension"),
         }
     }
 }
@@ -394,6 +423,10 @@ const fn value_rank(value: &Value) -> u8 {
         Value::Set(_) => 5,
         Value::Object(_) => 6,
         Value::Undefined => 7,
+        #[cfg(feature = "cedar")]
+        Value::Entity(_, _) => 8,
+        #[cfg(feature = "cedar")]
+        Value::Extension(_) => 9,
     }
 }
 
@@ -780,6 +813,14 @@ fn debug_values(first: DebugFrame<'_>, f: &mut fmt::Formatter<'_>) -> fmt::Resul
                 Value::Bool(v) => debug_leaf("Bool", v, depth, f)?,
                 Value::Number(v) => debug_leaf("Number", v, depth, f)?,
                 Value::String(v) => debug_leaf("String", v, depth, f)?,
+                #[cfg(feature = "cedar")]
+                Value::Entity(entity_type, id) => {
+                    debug_leaf("Entity", &(entity_type, id), depth, f)?;
+                }
+                #[cfg(feature = "cedar")]
+                Value::Extension(value) => {
+                    debug_leaf("Extension", value, depth, f)?;
+                }
                 Value::Array(a) => {
                     f.write_str("Array(")?;
                     let child_depth = depth.saturating_add(1);
@@ -1075,6 +1116,14 @@ impl Serialize for SerializeWithBudget<'_, Value> {
 
             // display undefined as a special string
             Value::Undefined => serializer.serialize_str("<undefined>"),
+            #[cfg(feature = "cedar")]
+            Value::Entity(_, _) => Err(serde::ser::Error::custom(
+                "Cedar entity requires typed program serialization",
+            )),
+            #[cfg(feature = "cedar")]
+            Value::Extension(_) => Err(serde::ser::Error::custom(
+                "Cedar extension requires typed program serialization",
+            )),
         }
     }
 }

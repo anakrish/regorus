@@ -9,9 +9,9 @@ cases:
         when { context.level >= 3 && context.env == "prod" }
         unless { context.freeze == true };
     input:
-      principal: "User::alice"
-      action: "Action::deploy"
-      resource: "App::svc"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "deploy"}}
+      resource: {__entity: {type: "App", id: "svc"}}
       context:
         level: 4
         env: "prod"
@@ -26,9 +26,9 @@ cases:
         when { context.level >= 3 && context.env == "prod" }
         unless { context.freeze == true };
     input:
-      principal: "User::alice"
-      action: "Action::deploy"
-      resource: "App::svc"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "deploy"}}
+      resource: {__entity: {type: "App", id: "svc"}}
       context:
         level: 4
         env: "prod"
@@ -43,9 +43,9 @@ cases:
         when { context.level >= 3 && context.env == "prod" }
         unless { context.freeze == true };
     input:
-      principal: "User::alice"
-      action: "Action::deploy"
-      resource: "App::svc"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "deploy"}}
+      resource: {__entity: {type: "App", id: "svc"}}
       context:
         level: 2
         env: "dev"
@@ -59,9 +59,9 @@ cases:
         permit(principal == User::"alice", action == Action::"read", resource == File::"foo")
         when { false && context.level > 1 };
     input:
-      principal: "User::alice"
-      action: "Action::read"
-      resource: "File::foo"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "read"}}
+      resource: {__entity: {type: "File", id: "foo"}}
       context:
         level: 2
       entities: {}
@@ -73,9 +73,9 @@ cases:
         permit(principal == User::"alice", action == Action::"read", resource == File::"foo")
         when { true || context.level > 1 };
     input:
-      principal: "User::alice"
-      action: "Action::read"
-      resource: "File::foo"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "read"}}
+      resource: {__entity: {type: "File", id: "foo"}}
       context:
         level: 2
       entities: {}
@@ -87,9 +87,9 @@ cases:
         permit(principal == User::"alice", action == Action::"deploy", resource == App::"svc")
         when { context.meta.owner == "alice" && context.meta.level >= 2 };
     input:
-      principal: "User::alice"
-      action: "Action::deploy"
-      resource: "App::svc"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "deploy"}}
+      resource: {__entity: {type: "App", id: "svc"}}
       context:
         meta:
           owner: "alice"
@@ -103,9 +103,9 @@ cases:
         permit(principal == User::"alice", action == Action::"read", resource == File::"foo")
         when { context.age > "30" };
     input:
-      principal: "User::alice"
-      action: "Action::read"
-      resource: "File::foo"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "read"}}
+      resource: {__entity: {type: "File", id: "foo"}}
       context:
         age: 30
       entities: {}
@@ -117,9 +117,9 @@ cases:
         permit(principal == User::"alice", action == Action::"read", resource == File::"foo")
         when { context has "optional" };
     input:
-      principal: "User::alice"
-      action: "Action::read"
-      resource: "File::foo"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "read"}}
+      resource: {__entity: {type: "File", id: "foo"}}
       context: {}
       entities: {}
     want_result: "deny"
@@ -130,9 +130,9 @@ cases:
         permit(principal == User::"alice", action == Action::"read", resource == File::"foo")
         when { context.missing.value == 1 };
     input:
-      principal: "User::alice"
-      action: "Action::read"
-      resource: "File::foo"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "read"}}
+      resource: {__entity: {type: "File", id: "foo"}}
       context: {}
       entities: {}
     error: "Assertion failed"

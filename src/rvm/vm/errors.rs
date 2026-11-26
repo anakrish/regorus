@@ -14,6 +14,12 @@ use thiserror::Error;
 /// Display and Debug summarize payloads; [`DiagnosticValue`] fields retain their original data.
 #[derive(Error, Clone, PartialEq)]
 pub enum VmError {
+    #[cfg(feature = "cedar")]
+    #[error("{error} (pc={pc})")]
+    CedarEvaluation {
+        error: crate::languages::cedar::authorization::EvaluationError,
+        pc: usize,
+    },
     #[error("Rule call depth exceeded limit {limit} (pc={pc})")]
     RuleCallDepthExceeded { limit: usize, pc: usize },
 
@@ -344,6 +350,8 @@ pub enum VmError {
 impl core::fmt::Debug for VmError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let name = match *self {
+            #[cfg(feature = "cedar")]
+            Self::CedarEvaluation { .. } => "CedarEvaluation",
             Self::RuleCallDepthExceeded { .. } => "RuleCallDepthExceeded",
             Self::InstructionLimitExceeded { .. } => "InstructionLimitExceeded",
             Self::TimeLimitExceeded { .. } => "TimeLimitExceeded",
@@ -474,6 +482,15 @@ impl From<anyhow::Error> for VmError {
         if let Some(overflow) = err.downcast_ref::<crate::number::NumericOverflowError>() {
             return VmError::NumericOverflow {
                 operation: overflow.operation(),
+                pc: 0,
+            };
+        }
+        #[cfg(feature = "cedar")]
+        if let Some(error) =
+            err.downcast_ref::<crate::languages::cedar::authorization::EvaluationError>()
+        {
+            return VmError::CedarEvaluation {
+                error: error.clone(),
                 pc: 0,
             };
         }

@@ -218,6 +218,25 @@ fn run_ci_suite(config: CiSuiteConfig) -> Result<()> {
         &config.opa_features,
     )?;
 
+    run_ci_cargo_step(
+        &workspace,
+        "test",
+        config.release,
+        config.frozen,
+        Some("cedar"),
+        &["--test", "mod", "cedar"],
+        "Cedar adapter and VM tests (ci)",
+    )?;
+    run_ci_cargo_step(
+        &workspace,
+        "test",
+        config.release,
+        config.frozen,
+        Some("cedar"),
+        &["--test", "cedar", "--", "--passing"],
+        "Cedar upstream decision baseline (ci)",
+    )?;
+
     if config.include_azure_policy {
         run_ci_cargo_step(
             &workspace,

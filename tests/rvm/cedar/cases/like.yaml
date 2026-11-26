@@ -8,9 +8,9 @@ cases:
         permit(principal == User::"alice", action == Action::"read", resource == File::"notes")
         when { context.path like "/home/*" && context.path like "/home/?lice/*" };
     input:
-      principal: "User::alice"
-      action: "Action::read"
-      resource: "File::notes"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "read"}}
+      resource: {__entity: {type: "File", id: "notes"}}
       context:
         path: "/home/alice/docs"
       entities: {}
@@ -22,9 +22,9 @@ cases:
         permit(principal == User::"alice", action == Action::"read", resource == File::"notes")
         when { context.path like "/home/*" && context.path like "/home/?lice/*" };
     input:
-      principal: "User::alice"
-      action: "Action::read"
-      resource: "File::notes"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "read"}}
+      resource: {__entity: {type: "File", id: "notes"}}
       context:
         path: "/var/alice"
       entities: {}
@@ -36,9 +36,9 @@ cases:
         permit(principal == User::"alice", action == Action::"read", resource == File::"notes")
         when { context.path like "*" };
     input:
-      principal: "User::alice"
-      action: "Action::read"
-      resource: "File::notes"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "read"}}
+      resource: {__entity: {type: "File", id: "notes"}}
       context:
         path: "docs/readme"
       entities: {}
@@ -50,9 +50,9 @@ cases:
         permit(principal == User::"alice", action == Action::"read", resource == File::"notes")
         when { context.path like "/home/alice" };
     input:
-      principal: "User::alice"
-      action: "Action::read"
-      resource: "File::notes"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "read"}}
+      resource: {__entity: {type: "File", id: "notes"}}
       context:
         path: "/home/alice"
       entities: {}

@@ -66,6 +66,10 @@ pub fn get_type(value: &Value) -> &str {
         Value::Object(_) => "object",
         Value::Set(_) => "set",
         Value::Undefined => "undefined",
+        #[cfg(feature = "cedar")]
+        Value::Entity(_, _) => "entity",
+        #[cfg(feature = "cedar")]
+        Value::Extension(_) => "extension",
     }
 }
 

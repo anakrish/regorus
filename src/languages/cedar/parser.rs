@@ -3,14 +3,16 @@
 
 use crate::languages::cedar::ast::*;
 use crate::languages::cedar::parser_error::{ParserError, Result, SpannedParserError};
-use crate::lexer::{Lexer, Source, Token, TokenKind};
+use crate::lexer::{decode_cedar_string, Lexer, Source, Token, TokenKind};
 use crate::number::Number;
 use crate::Value;
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::{String, ToString as _};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::num::NonZeroU32;
 use core::str::FromStr as _;
 
 #[derive(Debug)]
@@ -39,10 +41,14 @@ impl<'source> Parser<'source> {
 
     pub fn new(source: &'source Source) -> Result<Self> {
         let mut lexer = Lexer::new(source);
+        // Cedar permits generated long lines. Positions are unpacked u32 values;
+        // retain checked cursor arithmetic and Source's independent size/line limits.
+        lexer.set_max_col(NonZeroU32::MAX);
         lexer.set_unknown_char_is_symbol(true);
         lexer.set_comment_starts_with_double_slash(true);
         lexer.set_double_colon_token(true);
         lexer.set_enable_logical_tokens(true);
+        lexer.set_cedar_strings(true);
         let tok = lexer.next_token().map_err(|err| {
             SpannedParserError::new(ParserError::Message {
                 message: format!("{err}"),
@@ -175,7 +181,7 @@ impl<'source> Parser<'source> {
             if self.tok.0 != TokenKind::String {
                 return Err(self.error_here("expecting annotation string"));
             }
-            let value = Value::from(self.token_text());
+            let value = self.string_value(false)?;
             self.next_token()?;
 
             self.expect(")", "while parsing annotation")?;
@@ -262,7 +268,8 @@ impl<'source> Parser<'source> {
 
     fn parse_qualifier(&mut self, is_principal: bool) -> Result<Option<Qualifier>> {
         match self.token_text() {
-            "," => return Ok(None),
+            "," if is_principal => return Ok(None),
+            ")" if !is_principal => return Ok(None),
             "in" | "is" | "==" => (),
             _ => return Err(self.error_here("expecting `in`, `is` or ==")),
         }
@@ -332,7 +339,7 @@ impl<'source> Parser<'source> {
         if self.tok.0 != TokenKind::String {
             return Err(self.error_here("expecting string entity identifier"));
         }
-        path.push(Value::from(self.tok.1.text()));
+        path.push(self.string_value(false)?);
         self.next_token()?;
         Ok(Entity { path })
     }
@@ -475,24 +482,21 @@ impl<'source> Parser<'source> {
         })
     }
 
-    fn parse_ident(&mut self) -> Result<Expr> {
-        let t = if self.tok.0 == TokenKind::Ident {
-            Expr::Ident {
-                span: self.tok.1.clone(),
-                name: Value::String(self.tok.1.text().into()),
-            }
-        } else {
-            return Err(self.error_here("expecting identifier"));
-        };
-        self.next_token()?;
-        Ok(t)
+    fn string_value(&self, pattern: bool) -> Result<Value> {
+        decode_cedar_string(self.tok.1.text(), pattern)
+            .map(Value::from)
+            .map_err(|err| Self::error_at(&self.tok.1, &err.to_string()))
     }
 
     fn parse_str(&mut self) -> Result<Expr> {
+        self.parse_string(false)
+    }
+
+    fn parse_string(&mut self, pattern: bool) -> Result<Expr> {
         let t = if self.tok.0 == TokenKind::String {
             Expr::Str {
                 span: self.tok.1.clone(),
-                value: Value::String(self.tok.1.text().into()),
+                value: self.string_value(pattern)?,
             }
         } else {
             return Err(self.error_here("expecting string"));
@@ -504,24 +508,16 @@ impl<'source> Parser<'source> {
     fn parse_rel_expr(&mut self) -> Result<Expr> {
         let mut span = self.tok.1.clone();
         let mut left = self.parse_add_expr()?;
+        if self.token_text() == "has" {
+            return self.parse_has_expr(span, left);
+        }
         loop {
             let (right, op) = match self.token_text() {
-                "has" => {
-                    self.next_token()?;
-                    let right = match self.tok.0 {
-                        TokenKind::Ident => self.parse_ident()?,
-                        TokenKind::String => self.parse_str()?,
-                        _ => {
-                            return Err(self.error_here("expecting identifer or string"));
-                        }
-                    };
-                    (right, BinOp::Has)
-                }
                 "like" => {
                     self.lexer.set_allow_slash_star_escape(true);
                     self.next_token()?;
                     self.lexer.set_allow_slash_star_escape(false);
-                    (self.parse_str()?, BinOp::Like)
+                    (self.parse_string(true)?, BinOp::Like)
                 }
                 "is" => {
                     self.next_token()?;
@@ -542,6 +538,9 @@ impl<'source> Parser<'source> {
                     continue;
                 }
                 _ => {
+                    if self.token_text() == "has" {
+                        return Err(self.error_here("parenthesize comparisons before `has`"));
+                    }
                     if let Some(op) = self.is_relop() {
                         self.next_token()?;
                         (self.parse_add_expr()?, op)
@@ -559,6 +558,70 @@ impl<'source> Parser<'source> {
             };
         }
         Ok(left)
+    }
+
+    fn parse_has_expr(&mut self, mut span: crate::lexer::Span, expr: Expr) -> Result<Expr> {
+        self.next_token()?;
+        let mut attrs = vec![];
+        if self.tok.0 == TokenKind::String {
+            attrs.push(self.string_value(false)?);
+            // String token spans exclude their surrounding quotes.
+            span.end = self
+                .tok
+                .1
+                .end
+                .checked_add(1)
+                .ok_or_else(|| self.error_here("invalid attribute string span"))?;
+            self.next_token()?;
+        } else {
+            loop {
+                let name = self.token_text();
+                if self.tok.0 != TokenKind::Ident
+                    || !name
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+                    || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    || matches!(
+                        name,
+                        "if" | "then"
+                            | "else"
+                            | "true"
+                            | "false"
+                            | "in"
+                            | "is"
+                            | "has"
+                            | "like"
+                            | "__cedar"
+                    )
+                {
+                    return Err(self.error_here("expecting unreserved Cedar attribute identifier"));
+                }
+                attrs.push(Value::from(name));
+                self.check_memory_limit()?;
+                self.next_token()?;
+                span.end = self.end;
+                if self.token_text() != "." {
+                    break;
+                }
+                self.next_token()?;
+            }
+        }
+        if self.tok.0 != TokenKind::Eof
+            && !matches!(
+                self.token_text(),
+                "&&" | "||" | "then" | "else" | "," | "}" | ")" | "]" | ";"
+            )
+        {
+            return Err(self.error_here(
+                "expecting end of `has` path (dotted identifiers or one string literal)",
+            ));
+        }
+        Ok(Expr::Has {
+            span,
+            expr: Box::new(expr),
+            attrs,
+        })
     }
 
     fn parse_add_expr(&mut self) -> Result<Expr> {
@@ -608,8 +671,38 @@ impl<'source> Parser<'source> {
             _ => return self.parse_member_expr(),
         };
         self.next_token()?;
+        let negative_literal = matches!(op, UnaryOp::Minus) && self.tok.0 == TokenKind::Number;
         let expr = Box::new(self.parse_unary_expr()?);
         span.end = self.end;
+        // Cedar lowers a syntactically negative integer to a literal, but
+        // retains negation of parenthesized expressions as an operator.
+        if negative_literal {
+            if let Expr::Member {
+                expr: ref primary,
+                ref access,
+                ..
+            } = *expr
+            {
+                if access.is_empty() {
+                    if let Expr::Number {
+                        value: Value::Number(ref number),
+                        ..
+                    } = **primary
+                    {
+                        if let Some(number) = number
+                            .as_u64()
+                            .and_then(|n| i128::from(n).checked_neg())
+                            .and_then(|n| i64::try_from(n).ok())
+                        {
+                            return Ok(Expr::Number {
+                                span,
+                                value: Value::from(number),
+                            });
+                        }
+                    }
+                }
+            }
+        }
         Ok(Expr::Unary { span, expr, op })
     }
 
@@ -633,6 +726,7 @@ impl<'source> Parser<'source> {
                         self.next_token()?;
                         let args = self.parse_expr_list(")")?;
                         self.expect(")", "while parsing arguments")?;
+                        access_span.end = self.end;
                         access.push(Access::Call {
                             span: access_span,
                             name,
@@ -651,7 +745,7 @@ impl<'source> Parser<'source> {
                 "[" => {
                     self.next_token()?;
                     let field = if self.tok.0 == TokenKind::String {
-                        Value::from(self.tok.1.text())
+                        self.string_value(false)?
                     } else {
                         return Err(self.error_here("expected string after `[`"));
                     };
@@ -674,14 +768,12 @@ impl<'source> Parser<'source> {
 
     fn parse_expr_list(&mut self, delim: &str) -> Result<Vec<Expr>> {
         let mut exprs = vec![];
-        if self.token_text() != delim {
-            exprs.push(self.parse_expr()?);
-            self.check_memory_limit()?;
-        }
         while self.token_text() != delim {
-            self.expect(",", "while parsing expression list")?;
             exprs.push(self.parse_expr()?);
             self.check_memory_limit()?;
+            if self.token_text() != delim {
+                self.expect(",", "while parsing expression list")?;
+            }
         }
 
         Ok(exprs)
@@ -722,7 +814,7 @@ impl<'source> Parser<'source> {
 
                     match self.tok.0 {
                         TokenKind::String => {
-                            path.push(Value::from(self.tok.1.text()));
+                            path.push(self.string_value(false)?);
                             self.next_token()?;
                             span.end = self.end;
                             Ok(Expr::Entity { span, path })
@@ -730,6 +822,7 @@ impl<'source> Parser<'source> {
                         TokenKind::Symbol if self.token_text() == "(" => {
                             self.expect("(", "while parsing extfun call")?;
                             let args = self.parse_expr_list(")")?;
+                            self.expect(")", "while parsing arguments")?;
                             span.end = self.end;
                             Ok(Expr::ExtFcnCall { span, path, args })
                         }
@@ -768,8 +861,52 @@ impl<'source> Parser<'source> {
                     span.end = self.end;
                     Ok(Expr::List { span, exprs })
                 }
+                "{" => self.parse_record(),
                 _ => Err(self.error_here("expecting primary expression")),
             }
         }
+    }
+
+    fn parse_record(&mut self) -> Result<Expr> {
+        let mut span = self.tok.1.clone();
+        self.expect("{", "while parsing record")?;
+        let mut fields = vec![];
+        let mut keys = BTreeSet::new();
+        while self.token_text() != "}" {
+            let key = match self.tok.0 {
+                TokenKind::String => self.string_value(false)?,
+                TokenKind::Ident
+                    if !matches!(
+                        self.token_text(),
+                        "if" | "then"
+                            | "else"
+                            | "true"
+                            | "false"
+                            | "in"
+                            | "is"
+                            | "has"
+                            | "like"
+                            | "__cedar"
+                    ) =>
+                {
+                    Value::from(self.token_text())
+                }
+                _ => return Err(self.error_here("expecting record attribute identifier or string")),
+            };
+            if !keys.insert(key.clone()) {
+                return Err(self.error_here("duplicate record attribute"));
+            }
+            self.next_token()?;
+            self.expect(":", "after record attribute")?;
+            let value = self.parse_expr()?;
+            fields.push((key, value));
+            self.check_memory_limit()?;
+            if self.token_text() != "}" {
+                self.expect(",", "while parsing record")?;
+            }
+        }
+        self.expect("}", "while parsing record")?;
+        span.end = self.end;
+        Ok(Expr::Record { span, fields })
     }
 }

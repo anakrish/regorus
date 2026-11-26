@@ -8,21 +8,21 @@ cases:
         permit(principal in User::"team", action == Action::"read", resource == Doc::"spec")
         when { principal has "role" && principal is User };
     input:
-      principal: "User::alice"
-      action: "Action::read"
-      resource: "Doc::spec"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "read"}}
+      resource: {__entity: {type: "Doc", id: "spec"}}
       context: {}
       entities:
-        "User::alice":
+        - uid: {__entity: {type: "User", id: "alice"}}
           parents:
-            - "User::devs"
+            - {__entity: {type: "User", id: "devs"}}
           attrs:
             role: "dev"
-        "User::devs":
+        - uid: {__entity: {type: "User", id: "devs"}}
           parents:
-            - "User::team"
+            - {__entity: {type: "User", id: "team"}}
           attrs: {}
-        "User::team":
+        - uid: {__entity: {type: "User", id: "team"}}
           parents: []
           attrs: {}
     want_result: "permit"
@@ -33,16 +33,16 @@ cases:
         permit(principal in User::"team", action == Action::"read", resource == Doc::"spec")
         when { principal has "role" && principal is User };
     input:
-      principal: "User::bob"
-      action: "Action::read"
-      resource: "Doc::spec"
+      principal: {__entity: {type: "User", id: "bob"}}
+      action: {__entity: {type: "Action", id: "read"}}
+      resource: {__entity: {type: "Doc", id: "spec"}}
       context: {}
       entities:
-        "User::bob":
+        - uid: {__entity: {type: "User", id: "bob"}}
           parents:
-            - "User::team"
+            - {__entity: {type: "User", id: "team"}}
           attrs: {}
-        "User::team":
+        - uid: {__entity: {type: "User", id: "team"}}
           parents: []
           attrs: {}
     want_result: "deny"
@@ -52,18 +52,18 @@ cases:
       - |
         permit(principal in User::"groupB", action == Action::"read", resource == Doc::"spec");
     input:
-      principal: "User::groupA"
-      action: "Action::read"
-      resource: "Doc::spec"
+      principal: {__entity: {type: "User", id: "groupA"}}
+      action: {__entity: {type: "Action", id: "read"}}
+      resource: {__entity: {type: "Doc", id: "spec"}}
       context: {}
       entities:
-        "User::groupA":
+        - uid: {__entity: {type: "User", id: "groupA"}}
           parents:
-            - "User::groupB"
+            - {__entity: {type: "User", id: "groupB"}}
           attrs: {}
-        "User::groupB":
+        - uid: {__entity: {type: "User", id: "groupB"}}
           parents:
-            - "User::groupA"
+            - {__entity: {type: "User", id: "groupA"}}
           attrs: {}
     want_result: "permit"
 
@@ -73,12 +73,12 @@ cases:
         permit(principal == User::"alice", action == Action::"read", resource == Doc::"spec")
         when { resource has "owner" };
     input:
-      principal: "User::alice"
-      action: "Action::read"
-      resource: "Doc::spec"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "read"}}
+      resource: {__entity: {type: "Doc", id: "spec"}}
       context: {}
       entities:
-        "Doc::spec":
+        - uid: {__entity: {type: "Doc", id: "spec"}}
           parents: []
           attrs: {}
     want_result: "deny"

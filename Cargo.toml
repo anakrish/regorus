@@ -31,7 +31,7 @@ arc = []
 ast = []
 azure_policy = ["dep:jsonschema", "dep:chrono", "dep:ipnet", "dep:icu_casemap", "dep:hashbrown", "arc", "dashmap", "rvm"]
 azure-rbac = ["regex", "time", "net"]
-cedar = ["rvm", "std", "arc"]
+cedar = ["rvm", "std", "arc", "dep:chrono"]
 base64 = ["dep:data-encoding"]
 base64url = ["dep:data-encoding"]
 coverage = []
@@ -179,6 +179,12 @@ name="opa"
 harness=false
 test=false
 required-features = ["full-opa"]
+
+[[test]]
+name="cedar"
+harness=false
+test=false
+required-features = ["cedar"]
 
 [[test]]
 name="aci"

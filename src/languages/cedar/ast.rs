@@ -100,7 +100,6 @@ pub enum EntityOrTemplate {
 pub enum BinOp {
     Or,
     And,
-    Has,
     Like,
     Less,
     LessEqual,
@@ -140,6 +139,11 @@ pub enum Expr {
         path: Vec<Value>,
         in_expr: Option<Box<Expr>>,
     },
+    Has {
+        span: Span,
+        expr: Box<Expr>,
+        attrs: Vec<Value>,
+    },
     Unary {
         span: Span,
         expr: Box<Expr>,
@@ -158,6 +162,10 @@ pub enum Expr {
     List {
         span: Span,
         exprs: Vec<Expr>,
+    },
+    Record {
+        span: Span,
+        fields: Vec<(Value, Expr)>,
     },
     Entity {
         span: Span,
@@ -214,10 +222,12 @@ impl Expr {
             Expr::If { ref span, .. } => span,
             Expr::Bin { ref span, .. } => span,
             Expr::IsIn { ref span, .. } => span,
+            Expr::Has { ref span, .. } => span,
             Expr::Unary { ref span, .. } => span,
             Expr::Member { ref span, .. } => span,
             Expr::ExtFcnCall { ref span, .. } => span,
             Expr::List { ref span, .. } => span,
+            Expr::Record { ref span, .. } => span,
             Expr::Entity { ref span, .. } => span,
             Expr::Ident { ref span, .. } => span,
             Expr::Var { ref span, .. } => span,

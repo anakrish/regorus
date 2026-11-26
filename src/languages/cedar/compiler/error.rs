@@ -7,6 +7,9 @@ use core::fmt;
 
 #[derive(thiserror::Error, Debug)]
 pub enum CompilerError {
+    #[error(transparent)]
+    Resource(#[from] crate::LimitError),
+
     #[error("unknown builtin `{name}`")]
     UnknownBuiltin { name: String },
 
@@ -24,9 +27,6 @@ pub enum CompilerError {
 
     #[error("member call not supported")]
     MemberCallUnsupported,
-
-    #[error("if expressions are not supported")]
-    IfUnsupported,
 
     #[error("template entities are not supported")]
     TemplateUnsupported,

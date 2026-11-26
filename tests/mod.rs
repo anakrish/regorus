@@ -12,6 +12,11 @@ mod lexer;
 mod parser;
 mod value;
 
+#[cfg(feature = "cedar")]
+#[path = "cedar.rs"]
+#[allow(dead_code)]
+mod cedar_conformance;
+
 #[cfg(feature = "azure_policy")]
 mod azure_policy;
 

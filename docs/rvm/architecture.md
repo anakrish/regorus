@@ -107,7 +107,7 @@ compact binary envelope that stays forward-compatible within a major format
 version:
 
 1. **Header**: magic `REGO` bytes followed by `SERIALIZATION_VERSION` (currently
-  `6`).
+  `11`).
 2. **Section manifest**: four little-endian `u32` lengths for entry points,
   sources, literals, and the rule tree, plus a single-byte `rego_v0` flag.
 3. **Preamble payloads**: each section is encoded with `postcard` using helper
@@ -131,6 +131,22 @@ contain policy sources, so callers must retain the original sources for
 recompilation. Successful current-version loads initialize resolved builtins.
 `Program::can_deserialize` only checks the magic and supported version; it is
 not an integrity check and does not replace `Program::deserialize_binary`.
+
+Version 9 appended a feature-gated typed extension value tag to the existing
+Cedar entity tag. Version 10 extends that closed envelope with exact scaled-i64
+decimal values alongside IPs. Both payloads use validated canonical text when
+encoded and are revalidated when decoded. Decimal text normalization preserves
+all four fractional digits and the full signed-i64 boundary range, without
+floating-point conversion. Version 11 appends distinct datetime and duration
+variants. Datetime payloads are signed-i64 UTC milliseconds (every value is
+reachable through checked offsets); duration payloads use validated canonical
+millisecond text. No record or string implicitly becomes an extension.
+Versions 1–10 return `Partial` for
+recompilation, rather than accepting new tags under an old format version.
+Cedar JSON programs use `value_encoding: "typed-v4"` for literals, the rule tree,
+and annotations, reusing the explicitly tagged binary value bridge. Cedar JSON programs
+without that marker (including `typed-v1`, `typed-v2`, and `typed-v3`) are rejected for recompilation. Ordinary Rego JSON encoding
+and ordinary string/record interpretation are unchanged.
 
 ---
 

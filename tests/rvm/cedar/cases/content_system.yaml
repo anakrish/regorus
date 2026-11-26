@@ -8,14 +8,14 @@ cases:
         permit(principal, action in [Action::"edit", Action::"comment"], resource == Doc::"draft")
         when { principal == resource.owner && context.channel like "internal.*" };
     input:
-      principal: "User::alice"
-      action: "Action::edit"
-      resource: "Doc::draft"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "edit"}}
+      resource: {__entity: {type: "Doc", id: "draft"}}
       context:
         channel: "internal.engineering"
       entities:
-        "Doc::draft":
+        - uid: {__entity: {type: "Doc", id: "draft"}}
           parents: []
           attrs:
-            owner: "User::alice"
+            owner: {__entity: {type: "User", id: "alice"}}
     want_result: "permit"

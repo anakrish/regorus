@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 mod arithmetic;
+#[cfg(feature = "cedar")]
+mod cedar;
 mod comparison;
 mod comprehension;
 mod context;

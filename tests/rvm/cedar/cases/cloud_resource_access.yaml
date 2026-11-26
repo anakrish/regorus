@@ -8,17 +8,17 @@ cases:
         permit(principal in Group::"cloud-admins", action in [Action::"read", Action::"write"], resource == Vm::"prod-1")
         when { context.region == "us-east" };
     input:
-      principal: "User::alice"
-      action: "Action::write"
-      resource: "Vm::prod-1"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "write"}}
+      resource: {__entity: {type: "Vm", id: "prod-1"}}
       context:
         region: "us-east"
       entities:
-        "User::alice":
+        - uid: {__entity: {type: "User", id: "alice"}}
           parents:
-            - "Group::cloud-admins"
+            - {__entity: {type: "Group", id: "cloud-admins"}}
           attrs: {}
-        "Group::cloud-admins":
+        - uid: {__entity: {type: "Group", id: "cloud-admins"}}
           parents: []
           attrs: {}
     want_result: "permit"

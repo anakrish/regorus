@@ -25,6 +25,10 @@ const VARIANT_UNDEFINED: u32 = 7;
 const VARIANT_NUMBER_I64: u32 = 8;
 const VARIANT_NUMBER_U64: u32 = 9;
 const VARIANT_NUMBER_F64: u32 = 10;
+#[cfg(feature = "cedar")]
+const VARIANT_ENTITY: u32 = 11;
+#[cfg(feature = "cedar")]
+const VARIANT_EXTENSION: u32 = 12;
 
 /// Wrapper type for zero-copy binary serialization of a `Value`.
 /// Keeps references into the original data so collections and strings are not cloned.
@@ -100,6 +104,20 @@ impl<'a> Serialize for BinaryValueRef<'a> {
             Value::Undefined => {
                 serializer.serialize_unit_variant("BinaryValue", VARIANT_UNDEFINED, "Undefined")
             }
+            #[cfg(feature = "cedar")]
+            Value::Entity(ref entity_type, ref id) => serializer.serialize_newtype_variant(
+                "BinaryValue",
+                VARIANT_ENTITY,
+                "Entity",
+                &(entity_type.as_ref(), id.as_ref()),
+            ),
+            #[cfg(feature = "cedar")]
+            Value::Extension(ref value) => serializer.serialize_newtype_variant(
+                "BinaryValue",
+                VARIANT_EXTENSION,
+                "Extension",
+                value.as_ref(),
+            ),
         }
     }
 }
@@ -186,6 +204,10 @@ const BINARY_VARIANTS: &[&str] = &[
     "NumberI64",
     "NumberU64",
     "NumberF64",
+    #[cfg(feature = "cedar")]
+    "Entity",
+    #[cfg(feature = "cedar")]
+    "Extension",
 ];
 
 #[derive(Deserialize)]
@@ -202,6 +224,10 @@ enum BinaryVariant {
     NumberI64,
     NumberU64,
     NumberF64,
+    #[cfg(feature = "cedar")]
+    Entity,
+    #[cfg(feature = "cedar")]
+    Extension,
 }
 
 struct BinaryValueVisitor(usize);
@@ -314,8 +340,8 @@ impl<'de> Visitor<'de> for BinaryValueVisitor {
                 Ok(BinaryValue(Value::from(value)))
             }
             (BinaryVariant::Number, variant) => {
-                let numeric = variant.newtype_variant::<&'de str>()?;
-                let number = Number::from_str(numeric).map_err(|_| {
+                let numeric = variant.newtype_variant::<String>()?;
+                let number = Number::from_str(&numeric).map_err(|_| {
                     de::Error::custom(format!("Invalid numeric string '{numeric}'"))
                 })?;
                 Ok(BinaryValue(Value::from(number)))
@@ -342,8 +368,18 @@ impl<'de> Visitor<'de> for BinaryValueVisitor {
                 Ok(BinaryValue(Value::from(value)))
             }
             (BinaryVariant::String, variant) => {
-                let s = variant.newtype_variant::<&'de str>()?;
+                let s = variant.newtype_variant::<String>()?;
                 Ok(BinaryValue(Value::from(s)))
+            }
+            #[cfg(feature = "cedar")]
+            (BinaryVariant::Entity, variant) => {
+                let (entity_type, id) = variant.newtype_variant::<(String, String)>()?;
+                Ok(BinaryValue(Value::Entity(entity_type.into(), id.into())))
+            }
+            #[cfg(feature = "cedar")]
+            (BinaryVariant::Extension, variant) => {
+                let extension = variant.newtype_variant::<crate::value::ExtensionValue>()?;
+                Ok(BinaryValue(Value::Extension(crate::Rc::new(extension))))
             }
             (BinaryVariant::Array, variant) => {
                 let value = variant.newtype_variant_seed(BinaryItems {
@@ -460,6 +496,115 @@ mod tests {
             .expect("worker starts")
             .join()
             .expect("worker completes");
+    }
+
+    #[test]
+    #[cfg(feature = "cedar")]
+    fn ip_wire_payloads_are_validated_instead_of_trusted() {
+        for text in ["::1/128", "::ffff:7f00:1/120"] {
+            let bytes =
+                postcard::to_allocvec(&(VARIANT_EXTENSION, 0_u32, text)).expect("forge IP variant");
+            let decoded = postcard::from_bytes::<BinaryValue>(&bytes).expect("valid IP payload");
+            let expected = Value::Extension(crate::Rc::new(crate::value::ExtensionValue::Ip(
+                text.parse().expect("valid IP"),
+            )));
+            assert_eq!(decoded.0, expected);
+        }
+        for text in [
+            "::1/129",
+            "::1/012",
+            "::ffff:127.0.0.1",
+            "127.00.0.1",
+            "bad",
+        ] {
+            let bytes = postcard::to_allocvec(&(VARIANT_EXTENSION, 0_u32, text))
+                .expect("forge invalid IP variant");
+            postcard::from_bytes::<BinaryValue>(&bytes).expect_err("invalid IP payload");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "cedar")]
+    fn decimal_wire_payloads_are_validated_instead_of_trusted() {
+        for text in [
+            "-922337203685477.5808",
+            "922337203685477.5807",
+            "-0.0001",
+            "001.20",
+        ] {
+            let bytes = postcard::to_allocvec(&(VARIANT_EXTENSION, 1_u32, text))
+                .expect("forge decimal variant");
+            let decoded =
+                postcard::from_bytes::<BinaryValue>(&bytes).expect("valid decimal payload");
+            let expected = Value::Extension(crate::Rc::new(crate::value::ExtensionValue::Decimal(
+                text.parse().expect("valid decimal"),
+            )));
+            assert_eq!(decoded.0, expected);
+            let reencoded =
+                postcard::to_allocvec(&BinaryValueRef(&decoded.0)).expect("encode decimal");
+            assert_eq!(
+                postcard::from_bytes::<BinaryValue>(&reencoded)
+                    .expect("canonical payload")
+                    .0,
+                expected
+            );
+        }
+        for text in [
+            "1",
+            "1.00000",
+            "+1.0",
+            "922337203685477.5808",
+            "-922337203685477.5809",
+        ] {
+            let bytes = postcard::to_allocvec(&(VARIANT_EXTENSION, 1_u32, text))
+                .expect("forge invalid decimal variant");
+            postcard::from_bytes::<BinaryValue>(&bytes).expect_err("invalid decimal payload");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "cedar")]
+    fn time_wire_payloads_preserve_full_range_and_validate_duration_grammar() {
+        for ms in [i64::MIN, -1, 0, i64::MAX] {
+            let bytes =
+                postcard::to_allocvec(&(VARIANT_EXTENSION, 2_u32, ms)).expect("forge datetime");
+            let decoded =
+                postcard::from_bytes::<BinaryValue>(&bytes).expect("all i64 instants valid");
+            let epoch: crate::value::CedarDatetime = "1970-01-01".parse().expect("epoch");
+            let duration = alloc::format!("{ms}ms").parse().expect("duration");
+            assert_eq!(
+                decoded.0,
+                Value::Extension(crate::Rc::new(crate::value::ExtensionValue::Datetime(
+                    epoch.offset(&duration).expect("offset")
+                ),))
+            );
+        }
+        for text in [
+            "-9223372036854775808ms",
+            "9223372036854775807ms",
+            "-1d2h",
+            "00ms",
+        ] {
+            let bytes = postcard::to_allocvec(&(VARIANT_EXTENSION, 3_u32, text)).expect("duration");
+            let decoded = postcard::from_bytes::<BinaryValue>(&bytes).expect("valid duration");
+            let reencoded = postcard::to_allocvec(&BinaryValueRef(&decoded.0)).expect("encode");
+            assert_eq!(
+                postcard::from_bytes::<BinaryValue>(&reencoded)
+                    .expect("decode")
+                    .0,
+                decoded.0
+            );
+        }
+        for text in [
+            "9223372036854775808ms",
+            "-9223372036854775809ms",
+            "1ms1s",
+            "1.5s",
+            "",
+        ] {
+            let bytes = postcard::to_allocvec(&(VARIANT_EXTENSION, 3_u32, text)).expect("duration");
+            postcard::from_bytes::<BinaryValue>(&bytes).expect_err("invalid duration");
+        }
     }
 
     /// A blob is untrusted input: the `NumberF64` variant must not be able to put a non-finite

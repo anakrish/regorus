@@ -128,6 +128,10 @@ enum MetadataValue {
     List(Vec<MetadataValue>),
     /// A string-keyed map of metadata values (recursive)
     Map(BTreeMap<String, MetadataValue>),
+    #[cfg(feature = "cedar")]
+    Entity(String, String),
+    #[cfg(feature = "cedar")]
+    Extension(crate::value::ExtensionValue),
 }
 
 fn check_metadata(root: &MetadataValue) -> Result<(), crate::utils::depth::DepthExceeded> {
@@ -170,6 +174,17 @@ impl Serialize for MetadataValue {
             Self::Map(ref value) => {
                 serializer.serialize_newtype_variant("MetadataValue", 5, "Map", value)
             }
+            #[cfg(feature = "cedar")]
+            Self::Entity(ref entity_type, ref id) => serializer.serialize_newtype_variant(
+                "MetadataValue",
+                6,
+                "Entity",
+                &(entity_type, id),
+            ),
+            #[cfg(feature = "cedar")]
+            Self::Extension(ref value) => {
+                serializer.serialize_newtype_variant("MetadataValue", 7, "Extension", value)
+            }
         }
     }
 }
@@ -182,6 +197,10 @@ enum MetadataVariant {
     Integer,
     List,
     Map,
+    #[cfg(feature = "cedar")]
+    Entity,
+    #[cfg(feature = "cedar")]
+    Extension,
 }
 
 struct MetadataSeed(usize);
@@ -195,7 +214,18 @@ impl<'de> serde::de::DeserializeSeed<'de> for MetadataSeed {
     ) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_enum(
             "MetadataValue",
-            &["String", "StringSet", "Bool", "Integer", "List", "Map"],
+            &[
+                "String",
+                "StringSet",
+                "Bool",
+                "Integer",
+                "List",
+                "Map",
+                #[cfg(feature = "cedar")]
+                "Entity",
+                #[cfg(feature = "cedar")]
+                "Extension",
+            ],
             self,
         )
     }
@@ -219,6 +249,13 @@ impl<'de> serde::de::Visitor<'de> for MetadataSeed {
             }
             MetadataVariant::Bool => MetadataValue::Bool(access.newtype_variant()?),
             MetadataVariant::Integer => MetadataValue::Integer(access.newtype_variant()?),
+            #[cfg(feature = "cedar")]
+            MetadataVariant::Entity => {
+                let (entity_type, id) = access.newtype_variant()?;
+                MetadataValue::Entity(entity_type, id)
+            }
+            #[cfg(feature = "cedar")]
+            MetadataVariant::Extension => MetadataValue::Extension(access.newtype_variant()?),
             MetadataVariant::List => access.newtype_variant_seed(MetadataItems {
                 remaining: crate::utils::depth::descend(self.0).map_err(A::Error::custom)?,
                 map: false,
@@ -305,6 +342,13 @@ impl MetadataValue {
         use crate::value::Value;
         match *value {
             Value::String(ref s) => MetadataValue::String(String::from(s.as_ref())),
+            #[cfg(feature = "cedar")]
+            Value::Entity(ref entity_type, ref id) => MetadataValue::Entity(
+                String::from(entity_type.as_ref()),
+                String::from(id.as_ref()),
+            ),
+            #[cfg(feature = "cedar")]
+            Value::Extension(ref value) => MetadataValue::Extension(value.as_ref().clone()),
             Value::Bool(b) => MetadataValue::Bool(b),
             Value::Number(ref n) => {
                 // Try integer first, fall back to f64 truncation
@@ -362,6 +406,12 @@ impl MetadataValue {
         use crate::value::Value;
         match *self {
             MetadataValue::String(ref s) => Value::String(s.as_str().into()),
+            #[cfg(feature = "cedar")]
+            MetadataValue::Entity(ref entity_type, ref id) => {
+                Value::Entity(entity_type.as_str().into(), id.as_str().into())
+            }
+            #[cfg(feature = "cedar")]
+            MetadataValue::Extension(ref value) => Value::Extension(Rc::new(value.clone())),
             MetadataValue::StringSet(ref set) => {
                 let mut bset = BTreeSet::new();
                 for s in set {

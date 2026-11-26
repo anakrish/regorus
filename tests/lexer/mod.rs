@@ -20,6 +20,20 @@ fn get_tokens(source: &Source) -> Result<Vec<Token>> {
     Ok(tokens)
 }
 
+#[test]
+fn rego_string_escapes_remain_json_only() -> Result<()> {
+    for text in [r#""\0""#, r#""\x41""#, r#""\u{41}""#, r#""\'""#, "\"a\nb\""] {
+        let source = Source::from_contents("string.rego".into(), text.into())?;
+        assert!(get_tokens(&source).is_err(), "{text}");
+    }
+    for text in [r#""\b\f\/\u0041""#, r#""\uD83D\uDE00""#, r#""café\\\"""#] {
+        let source = Source::from_contents("string.rego".into(), text.into())?;
+        let tokens = get_tokens(&source)?;
+        assert_eq!(tokens[0].1.text(), &text[1..text.len() - 1]);
+    }
+    Ok(())
+}
+
 fn check_loc(tok: &Token) -> Result<()> {
     let msg = tok.1.source.message(tok.1.line, tok.1.col, "", "");
     let lines: Vec<&str> = msg.split('\n').collect();
@@ -330,6 +344,36 @@ fn engine_policy_length_config_flows_through() -> Result<()> {
 
     engine.clear_policy_length_config();
     engine.add_policy("test.rego".into(), "package test".into())?;
+    Ok(())
+}
+
+#[test]
+fn column_limit_boundary_and_override_preserve_rego_defaults() -> Result<()> {
+    use core::num::NonZeroU32;
+
+    // The limit bounds the one-based cursor, including the position after a token.
+    for width in [1022, 1023, 1024, 1025] {
+        let source = Source::from_contents("width.rego".into(), "x".repeat(width))?;
+        let result = get_tokens(&source);
+        if width < 1024 {
+            let tokens = result?;
+            assert_eq!(tokens[0].1.end as usize, width);
+            assert_eq!(tokens[1].1.col as usize, width + 1);
+        } else {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("maximum column width of 1024"));
+        }
+        for limit in [NonZeroU32::new(2048).unwrap(), NonZeroU32::MAX] {
+            let mut lexer = Lexer::new(&source);
+            lexer.set_max_col(limit);
+            assert_eq!(lexer.next_token()?.1.text(), source.contents());
+            assert_eq!(lexer.next_token()?.1.col as usize, width + 1);
+        }
+        // Configuring one lexer must not alter another language's defaults.
+        assert_eq!(get_tokens(&source).is_ok(), width < 1024);
+    }
     Ok(())
 }
 

@@ -40,6 +40,88 @@ fn span_range(start: u32, end: u32) -> Option<Range<usize>> {
     Some(s..e)
 }
 
+#[cfg(feature = "cedar")]
+pub fn decode_cedar_string(text: &str, pattern: bool) -> Result<String> {
+    let mut decoded = String::new();
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        let ch = match ch {
+            '\r' => bail!("bare carriage return in string"),
+            '"' => bail!("unescaped quote in string"),
+            '\\' => match chars
+                .next()
+                .ok_or_else(|| anyhow!("truncated escape sequence"))?
+            {
+                '0' => '\0',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                '"' => '"',
+                '\'' => '\'',
+                '\\' => '\\',
+                '*' if pattern => {
+                    // Keep the literal-star marker for the Cedar pattern matcher.
+                    decoded.push('\\');
+                    decoded.push('*');
+                    continue;
+                }
+                'x' => {
+                    let mut value = 0_u32;
+                    for _ in 0..2 {
+                        let digit = chars
+                            .next()
+                            .and_then(|c| c.to_digit(16))
+                            .ok_or_else(|| anyhow!("invalid hex escape sequence"))?;
+                        value = value
+                            .checked_mul(16)
+                            .and_then(|v| v.checked_add(digit))
+                            .ok_or_else(|| anyhow!("invalid hex escape sequence"))?;
+                    }
+                    if value > 0x7f {
+                        bail!("hex escape must be ASCII");
+                    }
+                    char::from_u32(value).ok_or_else(|| anyhow!("invalid hex escape sequence"))?
+                }
+                'u' => {
+                    if chars.next() != Some('{') {
+                        bail!("Unicode escape requires braces");
+                    }
+                    let mut value = 0_u32;
+                    let mut digits = 0_u32;
+                    loop {
+                        match chars.next() {
+                            Some('}') if digits != 0 => break,
+                            Some('_') if digits != 0 => {}
+                            Some(c) if c.is_ascii_hexdigit() && digits < 6 => {
+                                let digit = c
+                                    .to_digit(16)
+                                    .ok_or_else(|| anyhow!("invalid Unicode escape sequence"))?;
+                                value = value
+                                    .checked_mul(16)
+                                    .and_then(|v| v.checked_add(digit))
+                                    .ok_or_else(|| anyhow!("invalid Unicode escape sequence"))?;
+                                digits = digits.saturating_add(1);
+                            }
+                            _ => bail!("invalid Unicode escape sequence"),
+                        }
+                    }
+                    char::from_u32(value)
+                        .ok_or_else(|| anyhow!("invalid Unicode scalar value in escape"))?
+                }
+                _ => bail!("invalid escape sequence"),
+            },
+            c => c,
+        };
+        // Patterns distinguish literal backslashes from the literal-star marker.
+        if pattern && ch == '\\' {
+            decoded.push('\\');
+        }
+        decoded.push(ch);
+        check_memory_limit()?;
+    }
+    Ok(decoded)
+}
+
 #[derive(Clone)]
 #[cfg_attr(feature = "ast", derive(serde::Serialize))]
 struct SourceInternal {
@@ -394,6 +476,8 @@ pub struct Lexer<'source> {
     max_col: NonZeroU32,
     unknown_char_is_symbol: bool,
     allow_slash_star_escape: bool,
+    #[cfg(feature = "cedar")]
+    cedar_strings: bool,
     comment_starts_with_double_slash: bool,
     double_colon_token: bool,
     enable_logical_tokens: bool,
@@ -421,6 +505,8 @@ impl<'source> Lexer<'source> {
             max_col: DEFAULT_MAX_COL,
             unknown_char_is_symbol: false,
             allow_slash_star_escape: false,
+            #[cfg(feature = "cedar")]
+            cedar_strings: false,
             comment_starts_with_double_slash: false,
             double_colon_token: false,
             enable_logical_tokens: false,
@@ -437,6 +523,11 @@ impl<'source> Lexer<'source> {
 
     pub const fn set_allow_slash_star_escape(&mut self, b: bool) {
         self.allow_slash_star_escape = b;
+    }
+
+    #[cfg(feature = "cedar")]
+    pub(crate) const fn set_cedar_strings(&mut self, enabled: bool) {
+        self.cedar_strings = enabled;
     }
 
     pub const fn set_comment_starts_with_double_slash(&mut self, b: bool) {
@@ -669,6 +760,10 @@ impl<'source> Lexer<'source> {
     }
 
     fn read_string(&mut self) -> Result<Token> {
+        #[cfg(feature = "cedar")]
+        if self.cedar_strings {
+            return self.read_cedar_string();
+        }
         let (line, col) = (self.line, self.col);
         self.iter.next();
         self.advance_col(1)?;
@@ -777,6 +872,45 @@ impl<'source> Lexer<'source> {
                 end: usize_to_u32(end)?.saturating_sub(1),
             },
         ))
+    }
+
+    #[cfg(feature = "cedar")]
+    fn read_cedar_string(&mut self) -> Result<Token> {
+        self.iter.next();
+        self.advance_col(1)?;
+        let (start, _) = self.peek();
+        let mut span = Span {
+            source: self.source.clone(),
+            line: self.line,
+            col: self.col,
+            start: usize_to_u32(start)?,
+            end: usize_to_u32(start)?,
+        };
+        let mut escaped = false;
+        loop {
+            let Some((offset, ch)) = self.iter.next() else {
+                return Err(span.error("unmatched \""));
+            };
+            if ch == '"' && !escaped {
+                span.end = usize_to_u32(offset)?;
+                self.advance_col(1)?;
+                decode_cedar_string(span.text(), self.allow_slash_star_escape)
+                    .map_err(|err| span.error(&err.to_string()))?;
+                check_memory_limit()?;
+                return Ok(Token(TokenKind::String, span));
+            }
+            if ch == '\n' {
+                // Cedar's STRINGLIT token permits literal newlines, but not backslash-newline.
+                if escaped {
+                    return Err(span.error("invalid escape sequence"));
+                }
+                self.advance_line(1)?;
+                self.col = 1;
+            } else {
+                self.advance_col(usize_to_u32(ch.len_utf8())?)?;
+            }
+            escaped = ch == '\\' && !escaped;
+        }
     }
 
     #[cfg(feature = "azure-rbac")]
@@ -1107,5 +1241,23 @@ impl<'source> Lexer<'source> {
 
         check_memory_limit()?;
         Ok(token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Lexer, Source};
+    use core::num::NonZeroU32;
+
+    #[test]
+    fn column_override_retains_checked_u32_arithmetic() -> anyhow::Result<()> {
+        let source = Source::from_contents("empty".into(), "".into())?;
+        let mut lexer = Lexer::new(&source);
+        lexer.set_max_col(NonZeroU32::MAX);
+        assert!(lexer.advance_col(u32::MAX).is_err());
+        assert_eq!(lexer.col, 1);
+        lexer.advance_col(u32::MAX - 1)?;
+        assert_eq!(lexer.col, u32::MAX);
+        Ok(())
     }
 }

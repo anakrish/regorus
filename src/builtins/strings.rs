@@ -702,6 +702,10 @@ fn append_formatted_value(
         }
         match value {
             Value::Null => append_sprintf(out, "null")?,
+            #[cfg(feature = "cedar")]
+            Value::Entity(_, _) => bail!("sprintf does not support Cedar entities"),
+            #[cfg(feature = "cedar")]
+            Value::Extension(_) => bail!("sprintf does not support Cedar extensions"),
             Value::Bool(value) => append_sprintf(out, if *value { "true" } else { "false" })?,
             Value::String(value) if unescape && quoted => {
                 append_go_quoted_body(out, value.as_ref(), false, '"')?

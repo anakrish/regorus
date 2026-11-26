@@ -195,7 +195,15 @@ impl RegoVM {
                 }
                 self.dummy_exprs = dummy_exprs;
                 self.cached_builtin_args = args;
-                return Err(err.into());
+                let error = err.into();
+                #[cfg(feature = "cedar")]
+                let error = match error {
+                    VmError::CedarEvaluation { error, .. } => {
+                        VmError::CedarEvaluation { error, pc: self.pc }
+                    }
+                    other => other,
+                };
+                return Err(error);
             }
         };
 

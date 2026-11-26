@@ -8,17 +8,17 @@ cases:
         permit(principal, action == Action::"view", resource == Doc::"t1:invoice")
         when { principal.tenant == resource.tenant && context.request_tenant == principal.tenant };
     input:
-      principal: "User::alice"
-      action: "Action::view"
-      resource: "Doc::t1:invoice"
+      principal: {__entity: {type: "User", id: "alice"}}
+      action: {__entity: {type: "Action", id: "view"}}
+      resource: {__entity: {type: "Doc", id: "t1:invoice"}}
       context:
         request_tenant: "t1"
       entities:
-        "User::alice":
+        - uid: {__entity: {type: "User", id: "alice"}}
           parents: []
           attrs:
             tenant: "t1"
-        "Doc::t1:invoice":
+        - uid: {__entity: {type: "Doc", id: "t1:invoice"}}
           parents: []
           attrs:
             tenant: "t1"

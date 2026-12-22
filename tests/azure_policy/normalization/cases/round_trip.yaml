@@ -90,6 +90,53 @@ cases:
               protocol: Tcp
               access: Allow
 
+  - note: round-trip sub-resource array that also has a plain alias
+    aliases_json: |
+      [
+        {
+          "namespace": "Microsoft.Network",
+          "resourceTypes": [
+            {
+              "resourceType": "networkSecurityGroups",
+              "aliases": [
+                {
+                  "name": "Microsoft.Network/networkSecurityGroups/securityRules",
+                  "defaultPath": "properties.securityRules",
+                  "paths": []
+                },
+                {
+                  "name": "Microsoft.Network/networkSecurityGroups/securityRules[*]",
+                  "defaultPath": "properties.securityRules[*]",
+                  "paths": []
+                },
+                {
+                  "name": "Microsoft.Network/networkSecurityGroups/securityRules[*].priority",
+                  "defaultPath": "properties.securityRules[*].properties.priority",
+                  "paths": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    input:
+      name: myNsg
+      type: "Microsoft.Network/networkSecurityGroups"
+      properties:
+        securityRules:
+          - name: rule1
+            properties:
+              priority: 4001
+    round_trip: true
+    expected_round_trip:
+      name: myNsg
+      type: "Microsoft.Network/networkSecurityGroups"
+      properties:
+        securityRules:
+          - name: rule1
+            properties:
+              priority: 4001
+
   - note: round-trip versioned array alias (element field remap)
     aliases_json: |
       [

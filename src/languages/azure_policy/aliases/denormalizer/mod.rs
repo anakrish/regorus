@@ -96,7 +96,10 @@ pub fn denormalize_with_aliases(
 
         let lookup_key = key_s.strip_prefix("_p_").unwrap_or(key_s);
         let lookup_key_lc = lookup_key.to_ascii_lowercase();
-        let has_alias = entries.is_some_and(|e| e.contains_key(lookup_key_lc.as_str()));
+        // Phase 2b skips a sub-resource array's plain alias; phase 3 re-wraps
+        // the array from here.
+        let has_alias = entries.is_some_and(|e| e.contains_key(lookup_key_lc.as_str()))
+            && !sub_resource_set.contains(lookup_key_lc.as_str());
         if has_alias {
             continue;
         }

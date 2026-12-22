@@ -341,6 +341,19 @@ pub fn is_root_field_collision(short_name: &str, default_path: &str) -> bool {
             })
 }
 
+/// Whether `path` is plain dot-separated keys, which ARM path navigation
+/// reads exactly (no array subscripts or quoted keys).
+pub fn is_plain_dotted(path: &str) -> bool {
+    !path.contains(['[', ']', '\'', '"'])
+}
+
+/// Whether `short_name` is, or is under, an ARM root field (such as `sku`),
+/// which policies also read as a field of its own.
+pub fn under_root_field(short_name: &str) -> bool {
+    let first = short_name.split('.').next().unwrap_or(short_name);
+    ROOT_FIELDS.iter().any(|f| f.eq_ignore_ascii_case(first))
+}
+
 /// Return a collision-safe key for an alias whose short name collides with a
 /// root ARM field.  The key is `_p_` + the lowercased short name.
 pub fn collision_safe_key(short_name: &str) -> String {
@@ -363,6 +376,49 @@ pub fn remove_dotted_path_obj(obj: &mut Object, path: &str) {
 pub fn remove_dotted_path(obj: &mut ObjMap, path: &str) {
     let segments: Vec<&str> = path.split('.').collect();
     remove_at_dotted_path(obj, &segments);
+}
+
+/// [`remove_dotted_path`], also removing the objects on the path that the
+/// removal leaves empty.
+pub fn remove_dotted_path_pruning(map: &mut ObjMap, path: &str) {
+    let segments: Vec<&str> = path.split('.').collect();
+    let Some((&first, rest)) = segments.split_first() else {
+        return;
+    };
+    let Some(key) = obj_key_ci(map, first) else {
+        return;
+    };
+    if rest.is_empty()
+        || map
+            .get_mut(key.as_ref())
+            .is_some_and(|value| remove_pruning(value, rest))
+    {
+        map.remove(key.as_ref());
+    }
+}
+
+/// Remove the value at `segments` under `value`. Returns whether that leaves
+/// `value` an empty object.
+fn remove_pruning(value: &mut Value, segments: &[&str]) -> bool {
+    let Some((&first, rest)) = segments.split_first() else {
+        return false;
+    };
+    let Value::Object(rc) = value else {
+        return false;
+    };
+    let Some(key) = object_key_ci(rc, first) else {
+        return false;
+    };
+    let obj = Rc::make_mut(rc);
+    if rest.is_empty()
+        || obj
+            .get_mut(&key)
+            .is_some_and(|child| remove_pruning(child, rest))
+    {
+        obj.remove(&key);
+        return obj.is_empty();
+    }
+    false
 }
 
 /// Remove the leaf segment at a dotted path directly in an Object.

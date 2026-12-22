@@ -2127,3 +2127,42 @@ cases:
               filters:
                 - properties: { name: "x", value: "y" }
     want_undefined: true
+
+  # =========================================================================
+  # Versioned path absent: a value only where another version reads the
+  # alias is not the alias's value.
+  # =========================================================================
+  - note: accountType_new_api_versioned_path_absent
+    policy_rule: |
+      {
+        "if": {
+          "field": "Microsoft.Test/versionedResources/accountType",
+          "exists": false
+        },
+        "then": { "effect": "Deny" }
+      }
+    resource:
+      type: Microsoft.Test/versionedResources
+      name: testResource
+      properties:
+        accountType: "Premium_LRS"
+    api_version: "2020-01-01"
+    want_effect: "Deny"
+
+  - note: config_threshold_old_api_versioned_path_absent
+    policy_rule: |
+      {
+        "if": {
+          "field": "Microsoft.Test/versionedResources/config.threshold",
+          "equals": 5
+        },
+        "then": { "effect": "Deny" }
+      }
+    resource:
+      type: Microsoft.Test/versionedResources
+      name: testResource
+      properties:
+        config:
+          threshold: 5
+    api_version: "2015-06-15"
+    want_undefined: true

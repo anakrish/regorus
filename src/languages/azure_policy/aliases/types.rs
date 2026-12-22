@@ -379,6 +379,39 @@ pub struct VersionedAggregates {
     pub array_renames_denormalize: Vec<(String, String)>,
 }
 
+impl ResolvedAliases {
+    /// Whether the value normalized at the alias `lc_key` is also part of
+    /// another alias's value: another alias's short name extends it or is a
+    /// prefix of it, or an array rename in `agg` moves it.
+    pub(crate) fn shares_value(&self, lc_key: &str, agg: &VersionedAggregates) -> bool {
+        let is_boundary = |c: char| c == '.' || c == '[';
+        let ancestor = lc_key
+            .char_indices()
+            .filter(|&(_, c)| is_boundary(c))
+            .any(|(i, _)| {
+                lc_key
+                    .get(..i)
+                    .is_some_and(|prefix| self.entries.contains_key(prefix))
+            });
+        let descendant = ['.', '['].iter().any(|&sep| {
+            let mut prefix = String::from(lc_key);
+            prefix.push(sep);
+            self.entries
+                .range::<str, _>((
+                    core::ops::Bound::Included(prefix.as_str()),
+                    core::ops::Bound::Unbounded,
+                ))
+                .next()
+                .is_some_and(|(key, _)| key.starts_with(prefix.as_str()))
+        });
+        let renamed = agg
+            .array_renames_normalize
+            .iter()
+            .any(|(source, target)| source == lc_key || target == lc_key);
+        ancestor || descendant || renamed
+    }
+}
+
 /// A precomputed element-level field remap, stored at `ResolvedAliases` level
 /// so it's computed once at registry-load time rather than per-call.
 #[derive(Debug, Clone, PartialEq, Eq)]

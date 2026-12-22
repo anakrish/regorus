@@ -8,8 +8,9 @@ use crate::Rc;
 use crate::Value;
 
 use super::super::obj_map::{
-    collision_safe_key, is_root_field_collision, obj_contains, obj_insert, obj_insert_rc,
-    obj_remove, set_nested_lowercased, ObjMap,
+    collision_safe_key, is_plain_dotted, is_root_field_collision, obj_contains, obj_insert,
+    obj_insert_rc, obj_remove, remove_dotted_path_pruning, set_nested_lowercased, under_root_field,
+    ObjMap,
 };
 use super::super::types::ResolvedAliases;
 use super::element_remap::apply_element_remap_precomputed;
@@ -29,6 +30,15 @@ pub fn apply_alias_entries(
     let entries = &aliases.entries;
     let sub_resource_set = &aliases.sub_resource_arrays;
 
+    // Look up precomputed aggregates: default or per-version.
+    let agg = api_version.map_or(&aliases.default_aggregates, |ver| {
+        let ver_lc = ver.to_ascii_lowercase();
+        aliases
+            .versioned_aggregates
+            .get(&ver_lc)
+            .unwrap_or(&aliases.default_aggregates)
+    });
+
     for (lc_key, entry) in entries {
         if entry.is_wildcard {
             continue;
@@ -40,8 +50,10 @@ pub fn apply_alias_entries(
         }
 
         // Use precomputed segments for all paths (default and versioned).
+        // ARM keys are case-insensitive; prefer an exact match.
         let segments = entry.select_path_segments(api_version);
-        let value = navigate_arm_path_segments(raw, segments);
+        let value = navigate_arm_path_segments(raw, segments)
+            .or_else(|| navigate_arm_path_segments_ci(raw, segments));
 
         if let Some(value) = value {
             // Flatten nested sub-resource arrays too (e.g. `x.y` under plain `x`);
@@ -56,17 +68,19 @@ pub fn apply_alias_entries(
             } else {
                 obj_insert_rc(result, Rc::clone(&entry.short_name_lc), value);
             }
+        } else if !is_root_field_collision(&entry.short_name, &entry.default_path)
+            && is_plain_dotted(lc_key)
+            && is_plain_dotted(entry.select_path(api_version))
+            && !under_root_field(lc_key)
+            && !aliases.shares_value(lc_key, agg)
+        {
+            // The alias reads only its path for this API version, and the
+            // resource has nothing there. Drop what `merge_properties`
+            // flattened to the short name from elsewhere (for example
+            // `properties.accountType` when this version reads `sku.name`).
+            remove_dotted_path_pruning(result, lc_key);
         }
     }
-
-    // Look up precomputed aggregates: default or per-version.
-    let agg = api_version.map_or(&aliases.default_aggregates, |ver| {
-        let ver_lc = ver.to_ascii_lowercase();
-        aliases
-            .versioned_aggregates
-            .get(&ver_lc)
-            .unwrap_or(&aliases.default_aggregates)
-    });
 
     for remap in &agg.element_remaps {
         // Moves the value, so the stale ARM source key does not survive to

@@ -17,8 +17,9 @@ use crate::Value;
 use crate::Rc;
 
 use super::obj_map::{
-    extract_type_field, is_root_field_collision, make_value, new_map, obj_insert,
-    set_nested_verbatim, val_str, ROOT_FIELDS,
+    extract_type_field, is_plain_dotted, is_root_field_collision, make_value, new_map, obj_insert,
+    object_get_ci, remove_dotted_path_pruning, set_nested_verbatim, under_root_field, val_str,
+    ROOT_FIELDS,
 };
 use super::types::ResolvedAliases;
 use super::AliasRegistry;
@@ -27,6 +28,17 @@ use super::normalizer::{apply_element_remap, ElementRemap};
 
 use casing::{build_casing_map, default_casing_map, denormalize_value, restore_casing};
 use helpers::find_key_ci;
+
+/// Look up a dot-separated path, matching each key exactly or else ignoring
+/// ASCII case.
+fn get_dotted_ci<'a>(obj: &'a crate::value::Object, path: &str) -> Option<&'a Value> {
+    let mut segments = path.split('.');
+    let mut current = object_get_ci(obj, segments.next()?)?;
+    for segment in segments {
+        current = object_get_ci(current.as_object().ok()?, segment)?;
+    }
+    Some(current)
+}
 
 /// Denormalize a normalized resource back to ARM JSON structure.
 pub fn denormalize(
@@ -123,6 +135,16 @@ pub fn denormalize_with_aliases(
 
     // Phase 2b: Aliased scalar fields → versioned ARM paths.
     if let Some(entries) = entries {
+        // Versioned aggregates when api_version is provided, falling back to
+        // default aggregates.
+        let agg = aliases.map(|aliases| {
+            api_version.map_or(&aliases.default_aggregates, |ver| {
+                aliases
+                    .versioned_aggregates
+                    .get(&ver.to_ascii_lowercase())
+                    .unwrap_or(&aliases.default_aggregates)
+            })
+        });
         for (lc_key, entry) in entries {
             if entry.is_wildcard {
                 continue;
@@ -147,11 +169,38 @@ pub fn denormalize_with_aliases(
                     val_str(k).is_some_and(|s| s.eq_ignore_ascii_case(&normalized_key))
                 })
             });
-            let Some((read, val)) = found.and_then(|(k, v)| Some((val_str(k)?, v))) else {
+            let arm_path = entry.select_path(api_version);
+            let Some((read, val)) = found.and_then(|(k, v)| Some((val_str(k)?, v))).or_else(|| {
+                // A dotted short name is nested in the normalized resource,
+                // where phase 2a wrote it under its natural ARM path.
+                // Move it if this version reads it from elsewhere.
+                let natural = if is_data_plane {
+                    alloc::string::String::from(lc_key.as_str())
+                } else {
+                    alloc::format!("properties.{lc_key}")
+                };
+                let movable = lc_key.contains('.')
+                    && is_plain_dotted(lc_key)
+                    && is_plain_dotted(arm_path)
+                    && !arm_path.eq_ignore_ascii_case(&natural)
+                    && !under_root_field(lc_key)
+                    && aliases
+                        .zip(agg)
+                        .is_some_and(|(aliases, agg)| !aliases.shares_value(lc_key, agg));
+                if !movable {
+                    return None;
+                }
+                let val = get_dotted_ci(obj, lc_key)?;
+                if is_data_plane {
+                    remove_dotted_path_pruning(&mut result, lc_key);
+                } else {
+                    remove_dotted_path_pruning(&mut properties, lc_key);
+                }
+                Some((lc_key.as_str(), val))
+            }) else {
                 continue;
             };
 
-            let arm_path = entry.select_path(api_version);
             let denorm_val = denormalize_value(val, &casing_map);
 
             // A write refused by a non-object on the way leaves no value.
@@ -165,17 +214,7 @@ pub fn denormalize_with_aliases(
         }
 
         // Phase 2c + 2d: Use precomputed renames/remaps.
-        // Look up versioned aggregates when api_version is provided,
-        // falling back to default aggregates.
-        if let Some(aliases) = aliases {
-            let agg = api_version.map_or(&aliases.default_aggregates, |ver| {
-                let ver_lc = ver.to_ascii_lowercase();
-                aliases
-                    .versioned_aggregates
-                    .get(&ver_lc)
-                    .unwrap_or(&aliases.default_aggregates)
-            });
-
+        if let Some(agg) = agg {
             // Phase 2c: Precomputed array base renames.
             for (alias_base_lc, arm_base) in &agg.array_renames_denormalize {
                 if let Some(key) = find_key_ci(&properties, alias_base_lc) {

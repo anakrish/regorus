@@ -1,0 +1,152 @@
+# An alias reads only its path for the request's API version. A value the
+# resource has elsewhere (where another version, or the alias's short name,
+# would put it) is not the alias's value.
+aliases_json: |
+  [
+    {
+      "namespace": "Microsoft.Test",
+      "resourceTypes": [
+        {
+          "resourceType": "versionedResources",
+          "aliases": [
+            {
+              "name": "Microsoft.Test/versionedResources/accountType",
+              "defaultPath": "properties.accountType",
+              "paths": [
+                { "path": "properties.accountType", "apiVersions": ["2015-06-15"] },
+                { "path": "sku.name", "apiVersions": ["2020-01-01"] }
+              ]
+            },
+            {
+              "name": "Microsoft.Test/versionedResources/config.threshold",
+              "defaultPath": "properties.config.threshold",
+              "paths": [
+                { "path": "properties.config.properties.threshold", "apiVersions": ["2015-06-15"] },
+                { "path": "properties.config.threshold", "apiVersions": ["2020-01-01"] }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+
+cases:
+  - note: versioned path absent drops the value at the short name
+    api_version: "2020-01-01"
+    input:
+      type: Microsoft.Test/versionedResources
+      name: r
+      properties:
+        accountType: Premium_LRS
+    expected_normalized:
+      type: Microsoft.Test/versionedResources
+      name: r
+
+  - note: versioned path present replaces the value at the short name
+    api_version: "2020-01-01"
+    input:
+      type: Microsoft.Test/versionedResources
+      name: r
+      sku:
+        name: Standard_LRS
+      properties:
+        accountType: Premium_LRS
+    expected_normalized:
+      type: Microsoft.Test/versionedResources
+      name: r
+      sku:
+        name: Standard_LRS
+      accounttype: Standard_LRS
+
+  - note: versioned path matched ignoring case keeps the value
+    api_version: "2015-06-15"
+    input:
+      type: Microsoft.Test/versionedResources
+      name: r
+      properties:
+        AccountType: Premium_LRS
+    expected_normalized:
+      type: Microsoft.Test/versionedResources
+      name: r
+      accounttype: Premium_LRS
+
+  - note: versioned path matched ignoring case replaces the value at the short name
+    api_version: "2020-01-01"
+    input:
+      type: Microsoft.Test/versionedResources
+      name: r
+      sku:
+        Name: Standard_LRS
+      properties:
+        accountType: Premium_LRS
+    expected_normalized:
+      type: Microsoft.Test/versionedResources
+      name: r
+      sku:
+        name: Standard_LRS
+      accounttype: Standard_LRS
+
+  - note: dotted alias with its versioned path absent is dropped, with emptied parents
+    api_version: "2015-06-15"
+    input:
+      type: Microsoft.Test/versionedResources
+      name: r
+      properties:
+        config:
+          threshold: 5
+    expected_normalized:
+      type: Microsoft.Test/versionedResources
+      name: r
+
+  - note: dotted alias with its versioned path absent keeps siblings
+    api_version: "2015-06-15"
+    input:
+      type: Microsoft.Test/versionedResources
+      name: r
+      properties:
+        config:
+          threshold: 5
+          other: 1
+    expected_normalized:
+      type: Microsoft.Test/versionedResources
+      name: r
+      config:
+        other: 1
+
+  - note: dotted alias denormalizes to its versioned path
+    api_version: "2015-06-15"
+    input:
+      type: Microsoft.Test/versionedResources
+      name: r
+      config:
+        threshold: 5
+        other: 1
+    expected_denormalized:
+      type: Microsoft.Test/versionedResources
+      name: r
+      properties:
+        config:
+          other: 1
+          properties:
+            threshold: 5
+
+  - note: dotted alias at its versioned path round-trips
+    api_version: "2015-06-15"
+    input:
+      type: Microsoft.Test/versionedResources
+      name: r
+      properties:
+        config:
+          properties:
+            threshold: 5
+    round_trip: true
+
+  - note: dotted alias at its default path round-trips
+    input:
+      type: Microsoft.Test/versionedResources
+      name: r
+      properties:
+        config:
+          threshold: 5
+    round_trip: true

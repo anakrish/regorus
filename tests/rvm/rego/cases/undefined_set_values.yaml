@@ -72,3 +72,84 @@ cases:
     query: data.test.values
     want_result:
       set!: []
+
+  - note: partial_set_undefined_head_then_defined
+    data: {}
+    input:
+      c: [{}, {"name": 1}]
+    modules:
+      - |
+        package test
+        values contains c.name if { some c in input.c }
+    query: data.test.values
+    want_result:
+      set!: [1]
+
+  - note: partial_set_defined_head_then_undefined
+    data: {}
+    input:
+      c: [{"name": 1}, {}]
+    modules:
+      - |
+        package test
+        values contains c.name if { some c in input.c }
+    query: data.test.values
+    want_result:
+      set!: [1]
+
+  - note: partial_set_object_head_with_undefined_field
+    data: {}
+    input:
+      spec:
+        containers: [{}, {"name": "a"}]
+    modules:
+      - |
+        package test
+        values contains {"msg": c.name, "field": f} if { c := input.spec[f][_] }
+    query: data.test.values
+    want_result:
+      set!: [{"msg": "a", "field": "containers"}]
+
+  - note: partial_object_undefined_value_then_defined
+    data: {}
+    input:
+      c: [{"k": "a"}, {"k": "b", "v": 2}]
+    modules:
+      - |
+        package test
+        values[c.k] := c.v if { some c in input.c }
+    query: data.test.values
+    want_result: {"b": 2}
+
+  - note: complete_rule_undefined_value_then_defined
+    data: {}
+    input:
+      c: [{}, {"name": 1}]
+    modules:
+      - |
+        package test
+        value := c.name if { some c in input.c }
+    query: data.test.value
+    want_result: 1
+
+  - note: complete_rule_defined_value_then_undefined
+    data: {}
+    input:
+      c: [{"name": 1}, {}]
+    modules:
+      - |
+        package test
+        value := c.name if { some c in input.c }
+    query: data.test.value
+    want_result: 1
+
+  - note: complete_rule_only_undefined_values_takes_else
+    data: {}
+    input:
+      c: [{}, {}]
+    modules:
+      - |
+        package test
+        value := c.name if { some c in input.c } else := "b"
+    query: data.test.value
+    want_result: "b"

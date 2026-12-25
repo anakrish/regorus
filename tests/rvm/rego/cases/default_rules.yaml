@@ -292,3 +292,39 @@ cases:
         allow if input.x == 5
     query: data.test.allow
     want_result: true
+
+  - note: default_function_value_when_no_definition_fires
+    data: {}
+    input: {"x": 3}
+    modules:
+      - |
+        package test
+        import rego.v1
+        default f(_) := false
+        f(x) if x > 5
+        lo := f(input.x)
+        hi := f(9)
+        r if f(input.x) == false
+        out := {"lo": lo, "hi": hi, "r": r}
+    query: data.test.out
+    want_result:
+      lo: false
+      hi: true
+      r: true
+
+  - note: default_function_value_with_else_and_two_args
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        default g(_, _) := "none"
+        g(a, b) := "a" if a > b
+        else := "b" if b > a
+        out := {"eq": g(1, 1), "gt": g(2, 1), "lt": g(1, 2)}
+    query: data.test.out
+    want_result:
+      eq: none
+      gt: a
+      lt: b

@@ -64,3 +64,31 @@ cases:
         result := sprintf("%t %t", [true, false])
     query: data.test.result
     want_result: "true false"
+
+  - note: sprintf_missing_arguments_render_go_style
+    data: {}
+    modules:
+      - |
+        package test
+        fires contains "msg" if {
+          _ := sprintf("%v %v", [input.x])
+        }
+        result := {
+          "one": sprintf("Value: %s %d", ["only_one"]),
+          "many": sprintf("%v %v %q", [1]),
+          "none": sprintf("%d", []),
+          "flags": sprintf("%5d|%-3s", []),
+          "percent": sprintf("x %%", []),
+          "fires": fires,
+        }
+    query: data.test.result
+    input:
+      x: 1
+    want_result:
+      one: "Value: only_one %!d(MISSING)"
+      many: "1 %!v(MISSING) %!q(MISSING)"
+      none: "%!d(MISSING)"
+      flags: "%!d(MISSING)|%!s(MISSING)"
+      percent: "x %"
+      fires:
+        set!: ["msg"]

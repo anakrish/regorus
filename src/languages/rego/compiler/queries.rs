@@ -65,47 +65,55 @@ impl<'a> Compiler<'a> {
                 return self.compile_hoisted_loops(&stmts[idx..], &loop_exprs);
             }
 
-            if matches!(&stmt.literal, ast::Literal::SomeIn { .. }) {
-                if let ast::Literal::SomeIn {
-                    ref key,
-                    ref value,
-                    ref collection,
-                    ..
-                } = &stmt.literal
-                {
-                    let some_result_reg = self.compile_some_in_loop_with_remaining_statements(
-                        key,
-                        value,
-                        collection,
-                        &stmts[idx..],
-                    )?;
-                    // Inside an `every` body a `some ... in` acts as a condition
-                    // on the current iteration: if it matches nothing the
-                    // iteration must fail. Unlike a top-level rule body (where
-                    // per-iteration context yields produce the results), the
-                    // `every` body has no yield, so the loop result register is
-                    // otherwise discarded. Guard on it so a `some` that matches
-                    // nothing fails the enclosing `every` iteration.
-                    if matches!(
-                        self.context_stack.last().map(|c| &c.context_type),
-                        Some(ContextType::Every)
-                    ) {
-                        self.emit_instruction(
-                            Instruction::Guard {
-                                register: some_result_reg,
-                                mode: GuardMode::Condition,
-                            },
-                            &stmt.span,
-                        );
-                    }
-                    return Ok(());
-                }
+            if self.compile_some_in_with_remaining_statements(&stmts[idx..])? {
+                return Ok(());
             }
 
             self.compile_single_statement(stmt)?;
         }
 
         self.hoist_loops_and_emit_context_yield()
+    }
+
+    /// Compiles a leading `some .. in` after its hoisted loops.
+    pub(super) fn compile_some_in_with_remaining_statements(
+        &mut self,
+        stmts: &[&LiteralStmt],
+    ) -> Result<bool> {
+        let Some(stmt) = stmts.first() else {
+            return Ok(false);
+        };
+        let ast::Literal::SomeIn {
+            ref key,
+            ref value,
+            ref collection,
+            ..
+        } = &stmt.literal
+        else {
+            return Ok(false);
+        };
+        let some_result_reg =
+            self.compile_some_in_loop_with_remaining_statements(key, value, collection, stmts)?;
+        // Inside an `every` body a `some ... in` acts as a condition
+        // on the current iteration: if it matches nothing the
+        // iteration must fail. Unlike a top-level rule body (where
+        // per-iteration context yields produce the results), the
+        // `every` body has no yield, so the loop result register is
+        // otherwise discarded. Guard on it so a `some` that matches
+        // nothing fails the enclosing `every` iteration.
+        if matches!(
+            self.context_stack.last().map(|c| &c.context_type),
+            Some(ContextType::Every)
+        ) {
+            self.emit_instruction(
+                Instruction::Guard {
+                    register: some_result_reg,
+                    mode: GuardMode::Condition,
+                },
+                &stmt.span,
+            );
+        }
+        Ok(true)
     }
 
     pub(super) fn hoist_loops_and_emit_context_yield(&mut self) -> Result<()> {

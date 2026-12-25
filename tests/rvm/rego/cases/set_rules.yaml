@@ -151,3 +151,71 @@ cases:
     query: data.test.main
     want_result:
       set!: []
+
+  - note: set_rule_legacy_query_blocks_accumulate
+    rego_v0: true
+    data: {}
+    input:
+      a: 1
+      b: 2
+    modules:
+      - |
+        package test
+
+        s[msg] {
+          input.a == 1
+          msg := "a"
+        } {
+          input.b == 3
+          msg := "b"
+        } {
+          input.b == 2
+          msg := "c"
+        }
+
+    query: data.test.s
+    want_result:
+      set!: ["a", "c"]
+
+  - note: set_rule_legacy_query_block_after_undefined_body
+    rego_v0: true
+    data: {}
+    input:
+      a: 1
+    modules:
+      - |
+        package test
+
+        n[x] {
+          x := input.missing
+        } {
+          x := input.a
+        }
+    query: data.test.n
+    want_result:
+      set!: [1]
+
+  - note: set_rule_legacy_query_blocks_all_fail
+    rego_v0: true
+    data: {}
+    input:
+      a: 2
+    modules:
+      - |
+        package test
+
+        default ok = false
+
+        s[msg] {
+          input.a == 1
+          msg := "a"
+        } {
+          input.missing == 1
+          msg := "b"
+        }
+
+        ok {
+          count(s) == 0
+        }
+    query: data.test.ok
+    want_result: true

@@ -296,3 +296,23 @@ cases:
         result := lib.a(7)
     query: data.rules.result
     want_error: "Unknown function"
+  - note: import_reference_calls_only_the_named_rule
+    modules:
+      - |
+        package lib
+        import rego.v1
+
+        p := 1
+        q = input.v
+        q = 2
+
+      - |
+        package rules
+        import data.lib
+        import rego.v1
+
+        allow if lib.p == 1
+    input:
+      v: 1
+    query: data.rules.allow
+    want_result: true

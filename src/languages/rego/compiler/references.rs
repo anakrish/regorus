@@ -287,11 +287,8 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        // Rule matches if either:
-        // 1. It's at least as long as the pattern, OR
-        // 2. It matches all available components and the remaining pattern parts are wildcards
-        rule_parts.len() >= pattern.len()
-            || (match_length > 0 && pattern[match_length..].iter().all(Option::is_none))
+        // Match when one path is a prefix of the other.
+        match_length > 0
     }
 
     /// Compile local variable access chain
@@ -355,6 +352,26 @@ impl<'a> Compiler<'a> {
         let import_key =
             append_path_component(&self.current_package, root).map_err(CompilerError::from)?;
         if let Some(import_expr) = self.policy.inner.imports.get(&import_key) {
+            // `lib.p` from `import data.lib` calls only rule `p`.
+            if !chain.components.is_empty() {
+                if let Ok(imported) = parse_reference_chain(import_expr) {
+                    if let ReferenceRoot::Variable(ref import_root) = imported.root {
+                        if import_root == "data" || import_root == "input" {
+                            let mut components = imported.components.clone();
+                            components.extend(chain.components.iter().cloned());
+                            let combined = ReferenceChain {
+                                root: imported.root.clone(),
+                                components,
+                            };
+                            return if import_root == "data" {
+                                self.compile_data_chain(&combined, span)
+                            } else {
+                                self.compile_input_chain(&combined, span)
+                            };
+                        }
+                    }
+                }
+            }
             let import_reg =
                 self.compile_rego_expr_with_span(import_expr, import_expr.span(), false)?;
             if chain.components.is_empty() {

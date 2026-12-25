@@ -376,3 +376,428 @@ cases:
       a: 2
       b: 4
       c: 6
+
+
+  - note: some_in_over_iterated_collection_listeners_a
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTP"}, {"protocol": "HTTPS"}], "b": {"x": {"protocol": "HTTPS"}}, "c": []}, "wanted": ["HTTP", "HTTPS"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.listeners
+    want_result:
+      set!: ["a"]
+
+  - note: some_in_over_iterated_collection_pairs_a
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTP"}, {"protocol": "HTTPS"}], "b": {"x": {"protocol": "HTTPS"}}, "c": []}, "wanted": ["HTTP", "HTTPS"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.pairs
+    want_result:
+      set!: [["a", 1], ["b", "x"]]
+
+  - note: some_in_over_iterated_collection_all_have_http_a
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTP"}, {"protocol": "HTTPS"}], "b": {"x": {"protocol": "HTTPS"}}, "c": []}, "wanted": ["HTTP", "HTTPS"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.all_have_http
+    want_result: true
+
+  - note: some_in_over_iterated_collection_nested_a
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTP"}, {"protocol": "HTTPS"}], "b": {"x": {"protocol": "HTTPS"}}, "c": []}, "wanted": ["HTTP", "HTTPS"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.nested
+    want_result: ["a"]
+
+  - note: some_in_over_iterated_collection_none_tcp_a
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTP"}, {"protocol": "HTTPS"}], "b": {"x": {"protocol": "HTTPS"}}, "c": []}, "wanted": ["HTTP", "HTTPS"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.none_tcp
+    want_result: true
+
+  - note: some_in_over_iterated_collection_listeners_b
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTPS"}], "b": {"x": {"protocol": "TCP"}}}, "wanted": ["HTTPS", "HTTP"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.listeners
+    want_result:
+      set!: []
+
+  - note: some_in_over_iterated_collection_pairs_b
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTPS"}], "b": {"x": {"protocol": "TCP"}}}, "wanted": ["HTTPS", "HTTP"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.pairs
+    want_result:
+      set!: [["a", 0]]
+
+  - note: some_in_over_iterated_collection_all_have_http_b
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTPS"}], "b": {"x": {"protocol": "TCP"}}}, "wanted": ["HTTPS", "HTTP"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.all_have_http
+    want_result: "#undefined"
+
+  - note: some_in_over_iterated_collection_nested_b
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTPS"}], "b": {"x": {"protocol": "TCP"}}}, "wanted": ["HTTPS", "HTTP"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.nested
+    want_result: []
+
+  - note: some_in_over_iterated_collection_none_tcp_b
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTPS"}], "b": {"x": {"protocol": "TCP"}}}, "wanted": ["HTTPS", "HTTP"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.none_tcp
+    want_result: "#undefined"

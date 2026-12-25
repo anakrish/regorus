@@ -805,6 +805,13 @@ fn sprintf(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) -> 
             continue;
         }
 
+        if args_idx >= args.len() {
+            append_sprintf(&mut s, "%!")?;
+            append_sprintf(&mut s, verb.encode_utf8(&mut [0; 4]))?;
+            append_sprintf(&mut s, "(MISSING)")?;
+            continue;
+        }
+
         if verb != 'q'
             && (spec.flags.alternate || spec.flags.plus || spec.flags.minus || spec.flags.space)
         {
@@ -818,10 +825,6 @@ fn sprintf(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) -> 
                 .error("sprintf combined width and precision are currently supported only for %q"));
         }
 
-        if args_idx >= args.len() {
-            bail!(args_span
-                .error(format!("no argument specified for format verb {args_idx}").as_str()));
-        }
         let arg = &args[args_idx];
         args_idx += 1;
         let width = spec.legacy_width();

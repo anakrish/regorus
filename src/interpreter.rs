@@ -1984,8 +1984,14 @@ impl Interpreter {
                 }
 
                 if output == Value::Undefined || !comps_defined {
-                    ctx_mut.rule_value = Value::Undefined;
+                    // An undefined head value is skipped; other values are kept.
+                    if matches!(&ctx_mut.rule_value, Value::Object(o) if o.is_empty()) {
+                        ctx_mut.rule_value = Value::Undefined;
+                    }
                     return Ok(false);
+                }
+                if ctx_mut.rule_value == Value::Undefined {
+                    ctx_mut.rule_value = Value::new_object();
                 }
 
                 if is_set {
@@ -2198,6 +2204,14 @@ impl Interpreter {
         let r = self.eval_output_expr_in_loop(&loops[..])?;
 
         let ctx = self.get_current_context()?;
+        // An undefined function body fails, so `else` is tried.
+        let is_function_body = ctx.rule_ref.is_none() && !ctx.is_compr;
+        if ctx.output_expr.is_some()
+            && is_function_body
+            && matches!(&ctx.value, Value::Set(s) if s.is_empty())
+        {
+            return Ok(false);
+        }
         ctx.output_expr
             .as_ref()
             .map_or_else(|| Ok(r), |_oe| Ok(ctx.rule_value != Value::Undefined))
@@ -3639,6 +3653,17 @@ impl Interpreter {
 
             if !found {
                 if let Some(imported_var) = self.compiled_policy.imports.get(&rule_path).cloned() {
+                    // `lib.p` from `import data.lib` evaluates only rule `p`.
+                    if !fields.is_empty() {
+                        if let Some((root, target)) = Self::static_data_import(&imported_var) {
+                            let combined: Vec<&str> = target
+                                .iter()
+                                .map(String::as_str)
+                                .chain(fields.iter().copied())
+                                .collect();
+                            return self.lookup_var(&root, &combined, no_error);
+                        }
+                    }
                     return Ok(Self::get_value_chained(
                         self.eval_expr(&imported_var)?,
                         fields,
@@ -3651,6 +3676,22 @@ impl Interpreter {
         } else {
             Ok(Value::Undefined)
         }
+    }
+
+    /// Static path of an `import data.a.b` import.
+    fn static_data_import(import: &Ref<Expr>) -> Option<(Span, Vec<String>)> {
+        let components = Parser::get_static_string_path_components(import.as_ref()).ok()?;
+        if components.first().map(String::as_str) != Some("data") {
+            return None;
+        }
+        let mut root = import.as_ref();
+        while let Expr::RefDot { refr, .. } | Expr::RefBrack { refr, .. } = root {
+            root = refr.as_ref();
+        }
+        let Expr::Var { span, .. } = root else {
+            return None;
+        };
+        Some((span.clone(), components.into_iter().skip(1).collect()))
     }
 
     fn eval_expr(&mut self, expr: &ExprRef) -> Result<Value> {
@@ -4208,6 +4249,16 @@ impl Interpreter {
             for (rule, _) in rules {
                 for module in self.compiled_policy.modules.iter() {
                     if module.policy.contains(&rule) {
+                        // Function defaults are not stored in `data`; evaluate the value.
+                        if let Rule::Default { args, value, .. } = rule.as_ref() {
+                            if !args.is_empty() {
+                                let prev_module = self.set_current_module(Some(module.clone()))?;
+                                let result = Self::check_default_value(value)
+                                    .and_then(|()| self.eval_expr(value));
+                                self.set_current_module(prev_module)?;
+                                return result;
+                            }
+                        }
                         let prev_module = self.set_current_module(Some(module.clone()))?;
                         let result = self.eval_default_rule(&rule);
                         self.set_current_module(prev_module)?;

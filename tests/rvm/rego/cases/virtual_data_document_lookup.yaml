@@ -394,3 +394,84 @@ cases:
       application_info: {"name": "TestApp", "version": "1.0.0"}
       app_status: "running"
       # Note: format_version should NOT appear here since it's a function rule
+  - note: dynamic_key_then_field_reaches_shorter_rule
+    data: {}
+    input:
+      k: r
+    modules:
+      - |
+        package q
+        import rego.v1
+        r := {"x": true}
+      - |
+        package p
+        import rego.v1
+        allow if data.q[input.k].x
+    query: data.p.allow
+    want_result: true
+
+  - note: dynamic_key_then_deeper_tail_reaches_shorter_rule
+    data: {}
+    input:
+      k: r
+    modules:
+      - |
+        package q.s
+        import rego.v1
+        r := {"x": {"y": [1, 2]}}
+      - |
+        package p
+        import rego.v1
+        allow if data.q.s[input.k].x.y[1] == 2
+    query: data.p.allow
+    want_result: true
+
+  - note: dynamic_package_key_then_rule
+    data: {}
+    input:
+      k: s
+    modules:
+      - |
+        package q.s
+        import rego.v1
+        r := {"x": true}
+      - |
+        package p
+        import rego.v1
+        allow if data.q[input.k].r.x
+    query: data.p.allow
+    want_result: true
+
+  - note: dynamic_key_then_field_merges_base_data
+    data:
+      q:
+        b:
+          x: true
+    input:
+      k: b
+    modules:
+      - |
+        package q
+        import rego.v1
+        r := {"x": false}
+      - |
+        package p
+        import rego.v1
+        allow if data.q[input.k].x
+    query: data.p.allow
+    want_result: true
+
+  # OPA reports a recursion error here.
+  - note: dynamic_key_into_own_package
+    data: {}
+    input:
+      k: r
+    modules:
+      - |
+        package p
+        import rego.v1
+        r := {"x": true}
+        allow if data.p[input.k].x
+    query: data.p.allow
+    want_error: "Compile-time recursion detected in rule call chain: data.p.allow -> data.p.allow"
+    allow_interpreter_success: true

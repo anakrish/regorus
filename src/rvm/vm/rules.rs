@@ -171,20 +171,22 @@ impl RegoVM {
                         }
                         if matches!(rule_info.rule_type, RuleType::Complete) || is_function_call {
                             let current_result = self.get_register(result_reg)?.clone();
-                            if current_result != Value::Undefined {
-                                if let Some(ref expected) = first_successful_result {
-                                    if *expected != current_result {
-                                        rule_failed_due_to_inconsistency = true;
-                                        self.set_register(result_reg, Value::Undefined)?;
-                                        break;
-                                    }
-                                } else {
-                                    first_successful_result = Some(current_result.clone());
-                                    // All definitions produce the same static value;
-                                    // no need to verify consistency with the rest.
-                                    if rule_info.early_exit_on_first_success {
-                                        break 'outer;
-                                    }
+                            // A failed body falls through to `else`.
+                            if current_result == Value::Undefined {
+                                continue;
+                            }
+                            if let Some(ref expected) = first_successful_result {
+                                if *expected != current_result {
+                                    rule_failed_due_to_inconsistency = true;
+                                    self.set_register(result_reg, Value::Undefined)?;
+                                    break;
+                                }
+                            } else {
+                                first_successful_result = Some(current_result.clone());
+                                // All definitions produce the same static value;
+                                // no need to verify consistency with the rest.
+                                if rule_info.early_exit_on_first_success {
+                                    break 'outer;
                                 }
                             }
                         }
@@ -811,8 +813,6 @@ impl RegoVM {
         frame_data: &mut RuleFrameData,
         rule_info: &RuleInfo,
     ) -> Result<Option<usize>> {
-        frame_data.any_body_succeeded = true;
-
         if matches!(frame_data.rule_type, RuleType::Complete) || frame_data.is_function_rule {
             let current_result = self
                 .registers
@@ -820,29 +820,32 @@ impl RegoVM {
                 .cloned()
                 .unwrap_or(Value::Undefined);
 
-            if current_result != Value::Undefined {
-                if let Some(ref expected) = frame_data.accumulated_result {
-                    if *expected != current_result {
-                        frame_data.rule_failed_due_to_inconsistency = true;
-                        if let Some(result_slot) =
-                            self.registers.get_mut(usize::from(frame_data.result_reg))
-                        {
-                            *result_slot = Value::Undefined;
-                        }
+            // A failed body falls through to `else`.
+            if current_result == Value::Undefined {
+                return self.rule_frame_after_failure(frame_data, rule_info);
+            }
+            if let Some(ref expected) = frame_data.accumulated_result {
+                if *expected != current_result {
+                    frame_data.rule_failed_due_to_inconsistency = true;
+                    if let Some(result_slot) =
+                        self.registers.get_mut(usize::from(frame_data.result_reg))
+                    {
+                        *result_slot = Value::Undefined;
                     }
-                } else {
-                    frame_data.accumulated_result = Some(current_result);
-                    // All definitions produce the same static value;
-                    // skip remaining definitions.
-                    if rule_info.early_exit_on_first_success {
-                        frame_data.current_definition_index = frame_data.total_definitions;
-                        frame_data.phase = RuleFramePhase::Finalizing;
-                        return Ok(None);
-                    }
+                }
+            } else {
+                frame_data.accumulated_result = Some(current_result);
+                // All definitions produce the same static value;
+                // skip remaining definitions.
+                if rule_info.early_exit_on_first_success {
+                    frame_data.current_definition_index = frame_data.total_definitions;
+                    frame_data.phase = RuleFramePhase::Finalizing;
+                    return Ok(None);
                 }
             }
         }
 
+        frame_data.any_body_succeeded = true;
         if let Some(definition_bodies) = rule_info
             .definitions
             .get(frame_data.current_definition_index)

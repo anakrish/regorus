@@ -124,3 +124,109 @@ cases:
         else := 99
     query: data.corner.corner_case
     want_result: true
+
+  - note: else_after_failed_loop_run_to_completion
+    description: An `else` after a body whose iteration finds no match is taken (the RVM answered undefined)
+    data: {}
+    input: {"xs": ["c"]}
+    modules:
+      - |
+        package t
+        import rego.v1
+
+        d := "a" if { "a" == input.xs[_] } else := "b"
+
+        f(x) := "a" if { x == input.xs[_] } else := "b"
+
+        g(x) := "a" if {
+          some y in input.xs
+          y == x
+        } else := "b" if { "z" == input.xs[_] } else := "c"
+
+        h := 1 if { input.xs[_] == "q" }
+        h := 1 if { input.xs[_] == "c" } else := 2
+
+        result := {"d": d, "f": f("a"), "g": g("a"), "h": h, "hit": f("c")}
+    query: data.t.result
+    want_result: {"d": "b", "f": "b", "g": "c", "h": 1, "hit": "a"}
+
+  - note: else_after_failed_loop_suspendable
+    description: An `else` after a body whose iteration finds no match is taken (the RVM answered undefined)
+    execution_mode: suspendable
+    data: {}
+    input: {"xs": ["c"]}
+    modules:
+      - |
+        package t
+        import rego.v1
+
+        d := "a" if { "a" == input.xs[_] } else := "b"
+
+        f(x) := "a" if { x == input.xs[_] } else := "b"
+
+        g(x) := "a" if {
+          some y in input.xs
+          y == x
+        } else := "b" if { "z" == input.xs[_] } else := "c"
+
+        h := 1 if { input.xs[_] == "q" }
+        h := 1 if { input.xs[_] == "c" } else := 2
+
+        result := {"d": d, "f": f("a"), "g": g("a"), "h": h, "hit": f("c")}
+    query: data.t.result
+    want_result: {"d": "b", "f": "b", "g": "c", "h": 1, "hit": "a"}
+
+  - note: else_after_undefined_value_run_to_completion
+    description: A body whose value is undefined fails, so its `else` is taken, for functions as for rules
+    data: {}
+    input: {"ys": []}
+    modules:
+      - |
+        package t
+        import rego.v1
+
+        f(x) := input.y if { x > 1 } else := "b"
+
+        g(x) := input.y if { x > 1 }
+
+        h(x) := input.ys[_] if { x > 1 } else := "b"
+
+        d := input.y if { true } else := "b"
+
+        z() := input.y if { true } else := "b"
+
+        n.z() := input.y if { true } else := "c"
+
+        no_g if not g(2)
+
+        result := {"f": f(2), "no_g": no_g, "h": h(2), "d": d, "small": f(0), "z": z(), "nz": n.z()}
+    query: data.t.result
+    want_result: {"f": "b", "no_g": true, "h": "b", "d": "b", "small": "b", "z": "b", "nz": "c"}
+
+  - note: else_after_undefined_value_suspendable
+    description: A body whose value is undefined fails, so its `else` is taken, for functions as for rules
+    execution_mode: suspendable
+    data: {}
+    input: {"ys": []}
+    modules:
+      - |
+        package t
+        import rego.v1
+
+        f(x) := input.y if { x > 1 } else := "b"
+
+        g(x) := input.y if { x > 1 }
+
+        h(x) := input.ys[_] if { x > 1 } else := "b"
+
+        d := input.y if { true } else := "b"
+
+        z() := input.y if { true } else := "b"
+
+        n.z() := input.y if { true } else := "c"
+
+        no_g if not g(2)
+
+        result := {"f": f(2), "no_g": no_g, "h": h(2), "d": d, "small": f(0), "z": z(), "nz": n.z()}
+    query: data.t.result
+    want_result: {"f": "b", "no_g": true, "h": "b", "d": "b", "small": "b", "z": "b", "nz": "c"}

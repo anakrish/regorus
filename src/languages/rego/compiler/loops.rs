@@ -79,6 +79,9 @@ impl<'a> Compiler<'a> {
     ) -> Result<()> {
         if loops.is_empty() {
             if !stmts.is_empty() {
+                if self.compile_some_in_with_remaining_statements(stmts)? {
+                    return Ok(());
+                }
                 self.compile_single_statement(stmts[0])?;
                 return self.hoist_loops_and_compile_statements(&stmts[1..]);
             } else {

@@ -11,7 +11,8 @@ use crate::value::Value;
 use crate::*;
 
 use anyhow::{bail, Result};
-use globset::{GlobBuilder, GlobMatcher};
+use globset::GlobBuilder;
+use regex::bytes::{Regex, RegexBuilder};
 
 pub fn register(m: &mut builtins::BuiltinsMap<&'static str, builtins::BuiltinFcn>) {
     m.insert("glob.match", (glob_match, 3));
@@ -51,7 +52,22 @@ fn make_delimiters_unix_style(s: &str, delimiters: &[char]) -> Result<String> {
     Ok(s)
 }
 
-fn make_glob(pattern: &str, span: &Span) -> Result<GlobMatcher> {
+// Match the regex directly so the result does not depend on the host OS.
+fn compile_glob(pattern: &str, span: &Span) -> Result<Regex> {
+    let glob = GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .backslash_escape(true)
+        .build()
+        .or_else(|_| bail!(span.error("invalid glob")))?;
+    RegexBuilder::new(glob.regex())
+        .dot_matches_new_line(true)
+        .size_limit(10_485_760)
+        .dfa_size_limit(10_485_760)
+        .build()
+        .or_else(|_| bail!(span.error("invalid glob")))
+}
+
+fn make_glob(pattern: &str, span: &Span) -> Result<Regex> {
     check_nesting(pattern)?;
     #[cfg(feature = "cache")]
     {
@@ -61,11 +77,7 @@ fn make_glob(pattern: &str, span: &Span) -> Result<GlobMatcher> {
                 return Ok(matcher.clone());
             }
         }
-        let matcher = GlobBuilder::new(pattern)
-            .literal_separator(true)
-            .build()
-            .or_else(|_| bail!(span.error("invalid glob")))?
-            .compile_matcher();
+        let matcher = compile_glob(pattern, span)?;
         {
             let mut cache = crate::cache::GLOB_CACHE.lock();
             cache.put(alloc::string::String::from(pattern), matcher.clone());
@@ -74,11 +86,7 @@ fn make_glob(pattern: &str, span: &Span) -> Result<GlobMatcher> {
     }
     #[cfg(not(feature = "cache"))]
     {
-        Ok(GlobBuilder::new(pattern)
-            .literal_separator(true)
-            .build()
-            .or_else(|_| bail!(span.error("invalid glob")))?
-            .compile_matcher())
+        compile_glob(pattern, span)
     }
 }
 
@@ -88,7 +96,7 @@ fn check_nesting(pattern: &str) -> Result<()> {
     while let Some(character) = characters.next() {
         crate::builtins::utils::enforce_limit()?;
         match character {
-            '\\' if !cfg!(windows) => {
+            '\\' => {
                 characters.next();
             }
             '[' => {
@@ -135,7 +143,7 @@ fn glob_match(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) 
         let pattern = suppress_unix_style_delimiter(pattern)?;
 
         let glob = make_glob(&pattern, params[0].span())?;
-        return Ok(Value::Bool(glob.is_match(&value[..])));
+        return Ok(Value::Bool(glob.is_match(value.as_bytes())));
     }
 
     let delimiters = if let Value::Array(_) = &args[1] {
@@ -162,7 +170,7 @@ fn glob_match(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) 
     let value = make_delimiters_unix_style(value, &delimiters)?;
 
     let glob = make_glob(&pattern, params[0].span())?;
-    Ok(Value::Bool(glob.is_match(&value[..])))
+    Ok(Value::Bool(glob.is_match(value.as_bytes())))
 }
 
 fn quote_meta(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) -> Result<Value> {

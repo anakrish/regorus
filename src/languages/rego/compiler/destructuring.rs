@@ -25,6 +25,7 @@ impl PlanContext {
         matches!(
             self,
             PlanContext::Assignment
+                | PlanContext::ColonAssignment
                 | PlanContext::FunctionParameter
                 | PlanContext::LoopIndex
                 | PlanContext::SomeIn

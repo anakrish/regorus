@@ -739,7 +739,7 @@ impl<'source> Parser<'source> {
                         }
                         nesting = 1;
                     }
-                    "(" if suffix && possible_fcn => {
+                    "(" if suffix && possible_fcn && token.1.start == previous_end => {
                         nesting = 1;
                         possible_fcn = false;
                     }
@@ -1069,7 +1069,10 @@ impl<'source> Parser<'source> {
             let sep_pos = span.start;
             span.start = start;
             match self.token_text() {
-                "." | "[" if self.tok.1.start != self.end => {
+                "." | "[" | "("
+                    if self.tok.1.start != self.end
+                        && (self.token_text() != "(" || possible_fcn) =>
+                {
                     if self.line != self.tok.1.line {
                         // Newline encountered. This could be a separate
                         // literal.
@@ -2325,8 +2328,9 @@ impl<'source> Parser<'source> {
         let bodies = self.parse_rule_bodies()?;
         span.end = self.end;
 
+        // Extra v0 query blocks are separate definitions.
         if let RuleHead::Set { .. } = &head {
-            if let Some(RuleBody { span, .. }) = bodies.get(1) {
+            if let Some(RuleBody { span, .. }) = bodies.iter().skip(1).find(|body| body.is_else) {
                 bail!(span.error("else cannot be used with set rules"));
             }
         }
@@ -2656,9 +2660,9 @@ mod lookahead_tests {
             ("`a`\n`b` = x", false, false),
             ("[1]\n[2] = x", false, false),
             ("(true)\n(true) = x", false, false),
-            ("f\n(1) = x", false, true),
-            ("f[\"x\"]\n(1) = x", false, true),
-            ("f[(\"x\")]\n(1) = x", false, true),
+            ("f\n(1) = x", false, false),
+            ("f[\"x\"]\n(1) = x", false, false),
+            ("f[(\"x\")]\n(1) = x", false, false),
             ("f[(\"x\")](1) | true]", true, false),
             ("f[1]\n(1) = x", false, false),
             ("f().g\n(1) = x", false, false),

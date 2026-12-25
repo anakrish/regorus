@@ -1,0 +1,75 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# `x := <undefined>` is an undefined expression, so the body must fail.
+cases:
+  - note: colon assignment from a missing input path fails the body
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { x := input.a.b }
+    query: data.test.p
+    input: {}
+    want_result: "#undefined"
+
+  - note: negated local assigned from a missing input path
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { x := input.a.b; not x }
+    query: data.test.p
+    input: {"a": {}}
+    want_result: "#undefined"
+
+  - note: negated comparison on a local assigned from a missing input path
+    modules:
+      - |
+        package test
+        import rego.v1
+        allow if { role := input.user.role; not role == "guest" }
+    query: data.test.allow
+    input: {}
+    want_result: "#undefined"
+
+  - note: colon assignment from an undefined rule
+    modules:
+      - |
+        package test
+        import rego.v1
+        r := input.a.b
+        p if { x := r; not x }
+    query: data.test.p
+    input: {}
+    want_result: "#undefined"
+
+  - note: colon assignment from a missing data path
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { x := data.nope; not x }
+    query: data.test.p
+    input: {}
+    want_result: "#undefined"
+
+  - note: colon assignment from a missing field inside a loop
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { some x in input.xs; y := x.k; not y }
+    query: data.test.p
+    input: {"xs": [{}]}
+    want_result: "#undefined"
+
+  - note: colon assignment of a defined false value still binds
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if { x := input.a.b; not x }
+    query: data.test.p
+    input: {"a": {"b": false}}
+    want_result: true

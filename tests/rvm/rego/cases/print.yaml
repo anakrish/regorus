@@ -1,0 +1,128 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+cases:
+  - note: print_defined_argument
+    data: {}
+    input:
+      metadata:
+        name: a
+    modules:
+      - |
+        package test
+        import rego.v1
+        name := input.metadata.name
+        r if { print(name) }
+    query: data.test.r
+    want_result: true
+
+  - note: print_undefined_argument_still_succeeds
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        r if { print(input.missing) }
+    query: data.test.r
+    want_result: true
+
+  - note: print_several_arguments_some_undefined
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        r if { print("x", input.missing, 1) }
+    query: data.test.r
+    want_result: true
+
+  - note: print_in_partial_set_body
+    data: {}
+    input:
+      kind: Deployment
+      metadata:
+        name: a
+    modules:
+      - |
+        package test
+        import rego.v1
+        name := input.metadata.name
+        deny contains msg if {
+          input.kind == "Deployment"
+          print(name)
+          msg := sprintf("%v", [name])
+        }
+    query: data.test.deny
+    want_result:
+      set!: ["a"]
+
+  - note: print_does_not_stop_iteration
+    data: {}
+    input:
+      xs: [1, 2, 3]
+    modules:
+      - |
+        package test
+        import rego.v1
+        s contains x if {
+          some x in input.xs
+          print("x is", x)
+          x > 1
+        }
+    query: data.test.s
+    want_result:
+      set!: [2, 3]
+
+  - note: print_in_function_body
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := y if {
+          print(x)
+          y := x + 1
+        }
+        r := f(2)
+    query: data.test.r
+    want_result: 3
+
+  - note: print_with_failing_condition_after_it
+    data: {}
+    input:
+      kind: Pod
+    modules:
+      - |
+        package test
+        import rego.v1
+        r if {
+          print(input.kind)
+          input.kind == "Deployment"
+        }
+    query: data.test.r
+    want_result: "#undefined"
+
+  - note: print_argument_builtin_error_non_strict
+    allow_interpreter_incorrect_behavior: true
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        r if { print(to_number("abc")) }
+    query: data.test.r
+    want_result: true
+
+  - note: print_argument_undefined_function_call
+    data: {}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x + 1
+        r if { print(f(input.missing), [y | some y in input.missing]) }
+    query: data.test.r
+    want_result: true

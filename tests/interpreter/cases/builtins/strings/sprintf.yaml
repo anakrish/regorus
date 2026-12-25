@@ -70,16 +70,16 @@ cases:
       zero_padded: "Zero padded: 00042"
       decimal_places: "Decimal: 3.14"
 
-  - note: error cases
+  - note: missing arguments render as in Go
     data: {}
     modules:
       - |
         package test
 
-        # This should cause an error - missing argument
-        error_case := sprintf("Value: %s %d", ["only_one"])
+        missing := sprintf("Value: %s %d", ["only_one"])
     query: data.test
-    error: "no argument specified for format verb 1"
+    want_result:
+      missing: "Value: only_one %!d(MISSING)"
 
   - note: "%q string quoting (strconv.Quote / Go-syntax quoted string)"
     data: {}

@@ -94,3 +94,37 @@ cases:
     query: data.test.result
     want_result: "#undefined"
     skip_interpreter: true
+
+  # `glob.match` is host-independent.
+  - note: glob_match_backslash_is_not_a_separator
+    input:
+      s: "a\\b"
+    modules:
+      - |
+        package test
+        result := {
+          "null_star": glob.match("*", null, input.s),
+          "empty_star": glob.match("*", [], input.s),
+          "dot_star": glob.match("*", ["."], input.s),
+          "question": glob.match("a?b", [], input.s),
+          "prefix": glob.match("a*", ["."], input.s),
+          "backslash_delimiter": glob.match("*", ["\\"], input.s),
+          "escaped_star": glob.match("a\\*", [], "a*"),
+          "escaped_star_other": glob.match("a\\*", [], "ab"),
+          "escaped_backslash": glob.match("a\\\\b", [], input.s),
+          "slash_star": glob.match("*", null, "a/b"),
+          "slash_star_dot": glob.match("*", ["."], "a/b"),
+        }
+    query: data.test.result
+    want_result:
+      null_star: true
+      empty_star: true
+      dot_star: true
+      question: true
+      prefix: true
+      backslash_delimiter: false
+      escaped_star: true
+      escaped_star_other: false
+      escaped_backslash: true
+      slash_star: true
+      slash_star_dot: true

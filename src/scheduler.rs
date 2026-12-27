@@ -809,8 +809,11 @@ impl Analyzer {
                     comprs.append(&mut with_mods_comprs);
                     let check_first_use = false;
                     self.process_comprs(&comprs[..], scope, first_use, &mut used_vars)?;
-                    let assigned_vars =
-                        self.gather_assigned_vars(rhs, scope, check_first_use, first_use)?;
+                    let assigned_vars = if *op == AssignOp::ColEq {
+                        vec![]
+                    } else {
+                        self.gather_assigned_vars(rhs, scope, check_first_use, first_use)?
+                    };
                     for var in &assigned_vars {
                         let used_vars = used_vars.iter().filter(|v| v != &var).cloned().collect();
                         definitions.push(Definition {
@@ -888,6 +891,125 @@ impl Analyzer {
         Ok(())
     }
 
+    // A var declared by `some` that is used but never bound would otherwise
+    // be evaluated unbound or resolve to a global of the same name.
+    // A `_` that stays inside a negation is unsafe. OPA moves calls nested in
+    // the negated operation (and anything inside them) out of the negation.
+    fn negated_wildcard(expr: &ExprRef) -> Option<Span> {
+        let mut pending: Vec<&ExprRef> = match expr.as_ref() {
+            Call { params, .. } => params.iter().collect(),
+            BoolExpr { lhs, rhs, .. }
+            | ArithExpr { lhs, rhs, .. }
+            | BinExpr { lhs, rhs, .. }
+            | AssignExpr { lhs, rhs, .. } => vec![lhs, rhs],
+            Membership {
+                key,
+                value,
+                collection,
+                ..
+            } => key.iter().chain([value, collection]).collect(),
+            UnaryExpr { expr, .. } => vec![expr],
+            _ => vec![expr],
+        };
+        while let Some(e) = pending.pop() {
+            match e.as_ref() {
+                Var { span, .. } if span.text() == "_" => return Some(span.clone()),
+                RefDot { refr, .. } => pending.push(refr),
+                RefBrack { refr, index, .. } => {
+                    pending.push(refr);
+                    pending.push(index);
+                }
+                Array { items, .. } | Set { items, .. } => pending.extend(items.iter()),
+                Object { fields, .. } => {
+                    for (_, key, value) in fields {
+                        pending.push(key);
+                        pending.push(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn check_some_vars_bound(
+        query: &Query,
+        key: Option<&Ref<Expr>>,
+        value: Option<&Ref<Expr>>,
+        infos: &[StmtInfo<SourceStr>],
+        first_use: &BTreeMap<SourceStr, Span>,
+        outer_vars: &BTreeSet<SourceStr>,
+    ) -> Result<()> {
+        for stmt in &query.stmts {
+            if let Literal::SomeVars { vars, .. } = &stmt.literal {
+                for var in vars {
+                    let name = var.source_str();
+                    if !outer_vars.contains(&name)
+                        || infos
+                            .iter()
+                            .flat_map(|info| &info.definitions)
+                            .any(|defn| defn.var == name)
+                    {
+                        continue;
+                    }
+                    let head_use = Self::find_var(key, &name)?.or(Self::find_var(value, &name)?);
+                    let span = first_use.get(&name).or(head_use.as_ref()).unwrap_or(var);
+                    bail!(span.error(format!("var `{name}` is unsafe").as_str()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn find_var(expr: Option<&Ref<Expr>>, name: &SourceStr) -> Result<Option<Span>> {
+        let mut found = None;
+        if let Some(expr) = expr {
+            traverse(expr, &mut |e| match e.as_ref() {
+                Var { span, .. } if found.is_none() && &span.source_str() == name => {
+                    found = Some(span.clone());
+                    Ok(false)
+                }
+                _ => Ok(found.is_none()),
+            })?;
+        }
+        Ok(found)
+    }
+
+    // Collects the vars that occur outside comprehensions and `every` bodies.
+    fn outer_vars(
+        query: &Query,
+        key: Option<&Ref<Expr>>,
+        value: Option<&Ref<Expr>>,
+    ) -> Result<BTreeSet<SourceStr>> {
+        let mut exprs: Vec<&Ref<Expr>> = key.into_iter().chain(value).collect();
+        for stmt in &query.stmts {
+            exprs.extend(stmt.with_mods.iter().map(|wm| &wm.r#as));
+            match &stmt.literal {
+                Literal::SomeVars { .. } => (),
+                Literal::SomeIn {
+                    key,
+                    value,
+                    collection,
+                    ..
+                } => {
+                    exprs.extend(key.iter().chain([value, collection]));
+                }
+                Literal::Expr { expr, .. } | Literal::NotExpr { expr, .. } => exprs.push(expr),
+                Literal::Every { domain, .. } => exprs.push(domain),
+            }
+        }
+        let mut out = BTreeSet::new();
+        for expr in exprs {
+            traverse(expr, &mut |e| {
+                if let Var { span, .. } = e.as_ref() {
+                    out.insert(span.source_str());
+                }
+                Ok(true)
+            })?;
+        }
+        Ok(out)
+    }
+
     fn gather_some_vars(
         expr: &Ref<Expr>,
         scope: &Scope,
@@ -924,8 +1046,20 @@ impl Analyzer {
         let empty_str = query.span.source_str().clone_empty();
         self.gather_local_vars(key.as_ref(), value.as_ref(), query, &mut scope)?;
 
+        let outer_vars = Self::outer_vars(query, key.as_ref(), value.as_ref())?;
+        for stmt in &query.stmts {
+            if let Literal::SomeVars { vars, .. } = &stmt.literal {
+                for var in vars {
+                    if !outer_vars.contains(&var.source_str()) {
+                        scope.hidden.insert(var.source_str());
+                    }
+                }
+            }
+        }
+
         let mut infos = vec![];
         let mut first_use = BTreeMap::new();
+        let mut negated_vars = BTreeSet::new();
         for stmt in &query.stmts {
             let mut definitions = vec![];
             let mut with_mods_used_vars = vec![];
@@ -973,6 +1107,9 @@ impl Analyzer {
                         &mut some_vars,
                         &mut non_vars,
                     )?;
+                    for (_, span) in &some_vars {
+                        Self::check_first_use(span, &first_use)?;
+                    }
 
                     let mut col_definitions = vec![];
                     let (mut col_used_vars, mut col_comprs) =
@@ -993,6 +1130,15 @@ impl Analyzer {
                         &mut first_use,
                         &mut col_used_vars,
                     )?;
+
+                    for (var, span) in &some_vars {
+                        if col_used_vars.contains(var) {
+                            bail!(span.error(
+                                format!("var `{var}` is used in the collection it iterates")
+                                    .as_str()
+                            ));
+                        }
+                    }
 
                     // Add dependency between some-vars and vars used in collection.
                     for (var, _) in &some_vars {
@@ -1094,21 +1240,40 @@ impl Analyzer {
                     }
                 }
                 Literal::NotExpr { expr, .. } => {
+                    if let Some(span) = Self::negated_wildcard(expr) {
+                        bail!(span.error("var `_` is unsafe"));
+                    }
+                    // A negated expression binds nothing; all its vars are uses.
+                    let mut not_definitions = vec![];
                     self.process_expr(
                         expr,
                         &mut scope,
                         &mut first_use,
-                        &mut definitions,
+                        &mut not_definitions,
                         with_mods_used_vars,
                         with_mods_comprs,
                     )?;
+                    let mut used_vars = vec![];
+                    for defn in not_definitions {
+                        used_vars.extend(defn.used_vars);
+                        if !defn.var.text().is_empty() {
+                            used_vars.push(defn.var);
+                        }
+                    }
+                    used_vars.sort();
+                    used_vars.dedup();
+                    negated_vars.extend(used_vars.iter().cloned());
+                    definitions.push(Definition {
+                        var: empty_str.clone(),
+                        used_vars,
+                    });
                 }
                 Literal::Every {
+                    span,
                     key,
                     value,
                     domain,
                     query,
-                    ..
                 } => {
                     // Create dependencies for vars used in domain.
                     let (mut uv, mut comprs) = Self::gather_used_vars_comprs_index_vars(
@@ -1121,10 +1286,6 @@ impl Analyzer {
                     uv.append(&mut with_mods_used_vars);
                     comprs.append(&mut with_mods_comprs);
                     self.process_comprs(&comprs[..], &mut scope, &mut first_use, &mut uv)?;
-                    definitions.push(Definition {
-                        var: empty_str.clone(),
-                        used_vars: uv,
-                    });
 
                     self.scopes.push(scope.clone());
                     let mut e_scope = Scope::default();
@@ -1138,9 +1299,33 @@ impl Analyzer {
                     // within query.
                     self.analyze_query(None, None, query, Scope::default())?;
 
-                    // TODO: propagate used vars from query
                     self.scopes.pop();
                     self.scopes.pop();
+
+                    // Vars of this query used in the body must be bound first.
+                    let body_inputs = self
+                        .schedule_table
+                        .get_checked(self.current_module_index, query.qidx)
+                        .map_err(|err| anyhow!("schedule_table out of bounds: {err}"))?
+                        .map(|qs| qs.scope.inputs.clone())
+                        .unwrap_or_default();
+                    for iv in body_inputs {
+                        if key.as_ref().is_some_and(|k| k.source_str() == iv)
+                            || value.source_str() == iv
+                        {
+                            continue;
+                        }
+                        if scope.locals.contains_key(&iv) || scope.unscoped.contains(&iv) {
+                            first_use.entry(iv.clone()).or_insert(span.clone());
+                            uv.push(iv);
+                        } else {
+                            scope.inputs.insert(iv);
+                        }
+                    }
+                    definitions.push(Definition {
+                        var: empty_str.clone(),
+                        used_vars: uv,
+                    });
                 }
             }
 
@@ -1154,6 +1339,26 @@ impl Analyzer {
             }
             infos.push(StmtInfo { definitions });
         }
+
+        for var in &negated_vars {
+            if !infos
+                .iter()
+                .flat_map(|info| &info.definitions)
+                .any(|defn| &defn.var == var)
+            {
+                let span = first_use.get(var).unwrap_or(&query.span);
+                bail!(span.error(format!("var `{var}` is unsafe").as_str()));
+            }
+        }
+
+        Self::check_some_vars_bound(
+            query,
+            key.as_ref(),
+            value.as_ref(),
+            &infos,
+            &first_use,
+            &outer_vars,
+        )?;
 
         let res = schedule(&mut infos[..], &query.span.source_str().clone_empty());
         let order = match res {

@@ -487,22 +487,24 @@ impl RegoVM {
             Instruction::LoadInput { dest } => self.pe_load_root(dest, UnknownRoot::Input),
             Instruction::LoadContext { dest } => self.pe_load_root(dest, UnknownRoot::Context),
             _ if !in_frame => Ok(None),
-            Instruction::Move { dest, src } => match self.pe_taint(src).cloned() {
-                Some(taint) => {
-                    self.check_initial_memory_limit()?;
-                    if let Some(pe) = self.pe_mut() {
-                        pe.mark_used(src);
+            Instruction::Move { dest, src } | Instruction::RuleYield { dest, src } => {
+                match self.pe_taint(src).cloned() {
+                    Some(taint) => {
+                        self.check_initial_memory_limit()?;
+                        if let Some(pe) = self.pe_mut() {
+                            pe.mark_used(src);
+                        }
+                        let taint = match taint {
+                            Taint::Unknown { path, .. } => Taint::Unknown { path, used: false },
+                            prefix @ Taint::Prefix(_) => prefix,
+                        };
+                        let value = self.pe_raw(src)?;
+                        self.pe_set(dest, value, Some(taint))?;
+                        Ok(Some(InstructionOutcome::Continue))
                     }
-                    let taint = match taint {
-                        Taint::Unknown { path, .. } => Taint::Unknown { path, used: false },
-                        prefix @ Taint::Prefix(_) => prefix,
-                    };
-                    let value = self.pe_raw(src)?;
-                    self.pe_set(dest, value, Some(taint))?;
-                    Ok(Some(InstructionOutcome::Continue))
+                    None => Ok(None),
                 }
-                None => Ok(None),
-            },
+            }
             Instruction::Index {
                 dest,
                 container,

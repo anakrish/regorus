@@ -1228,6 +1228,7 @@ impl Engine {
         self.prepare_for_eval(false, false)?;
         self.apply_effective_execution_timer_config();
         self.interpreter.clean_internal_evaluation_state();
+        self.interpreter.create_rule_prefixes()?;
         self.interpreter.eval_rule_in_path(rule)
     }
 
@@ -1483,6 +1484,7 @@ impl Engine {
             self.interpreter
                 .set_functions(gather_functions(&self.modules)?);
             self.interpreter.gather_rules()?;
+            self.interpreter.check_default_rules()?;
             self.interpreter.process_imports()?;
 
             // Populate loop hoisting table for efficient evaluation

@@ -103,7 +103,7 @@ fn run_interpreter_policy(module: &str, input: &str) -> anyhow::Result<Value> {
 }
 
 #[test]
-fn complete_rule_conflict_is_undefined_in_rvm_and_interpreter() {
+fn complete_rule_conflict_errors_in_rvm_and_interpreter() {
     let module = r#"
         package test
         p := input.left if input.enabled
@@ -111,9 +111,12 @@ fn complete_rule_conflict_is_undefined_in_rvm_and_interpreter() {
     "#;
 
     let conflict_input = r#"{"enabled":true,"left":1,"right":2}"#;
-    assert_eq!(
-        run_rvm_policy(module, conflict_input).unwrap(),
-        Value::Undefined
+    let rvm_error = run_rvm_policy(module, conflict_input)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        rvm_error.contains("rule data.test.p produced conflicting values"),
+        "unexpected RVM error: {rvm_error}"
     );
     let interpreter_error = run_interpreter_policy(module, conflict_input)
         .unwrap_err()
@@ -132,7 +135,7 @@ fn complete_rule_conflict_is_undefined_in_rvm_and_interpreter() {
 }
 
 #[test]
-fn function_rule_conflict_is_undefined_in_rvm_and_interpreter() {
+fn function_rule_conflict_errors_in_rvm_and_interpreter() {
     let module = r#"
         package test
         f(x) := input.left if input.enabled
@@ -141,9 +144,12 @@ fn function_rule_conflict_is_undefined_in_rvm_and_interpreter() {
     "#;
 
     let conflict_input = r#"{"enabled":true,"left":1,"right":2}"#;
-    assert_eq!(
-        run_rvm_policy(module, conflict_input).unwrap(),
-        Value::Undefined
+    let rvm_error = run_rvm_policy(module, conflict_input)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        rvm_error.contains("function data.test.f produced conflicting values for the same inputs"),
+        "unexpected RVM error: {rvm_error}"
     );
     let interpreter_error = run_interpreter_policy(module, conflict_input)
         .unwrap_err()
@@ -467,7 +473,7 @@ fn early_exit_not_set_for_computed_values() {
 }
 
 #[test]
-fn early_exit_not_set_for_single_definition() {
+fn early_exit_set_for_single_definition() {
     let program = compile_rule(
         r#"
         package test
@@ -476,9 +482,22 @@ fn early_exit_not_set_for_single_definition() {
     );
     let ri = find_rule_info(&program, ".p");
     assert!(
-        !ri.early_exit_on_first_success,
-        "single definition should not set early_exit (only ≥2 defs)"
+        ri.early_exit_on_first_success,
+        "a single constant-valued definition stops at its first value"
     );
+}
+
+#[test]
+fn early_exit_not_set_for_partial_set() {
+    let program = compile_rule(
+        r#"
+        package test
+        p contains "k" if { 1 == 1 }
+        p contains "k" if { 2 == 2 }
+    "#,
+    );
+    let ri = find_rule_info(&program, ".p");
+    assert!(!ri.early_exit_on_first_success);
 }
 
 #[test]
@@ -654,14 +673,15 @@ fn registered_host_await_round_trip_preserves_array_payload() {
 fn registered_host_await_legacy_program_keeps_raw_payload() {
     // Captured before array packing at e39a1d16; SHA-256:
     // 43DFCEED1CFD2761D385F9CAE518CDCBB385F04FB3AA1ADC7DF312E7884DD547.
-    let program = match Program::deserialize_binary(include_bytes!(
-        "fixtures/host_await_registered_raw_e39a1d16.rvm"
-    ))
-    .expect("failed to deserialize baseline program")
-    {
-        DeserializationResult::Complete(program) => std::sync::Arc::new(program),
-        DeserializationResult::Partial(_) => panic!("expected a complete baseline program"),
-    };
+    // Version 6 blobs must be recompiled; the layout is unchanged, so retag it
+    // to exercise the VM's raw-payload path.
+    let mut blob = include_bytes!("fixtures/host_await_registered_raw_e39a1d16.rvm").to_vec();
+    blob[4..8].copy_from_slice(&Program::SERIALIZATION_VERSION.to_le_bytes());
+    let program =
+        match Program::deserialize_binary(&blob).expect("failed to deserialize baseline program") {
+            DeserializationResult::Complete(program) => std::sync::Arc::new(program),
+            DeserializationResult::Partial(_) => panic!("expected a complete baseline program"),
+        };
     let mut vm = RegoVM::new();
     vm.set_execution_mode(ExecutionMode::Suspendable);
     vm.load_program(program);
@@ -682,6 +702,97 @@ fn registered_host_await_legacy_program_keeps_raw_payload() {
         }
         state => panic!("expected raw-payload HostAwait suspension, got {state:?}"),
     }
+}
+
+#[test]
+fn version_6_program_is_recompiled_before_conflicting_values_run() -> anyhow::Result<()> {
+    let module = r#"
+        package test
+        p := d if { some d in input.decisions }
+    "#;
+    let input = r#"{"decisions":["deny","allow"]}"#;
+    let mut blob = compile_rule(module)
+        .serialize_binary()
+        .map_err(anyhow::Error::msg)?;
+    blob[4..8].copy_from_slice(&6u32.to_le_bytes());
+
+    let partial = match Program::deserialize_binary(&blob).map_err(anyhow::Error::msg)? {
+        DeserializationResult::Partial(program) => program,
+        DeserializationResult::Complete(_) => panic!("a version 6 program must be recompiled"),
+    };
+    assert!(partial.needs_recompilation());
+    assert!(partial.instructions.is_empty());
+
+    let mut vm = RegoVM::new();
+    vm.load_program(std::sync::Arc::new(partial.clone()));
+    vm.set_input(Value::from_json_str(input)?);
+    assert!(vm.execute_entry_point_by_name("data.test.p").is_err());
+
+    let mut engine = Engine::new();
+    for source in &partial.sources {
+        engine.add_policy(source.name.clone(), source.content.clone())?;
+    }
+    let compiled = engine.compile_with_entrypoint(&Rc::from("data.test.p"))?;
+    let entry_points: Vec<&str> = partial.entry_points.keys().map(String::as_str).collect();
+    let mut vm = RegoVM::new();
+    vm.load_program(Compiler::compile_from_policy(&compiled, &entry_points)?);
+    vm.set_input(Value::from_json_str(input)?);
+    let error = vm
+        .execute_entry_point_by_name("data.test.p")
+        .expect_err("recompiled program must raise the conflict")
+        .to_string();
+    assert!(
+        error.contains("rule data.test.p produced conflicting values"),
+        "unexpected error: {error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn json_program_without_current_version_is_recompiled() -> anyhow::Result<()> {
+    let module = r#"
+        package test
+        p := d if { some d in input.decisions }
+    "#;
+    let input = Value::from_json_str(r#"{"decisions":["deny","allow"]}"#)?;
+    let json = compile_rule(module)
+        .serialize_json()
+        .map_err(anyhow::Error::msg)?;
+    let current: serde_json::Value = serde_json::from_str(&json)?;
+
+    let program = Program::deserialize_json(&json).map_err(anyhow::Error::msg)?;
+    assert!(!program.needs_recompilation());
+
+    for version in [None, Some(6)] {
+        let mut envelope = current.clone();
+        let metadata = envelope["metadata"]
+            .as_object_mut()
+            .expect("metadata object");
+        match version {
+            Some(version) => metadata.insert("format_version".into(), version.into()),
+            None => metadata.remove("format_version"),
+        };
+        let partial =
+            Program::deserialize_json(&envelope.to_string()).map_err(anyhow::Error::msg)?;
+        assert!(partial.needs_recompilation());
+        assert!(partial.instructions.is_empty());
+        assert_eq!(partial.sources.len(), program.sources.len());
+        assert!(partial.entry_points.contains_key("data.test.p"));
+
+        let mut vm = RegoVM::new();
+        vm.load_program(std::sync::Arc::new(partial));
+        vm.set_input(input.clone());
+        assert!(vm.execute_entry_point_by_name("data.test.p").is_err());
+    }
+
+    let mut newer = current;
+    newer["metadata"]["format_version"] = (Program::SERIALIZATION_VERSION + 1).into();
+    let error = Program::deserialize_json(&newer.to_string()).expect_err("newer format");
+    assert!(
+        error.contains("Unsupported version"),
+        "unexpected error: {error}"
+    );
+    Ok(())
 }
 
 #[test]
@@ -787,7 +898,7 @@ fn check_registered_host_await_output_guard_cache(
 
     for (arguments, blocked, response, expected) in [
         ("{}", true, None, false),
-        ("{}", false, None, true),
+        ("{}", false, None, false),
         (r#"{"missing":"request"}"#, true, Some("ok"), false),
         (r#"{"missing":"request"}"#, true, Some("mismatch"), false),
         (r#"{"missing":"request"}"#, false, Some("ok"), false),
@@ -993,8 +1104,8 @@ fn registered_host_await_strict_output_division_matches_explicit_control_in_both
         );
         assert_eq!(
             registered.0,
-            StrictProbeOutcome::Value(Value::Bool(false)),
-            "the default-false rule should absorb the output-expression failure"
+            StrictProbeOutcome::DivisionError,
+            "a strict output-expression error must raise, not fall back to the default"
         );
         assert_eq!(
             registered.1,

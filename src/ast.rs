@@ -314,6 +314,43 @@ define_expr! {
 impl Expr {
     pub(crate) const MAX_DEPTH: usize = 32;
 
+    /// The value of a ground expression: a scalar literal, a negated number
+    /// literal, or a collection literal of ground expressions.
+    pub(crate) fn constant_value(&self) -> Option<Value> {
+        match *self {
+            Self::Number { ref value, .. }
+            | Self::String { ref value, .. }
+            | Self::RawString { ref value, .. }
+            | Self::Bool { ref value, .. }
+            | Self::Null { ref value, .. } => Some(value.clone()),
+            Self::UnaryExpr { ref expr, .. } => match *expr.as_ref() {
+                Self::Number {
+                    value: Value::Number(ref n),
+                    ..
+                } if !expr.span().text().starts_with('-') => Some(Value::Number(
+                    crate::number::Number::from(0_u64).sub(n).ok()?,
+                )),
+                _ => None,
+            },
+            Self::Array { ref items, .. } => items
+                .iter()
+                .map(|i| i.constant_value())
+                .collect::<Option<Vec<_>>>()
+                .map(Value::from_array),
+            Self::Set { ref items, .. } => items
+                .iter()
+                .map(|i| i.constant_value())
+                .collect::<Option<alloc::collections::BTreeSet<_>>>()
+                .map(Value::from_set),
+            Self::Object { ref fields, .. } => fields
+                .iter()
+                .map(|field| Some((field.1.constant_value()?, field.2.constant_value()?)))
+                .collect::<Option<crate::value::Object>>()
+                .map(|m| Value::Object(Rc::new(m))),
+            _ => None,
+        }
+    }
+
     pub(crate) fn check_depth(&self) -> anyhow::Result<()> {
         check_ast_depth(AstNode::Expr(self))
     }

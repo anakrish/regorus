@@ -401,8 +401,12 @@ fn compile_and_run_rvm_with_all_entry_points(
 
 fn yaml_test_impl(file: &str) -> Result<()> {
     #[cfg(not(feature = "jsonschema"))]
-    if std::path::Path::new(file).file_name() == Some(std::ffi::OsStr::new("structural_json.yaml"))
-    {
+    if matches!(
+        std::path::Path::new(file)
+            .file_name()
+            .and_then(|name| name.to_str()),
+        Some("structural_json.yaml" | "json_schema.yaml")
+    ) {
         return Ok(());
     }
 
@@ -437,6 +441,9 @@ fn yaml_test_impl(file: &str) -> Result<()> {
 
         let mut engine = Engine::new();
         engine.set_rego_v0(case.rego_v0 == Some(true));
+        if let Some(strict) = case.strict_builtin_errors {
+            engine.set_strict_builtin_errors(strict);
+        }
         for (idx, module) in case.modules.iter().enumerate() {
             engine.add_policy(format!("rego_{idx}"), module.clone())?;
         }

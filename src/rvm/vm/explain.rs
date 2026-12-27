@@ -657,82 +657,6 @@ impl RegoVM {
         });
     }
 
-    /// With strict builtin errors, an ordering comparison of values of
-    /// different types raised an error instead of writing `dest`. Reported
-    /// only when the comparison is checked, as decoded for guards: directly
-    /// (an undefined comparison, or undefined truthiness when the destination
-    /// aliases an operand) or under `not` (a failed negation).
-    #[cold]
-    #[inline(never)]
-    pub(super) fn explain_comparison_error(
-        &mut self,
-        program: &Program,
-        operator: Operator,
-        dest: u8,
-        left: u8,
-        right: u8,
-    ) {
-        if self.virtual_element_on_non_collection || self.explain_in_parameters() {
-            return;
-        }
-        let next = |offset: usize| {
-            self.pc
-                .checked_add(offset)
-                .and_then(|pc| program.instructions.get(pc))
-        };
-        // The check's site is its guard: the next instruction, or the one
-        // after the `Not` of a negated comparison.
-        let negated = match (next(1), next(2)) {
-            (
-                Some(&Instruction::Guard {
-                    register,
-                    mode: GuardMode::Condition,
-                }),
-                _,
-            ) if register == dest => false,
-            (
-                Some(&Instruction::Not {
-                    dest: negated,
-                    operand,
-                }),
-                Some(&Instruction::Guard {
-                    register,
-                    mode: GuardMode::Condition,
-                }),
-            ) if operand == dest && register == negated => true,
-            _ => return,
-        };
-        let site = self.pc.saturating_add(if negated { 2 } else { 1 });
-        self.explain_deliver(|vm, recorder| {
-            let event = if !negated && (left == dest || right == dest) {
-                CheckEvent {
-                    kind: ConditionKind::Truthiness,
-                    operator: None,
-                    left: &Value::Undefined,
-                    right: None,
-                    outcome: Outcome::Undefined,
-                }
-            } else {
-                CheckEvent {
-                    kind: if negated {
-                        ConditionKind::Negation
-                    } else {
-                        ConditionKind::Comparison
-                    },
-                    operator: Some(operator),
-                    left: vm.explain_register(left),
-                    right: Some(vm.explain_register(right)),
-                    outcome: if negated {
-                        Outcome::Failure
-                    } else {
-                        Outcome::Undefined
-                    },
-                }
-            };
-            recorder.check(&vm.explain_context_at(site), &event);
-        });
-    }
-
     /// Called after `target` was written with `key` and `value`, as read
     /// before the write. Only writes to the executing partial rule's result
     /// are emissions; `key` is `None` for a set element.
@@ -825,7 +749,10 @@ impl RegoVM {
     pub(super) fn explain_arithmetic(&mut self, name: &str, result: &Result<Value>) {
         let (message, raised) = match *result {
             Err(ref error) if self.is_fatal_vm_error(error) => return,
-            Err(ref error) => (arithmetic_message(error), true),
+            Err(ref error) => (
+                arithmetic_message(error),
+                !self.arithmetic_error_is_undefined(error),
+            ),
             Ok(Value::Undefined) if name == "div" => ("divide by zero".into(), false),
             Ok(Value::Undefined) if name == "rem" => ("modulo by zero".into(), false),
             Ok(_) => return,

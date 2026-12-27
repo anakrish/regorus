@@ -27,6 +27,7 @@ impl Program {
             .map_err(|e| format!("JSON serialization failed: {e}"))?;
         let json_data = serde_json::json!({
             "metadata": {
+                "format_version": Self::SERIALIZATION_VERSION,
                 "compiler_version": self.metadata.compiler_version,
                 "compiled_at": self.metadata.compiled_at,
                 "source_info": self.metadata.source_info,
@@ -68,7 +69,10 @@ impl Program {
             .map_err(|e| format!("JSON serialization failed: {}", e))
     }
 
-    /// Deserialize program from JSON format
+    /// Deserialize program from JSON format.
+    ///
+    /// Programs without a format version or from an older version keep only their
+    /// entry points and sources and report [`Program::needs_recompilation`].
     pub fn deserialize_json(data: &str) -> Result<Program, String> {
         // Leave room for the format envelope around independently bounded values.
         let json_data =
@@ -78,6 +82,16 @@ impl Program {
         let metadata = json_data
             .get("metadata")
             .ok_or("Missing metadata section")?;
+        let format_version = metadata.get("format_version").and_then(|v| v.as_u64());
+        if let Some(version) = format_version {
+            if version > u64::from(Self::SERIALIZATION_VERSION) {
+                return Err(format!(
+                    "Unsupported version {}. Maximum supported version is {}",
+                    version,
+                    Self::SERIALIZATION_VERSION
+                ));
+            }
+        }
         let compiler_version = metadata
             .get("compiler_version")
             .and_then(|v| v.as_str())
@@ -122,6 +136,23 @@ impl Program {
             .get("rego_v0")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+
+        // Older bytecode may lack checks the current VM relies on; keep only what
+        // recompilation needs so the stale instructions cannot run.
+        if format_version != Some(u64::from(Self::SERIALIZATION_VERSION)) {
+            let mut program = Program::new();
+            program.entry_points = json_data
+                .get("entry_points")
+                .map(|v| serde_json::from_value(v.clone()).unwrap_or_default())
+                .unwrap_or_default();
+            program.sources = json_data
+                .get("sources")
+                .map(|v| serde_json::from_value(v.clone()).unwrap_or_default())
+                .unwrap_or_default();
+            program.rego_v0 = rego_v0;
+            program.needs_recompilation = true;
+            return Ok(program);
+        }
         let needs_runtime_recursion_check = metadata
             .get("needs_runtime_recursion_check")
             .and_then(|v| v.as_bool())

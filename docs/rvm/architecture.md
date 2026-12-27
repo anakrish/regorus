@@ -107,7 +107,7 @@ compact binary envelope that stays forward-compatible within a major format
 version:
 
 1. **Header**: magic `REGO` bytes followed by `SERIALIZATION_VERSION` (currently
-  `6`).
+  `7`).
 2. **Section manifest**: four little-endian `u32` lengths for entry points,
   sources, literals, and the rule tree, plus a single-byte `rego_v0` flag.
 3. **Preamble payloads**: each section is encoded with `postcard` using helper
@@ -128,9 +128,16 @@ supported table bounds, not full bytecode semantic validity.
 Legacy versions and unresolved builtins retain the
 `DeserializationResult::Partial` recompilation path. Legacy results may not
 contain policy sources, so callers must retain the original sources for
-recompilation. Successful current-version loads initialize resolved builtins.
+recompilation. Version 6 uses the current layout, but its bytecode predates
+complete-rule conflict checks, so it loads as `Partial` with only the entry
+points, sources and `rego_v0` flag and must be recompiled from those sources. Successful current-version loads initialize resolved builtins.
 `Program::can_deserialize` only checks the magic and supported version; it is
 not an integrity check and does not replace `Program::deserialize_binary`.
+
+`Program::serialize_json` records the same version as `metadata.format_version`.
+`Program::deserialize_json` rejects a newer version. A program without the field
+or from an older version keeps only its entry points, sources and `rego_v0` flag,
+and reports `needs_recompilation()`.
 
 ---
 

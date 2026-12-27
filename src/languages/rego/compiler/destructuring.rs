@@ -25,6 +25,7 @@ impl PlanContext {
         matches!(
             self,
             PlanContext::Assignment
+                | PlanContext::ColonAssignment
                 | PlanContext::FunctionParameter
                 | PlanContext::LoopIndex
                 | PlanContext::SomeIn
@@ -210,7 +211,17 @@ impl<'a> Compiler<'a> {
             DestructuringPlan::Var(name_span) => {
                 self.bind_variable(name_span, value_register, span, context)?;
             }
-            DestructuringPlan::Ignore => {}
+            DestructuringPlan::Ignore => {
+                if context.require_defined_values() {
+                    self.emit_instruction(
+                        Instruction::Guard {
+                            register: value_register,
+                            mode: GuardMode::NotUndefined,
+                        },
+                        span,
+                    );
+                }
+            }
             DestructuringPlan::EqualityExpr(expected_expr) => {
                 let expected_reg =
                     self.compile_rego_expr_with_span(expected_expr, expected_expr.span(), false)?;
@@ -342,7 +353,9 @@ impl<'a> Compiler<'a> {
     ) -> Result<()> {
         let var_name = name_span.text();
         if var_name == "_" {
-            return Ok(());
+            return self
+                .apply_destructuring_plan(&DestructuringPlan::Ignore, value_register, span, context)
+                .map(|_| ());
         }
 
         if self.is_var_bound_in_current_scope(var_name) {

@@ -156,8 +156,7 @@ cases:
           result := [x, y]
         }
     query: data.test.main
-    want_error: "Undefined variable"
-    allow_interpreter_success: true
+    want_error: "variable `x` is unsafe"
 
   # Option 2: Function parameter destructuring with multiple definitions and definition-level failure
   - note: function_param_destructuring_multiple_definitions

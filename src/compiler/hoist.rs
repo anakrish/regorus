@@ -13,6 +13,7 @@
 //! pre-computing hoisting and binding information that can be stored in the
 //! compiled policy and reused by the interpreter.
 
+use super::destructuring_planner::utils::collect_pattern_var_spans;
 use super::destructuring_planner::{
     map_binding_error, BindingPlan, ScopingMode, VariableBindingContext,
 };
@@ -594,39 +595,235 @@ impl LoopHoister {
 
         self.lookup.ensure_statement_capacity(module_idx, stmt_idx);
         self.lookup.statement_terms.clear(module_idx, stmt_idx);
-        if !stmt.with_mods.is_empty() {
-            if let Literal::Expr { expr, .. } | Literal::NotExpr { expr, .. } = &stmt.literal {
-                let mut terms = Vec::new();
-                let loop_values = loops
-                    .iter()
-                    .map(|loop_info| {
-                        loop_info
-                            .loop_expr
-                            .as_ref()
-                            .unwrap_or(&loop_info.value)
-                            .eidx()
-                    })
-                    .collect();
+        let loop_values: BTreeSet<u32> = loops
+            .iter()
+            .map(|loop_info| {
+                loop_info
+                    .loop_expr
+                    .as_ref()
+                    .unwrap_or(&loop_info.value)
+                    .eidx()
+            })
+            .collect();
+        let mut terms = Vec::new();
+        match &stmt.literal {
+            // The negated operation stays inside NOT; the terms OPA hoists are
+            // evaluated before negation, under any `with` modifiers.
+            Literal::NotExpr { expr, .. } => {
+                Self::collect_not_terms(expr, context, &loop_values, &mut terms);
+            }
+            Literal::Expr { expr, .. } if !stmt.with_mods.is_empty() => {
                 Self::collect_with_terms(expr, context, &loop_values, &mut terms);
-                let negated = matches!(&stmt.literal, Literal::NotExpr { .. });
-                // The negated operation stays inside NOT; its embedded terms
-                // are evaluated before negation, as in OPA's lowering.
-                if negated && terms.last().is_some_and(|term| term.eidx() == expr.eidx()) {
-                    let _ = terms.pop();
-                }
                 // A single positive term already has the statement's scope.
-                if terms.len() > 1 || (negated && !terms.is_empty()) {
-                    self.lookup
-                        .statement_terms
-                        .set_checked(module_idx, stmt_idx, crate::Rc::new(terms))
-                        .map_err(|err| anyhow!("statement_terms out of bounds: {err}"))?;
+                if terms.len() <= 1 {
+                    terms.clear();
                 }
             }
+            _ => {}
+        }
+        if !terms.is_empty() {
+            self.lookup
+                .statement_terms
+                .set_checked(module_idx, stmt_idx, crate::Rc::new(terms))
+                .map_err(|err| anyhow!("statement_terms out of bounds: {err}"))?;
         }
         self.lookup
             .set_statement_loops(module_idx, stmt_idx, loops)?;
 
         Ok(())
+    }
+
+    // Terms OPA evaluates before a negation (expandExpr, rewriteDynamics):
+    // nested calls, call arguments that are references, and dynamic indices.
+    fn collect_not_terms(
+        expr: &ExprRef,
+        context: &ScopeContext,
+        loop_values: &BTreeSet<u32>,
+        terms: &mut Vec<ExprRef>,
+    ) {
+        use crate::ast::{BoolOp, Expr as E};
+        match expr.as_ref() {
+            E::BoolExpr {
+                op: BoolOp::Eq,
+                lhs,
+                rhs,
+                ..
+            }
+            | E::AssignExpr { lhs, rhs, .. } => {
+                Self::not_operand_terms(lhs, context, loop_values, terms);
+                Self::not_operand_terms(rhs, context, loop_values, terms);
+            }
+            E::Call { .. }
+            | E::BoolExpr { .. }
+            | E::ArithExpr { .. }
+            | E::BinExpr { .. }
+            | E::Membership { .. }
+            | E::UnaryExpr { .. } => {
+                Self::not_call_args(expr, context, loop_values, terms);
+            }
+            _ => Self::not_operand_terms(expr, context, loop_values, terms),
+        }
+    }
+
+    fn is_print_call(expr: &ExprRef, context: &ScopeContext) -> bool {
+        matches!(expr.as_ref(), crate::ast::Expr::Call { fcn, .. }
+            if matches!(fcn.as_ref(), crate::ast::Expr::Var { span, .. } if span.text() == "print"))
+            && !context
+                .module_globals
+                .as_ref()
+                .is_some_and(|globals| globals.contains("print"))
+    }
+
+    fn not_call_args(
+        expr: &ExprRef,
+        context: &ScopeContext,
+        loop_values: &BTreeSet<u32>,
+        terms: &mut Vec<ExprRef>,
+    ) {
+        use crate::ast::Expr as E;
+        if Self::is_print_call(expr, context) {
+            return;
+        }
+        match expr.as_ref() {
+            E::Call { params, .. } => {
+                for param in params {
+                    Self::not_arg_terms(param, context, loop_values, terms);
+                }
+            }
+            E::BoolExpr { lhs, rhs, .. }
+            | E::ArithExpr { lhs, rhs, .. }
+            | E::BinExpr { lhs, rhs, .. } => {
+                Self::not_arg_terms(lhs, context, loop_values, terms);
+                Self::not_arg_terms(rhs, context, loop_values, terms);
+            }
+            E::Membership {
+                key,
+                value,
+                collection,
+                ..
+            } => {
+                if let Some(key) = key {
+                    Self::not_arg_terms(key, context, loop_values, terms);
+                }
+                Self::not_arg_terms(value, context, loop_values, terms);
+                Self::not_arg_terms(collection, context, loop_values, terms);
+            }
+            E::UnaryExpr { expr, .. } => {
+                Self::not_arg_terms(expr, context, loop_values, terms);
+            }
+            _ => {}
+        }
+    }
+
+    fn is_global_var(name: &str, context: &ScopeContext) -> bool {
+        name == "input"
+            || name == "data"
+            || (context
+                .module_globals
+                .as_ref()
+                .is_some_and(|globals| globals.contains(name))
+                && !context.bound_vars.contains(name)
+                && !context.local_vars.contains(name))
+    }
+
+    // An argument of a call: references are evaluated whole.
+    fn not_arg_terms(
+        expr: &ExprRef,
+        context: &ScopeContext,
+        loop_values: &BTreeSet<u32>,
+        terms: &mut Vec<ExprRef>,
+    ) {
+        use crate::ast::Expr as E;
+        if loop_values.contains(&expr.eidx()) {
+            return;
+        }
+        match expr.as_ref() {
+            E::Var { span, .. } => {
+                if Self::is_global_var(span.text(), context) {
+                    terms.push(expr.clone());
+                }
+            }
+            E::RefDot { .. } | E::RefBrack { .. } => {
+                Self::not_ref_terms(expr, context, loop_values, terms);
+                terms.push(expr.clone());
+            }
+            E::Call { .. }
+            | E::BoolExpr { .. }
+            | E::ArithExpr { .. }
+            | E::BinExpr { .. }
+            | E::Membership { .. }
+            | E::UnaryExpr { .. } => {
+                if !Self::is_print_call(expr, context) {
+                    Self::not_call_args(expr, context, loop_values, terms);
+                    terms.push(expr.clone());
+                }
+            }
+            E::Array { items, .. } | E::Set { items, .. } => {
+                for item in items {
+                    Self::not_arg_terms(item, context, loop_values, terms);
+                }
+            }
+            E::Object { fields, .. } => {
+                for (_, key, value) in fields {
+                    Self::not_arg_terms(key, context, loop_values, terms);
+                    Self::not_arg_terms(value, context, loop_values, terms);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // An operand of `==`/`=` or a whole negated term: only nested calls,
+    // dynamic reference indices and composite members are evaluated.
+    fn not_operand_terms(
+        expr: &ExprRef,
+        context: &ScopeContext,
+        loop_values: &BTreeSet<u32>,
+        terms: &mut Vec<ExprRef>,
+    ) {
+        use crate::ast::Expr as E;
+        if loop_values.contains(&expr.eidx()) {
+            return;
+        }
+        match expr.as_ref() {
+            E::RefDot { .. } | E::RefBrack { .. } => {
+                Self::not_ref_terms(expr, context, loop_values, terms);
+            }
+            E::Var { .. } => {}
+            _ => Self::not_arg_terms(expr, context, loop_values, terms),
+        }
+    }
+
+    // The indices and non-variable subject of a reference.
+    fn not_ref_terms(
+        expr: &ExprRef,
+        context: &ScopeContext,
+        loop_values: &BTreeSet<u32>,
+        terms: &mut Vec<ExprRef>,
+    ) {
+        use crate::ast::Expr as E;
+        let mut indices = Vec::new();
+        let mut prefix = expr;
+        loop {
+            if loop_values.contains(&prefix.eidx()) {
+                break;
+            }
+            match prefix.as_ref() {
+                E::RefDot { refr, .. } => prefix = refr,
+                E::RefBrack { refr, index, .. } => {
+                    indices.push(index);
+                    prefix = refr;
+                }
+                E::Var { .. } => break,
+                _ => {
+                    Self::not_arg_terms(prefix, context, loop_values, terms);
+                    break;
+                }
+            }
+        }
+        for index in indices.into_iter().rev() {
+            Self::not_arg_terms(index, context, loop_values, terms);
+        }
     }
 
     // OPA lowers embedded calls and references to separate expressions carrying
@@ -737,11 +934,19 @@ impl LoopHoister {
                 collection,
                 ..
             } => {
-                // `some .. in` may redeclare a variable bound by an enclosing
-                // `every` unless that binding is in the current scope.
+                // `some .. in` declares its variables, shadowing rules, imports
+                // and outer bindings, but not bindings of the current scope.
+                let mut pattern_vars = Vec::new();
+                if let Some(key) = key {
+                    collect_pattern_var_spans(key, &mut pattern_vars);
+                }
+                collect_pattern_var_spans(value, &mut pattern_vars);
                 let mut shadowing = None;
-                for var in &context.quantifier_vars {
-                    if !context.current_scope_bound_vars.contains(var) {
+                for span in &pattern_vars {
+                    let var = span.text();
+                    if !context.current_scope_bound_vars.contains(var)
+                        && !context.is_var_unbound(var, ScopingMode::RespectParent)
+                    {
                         shadowing
                             .get_or_insert_with(|| context.clone())
                             .add_unbound_variable(var);
@@ -786,12 +991,8 @@ impl LoopHoister {
                     context.child_with_output_exprs(ContextType::Every, None, None);
                 if let Some(key) = key {
                     every_context.bind_variable(key.text());
-                    every_context.quantifier_vars.insert(key.text().to_string());
                 }
                 every_context.bind_variable(value.text());
-                every_context
-                    .quantifier_vars
-                    .insert(value.text().to_string());
                 let populated_context =
                     self.populate_query(module_idx, query.as_ref(), &every_context)?;
                 self.lookup.ensure_query_capacity(module_idx, query.qidx);

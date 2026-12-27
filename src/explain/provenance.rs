@@ -444,7 +444,7 @@ fn track(
 ) {
     let path = |reg: u8| paths.get(usize::from(reg)).cloned().flatten();
     let value = match *instruction {
-        Instruction::Move { src, .. } => path(src),
+        Instruction::Move { src, .. } | Instruction::RuleYield { src, .. } => path(src),
         Instruction::LoadInput { .. } => Some("input".to_string()),
         Instruction::LoadData { .. } => Some("data".to_string()),
         Instruction::LoopStart { params_index } => {
@@ -501,6 +501,7 @@ fn writes(program: &Program, instruction: &Instruction) -> [Option<u8>; 3] {
         | LoadContext { dest }
         | LoadMetadata { dest }
         | Move { dest, .. }
+        | RuleYield { dest, .. }
         | Add { dest, .. }
         | Sub { dest, .. }
         | Mul { dest, .. }

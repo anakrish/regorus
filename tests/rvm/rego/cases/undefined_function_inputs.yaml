@@ -31,10 +31,13 @@ cases:
         identity(x) := x
         pair(_, _) := true
         constant() := true
+        f_missing if f(input.missing)
+        pair_missing_first if pair(input.missing, 1)
+        pair_missing_second if pair(1, input.missing)
         main if {
-          not f(input.missing)
-          not pair(input.missing, 1)
-          not pair(1, input.missing)
+          not f_missing
+          not pair_missing_first
+          not pair_missing_second
           f(false)
           f(null)
           f(0)

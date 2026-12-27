@@ -1,0 +1,321 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+cases:
+  - note: not_with_undefined_call_arguments
+    modules: &modules
+      - |
+        package n
+        import rego.v1
+
+        f(x) if x == input.one
+
+        u if input.missing == 1
+
+        default call := false
+        call if not f(input.missing)
+
+        default builtin := false
+        builtin if not startswith(input.missing, "a")
+
+        default greater := false
+        greater if not input.missing > 1
+
+        default not_equal := false
+        not_equal if not input.missing != 1
+
+        default member := false
+        member if not "a" in input.missing
+
+        default arith := false
+        arith if not input.missing + 1 == 3
+
+        default dyn_index := false
+        dyn_index if not input.arr[input.missing]
+
+        default composite := false
+        composite if not [input.missing] == [1]
+
+        default nested := false
+        nested if not count(input.missing) == 1
+
+        default data_ref := false
+        data_ref if not count(data.nope) == 0
+
+        default local_ref := false
+        local_ref if {
+          x := input.obj
+          not f(x.missing)
+        }
+
+        default rule_arg := false
+        rule_arg if not f(u)
+
+        default every_body := false
+        every_body if {
+          every v in [1] {
+            not f(input.missing)
+            v == 1
+          }
+        }
+
+        default output_arg := false
+        output_arg if not f(input.one, input.missing)
+
+        default eq_ref := false
+        eq_ref if not input.missing == 1
+
+        default plain := false
+        plain if not input.missing
+
+        default local_eq := false
+        local_eq if {
+          x := input.obj
+          not x.missing == 1
+        }
+
+        default static_index := false
+        static_index if not input.arr[5]
+
+        default defined_arg := false
+        defined_arg if not f(input.two)
+
+        default comprehension_arg := false
+        comprehension_arg if not count([y | y := input.missing]) == 1
+
+        default in_comprehension := false
+        in_comprehension if count([1 | not f(input.missing)]) == 0
+
+        result := {
+          "call": call,
+          "builtin": builtin,
+          "greater": greater,
+          "not_equal": not_equal,
+          "member": member,
+          "arith": arith,
+          "dyn_index": dyn_index,
+          "composite": composite,
+          "nested": nested,
+          "data_ref": data_ref,
+          "local_ref": local_ref,
+          "rule_arg": rule_arg,
+          "every_body": every_body,
+          "output_arg": output_arg,
+          "eq_ref": eq_ref,
+          "plain": plain,
+          "local_eq": local_eq,
+          "static_index": static_index,
+          "defined_arg": defined_arg,
+          "comprehension_arg": comprehension_arg,
+          "in_comprehension": in_comprehension,
+        }
+    input: &input
+      arr: [1]
+      obj: {}
+      two: 2
+      one: 1
+    query: data.n.result
+    want_result: &result
+      call: false
+      builtin: false
+      greater: false
+      not_equal: false
+      member: false
+      arith: false
+      dyn_index: false
+      composite: false
+      nested: false
+      data_ref: false
+      local_ref: false
+      rule_arg: false
+      every_body: false
+      output_arg: false
+      eq_ref: true
+      plain: true
+      local_eq: true
+      static_index: true
+      defined_arg: true
+      comprehension_arg: true
+      in_comprehension: true
+
+  - note: not_with_undefined_call_arguments_suspendable
+    execution_mode: suspendable
+    modules: *modules
+    input: *input
+    query: data.n.result
+    want_result: *result
+
+  - note: not_with_undefined_arguments_with_and_locals
+    modules:
+      - |
+        package w
+        import rego.v1
+
+        f(x) if x == 1
+
+        default eq_dyn := false
+        eq_dyn if not input.arr[input.missing] == 1
+
+        g(y) if not f(y.missing)
+
+        default fn_param := false
+        fn_param if g({})
+
+        default set_member := false
+        set_member if not {input.missing} == {1}
+
+        default obj_value := false
+        obj_value if not {"k": input.missing} == {}
+
+        default some_in := false
+        some_in if {
+          some v in input.arr
+          not f(v)
+        }
+
+        default nested_not := false
+        nested_not if not f(abs(input.missing))
+
+        result := {
+          "eq_dyn": eq_dyn,
+          "fn_param": fn_param,
+          "set_member": set_member,
+          "obj_value": obj_value,
+          "some_in": some_in,
+          "nested_not": nested_not,
+        }
+    input:
+      arr: [2]
+    query: data.w.result
+    want_result:
+      eq_dyn: false
+      fn_param: false
+      nested_not: false
+      obj_value: false
+      set_member: false
+      some_in: true
+
+  # The RVM rejects `with`, including under negation, instead of ignoring it.
+  - note: not_with_is_rejected
+    data: {}
+    input: {}
+    modules:
+      - |
+        package w
+        import rego.v1
+
+        default w2 := false
+        w2 if { not input.missing == 1 with input.foo as 1 }
+    query: data.w.w2
+    want_error: "the `with` keyword is not supported by the compiler yet"
+    allow_interpreter_success: true
+
+  # `not` over membership: a missing operand leaves the body undefined; a
+  # null or non-matching collection makes the negation succeed.
+
+  - note: not_membership_missing
+    modules: &not_membership_modules
+      - |
+        package n2
+        import rego.v1
+
+        default a1 := false
+        a1 if not "k" in input.a
+
+        default a2 := false
+        a2 if {
+          x := "k"
+          not x in input.a
+        }
+
+        default a3 := false
+        a3 if not input.x in input.a
+
+        default a4 := false
+        a4 if not "k", 1 in input.a
+
+        default a5 := false
+        a5 if not input.k, input.v in input.a
+
+        default a6 := false
+        a6 if not "k" in input.a.b
+
+        default a7 := false
+        a7 if not ("k" in input.a)
+
+        default a8 := false
+        a8 if not ("k", 1 in input.a)
+
+        result := {"a1": a1, "a2": a2, "a3": a3, "a4": a4, "a5": a5, "a6": a6, "a7": a7, "a8": a8}
+    data: {}
+    input: {}
+    query: data.n2.result
+    want_result:
+      a1: false
+      a2: false
+      a3: false
+      a4: false
+      a5: false
+      a6: false
+      a7: false
+      a8: false
+
+  - note: not_membership_null
+    modules: *not_membership_modules
+    data: {}
+    input: {"a": null}
+    query: data.n2.result
+    want_result:
+      a1: true
+      a2: true
+      a3: false
+      a4: true
+      a5: false
+      a6: false
+      a7: true
+      a8: true
+
+  - note: not_membership_object
+    modules: *not_membership_modules
+    data: {}
+    input: {"a": {"k": 1, "b": ["k"]}, "x": "k", "k": "k", "v": 1}
+    query: data.n2.result
+    want_result:
+      a1: true
+      a2: true
+      a3: true
+      a4: false
+      a5: false
+      a6: false
+      a7: true
+      a8: false
+
+  - note: not_membership_object_keyed
+    modules: *not_membership_modules
+    data: {}
+    input: {"a": {"k": 2, "b": "k"}, "x": 2, "k": "k", "v": 1}
+    query: data.n2.result
+    want_result:
+      a1: false
+      a2: false
+      a3: false
+      a4: true
+      a5: true
+      a6: true
+      a7: false
+      a8: true
+
+  - note: not_membership_array
+    modules: *not_membership_modules
+    data: {}
+    input: {"a": ["z", "k"], "x": "z", "k": 1, "v": "k"}
+    query: data.n2.result
+    want_result:
+      a1: false
+      a2: false
+      a3: false
+      a4: true
+      a5: false
+      a6: false
+      a7: false
+      a8: true

@@ -296,3 +296,450 @@ cases:
         result := lib.a(7)
     query: data.rules.result
     want_error: "Unknown function"
+  - note: import_reference_calls_only_the_named_rule
+    modules:
+      - |
+        package lib
+        import rego.v1
+
+        p := 1
+        q = input.v
+        q = 2
+
+      - |
+        package rules
+        import data.lib
+        import rego.v1
+
+        allow if lib.p == 1
+    input:
+      v: 1
+    query: data.rules.allow
+    want_result: true
+
+  # `some` declares fresh variables that shadow imports, rules and outer
+  # locals.
+  - note: some_shadows_import_alias
+    data: {"image": {"a": 1}}
+    input: {"xs": ["u", "v"]}
+    modules:
+      - |
+        package shadow
+        import rego.v1
+        import data.image
+
+        q := 7
+
+        in_value := [image | some image in input.xs]
+
+        in_key := [image | some image, _ in input.xs]
+
+        in_pattern := [x | some [image, x] in [[1, 2], [3, 4]]]
+
+        in_rule_name := [q | some q in input.xs]
+
+        in_outer_local := y if {
+          x := "z"
+          y := [x | some x in input.xs]
+        }
+
+        in_body contains image if some image in input.xs
+
+        declared := [image | some image; input.xs[image]]
+
+        declared_rule_name := [q | some q; input.xs[q]]
+
+        f(x) := image if {
+          some image
+          input.xs[image] == x
+        }
+
+        declared_fn := f("v")
+
+        alias := image
+
+        result := {
+          "in_value": in_value,
+          "in_key": in_key,
+          "in_pattern": in_pattern,
+          "in_rule_name": in_rule_name,
+          "in_outer_local": in_outer_local,
+          "in_body": in_body,
+          "declared": declared,
+          "declared_rule_name": declared_rule_name,
+          "declared_fn": declared_fn,
+          "alias": alias,
+        }
+    query: data.shadow.result
+    want_result:
+      in_value: ["u", "v"]
+      in_key: [0, 1]
+      in_pattern: [2, 4]
+      in_rule_name: ["u", "v"]
+      in_outer_local: ["u", "v"]
+      in_body: {set!: ["u", "v"]}
+      declared: [0, 1]
+      declared_rule_name: [0, 1]
+      declared_fn: 1
+      alias: {"a": 1}
+
+  - note: some_in_redeclares_local_of_same_body
+    input: {"xs": ["u", "v"]}
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        r if {
+          x := "u"
+          some x in input.xs
+        }
+    query: data.shadow.r
+    want_error: "var `x` used before definition below"
+
+  - note: unbound_some_var_does_not_read_rule_of_same_name
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        x := 10
+
+        p if {
+          some x
+          x
+        }
+    query: data.shadow.p
+    want_error: "var `x` is unsafe"
+
+  - note: unbound_some_var_on_assignment_rhs
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        x := 10
+
+        p := y if {
+          some x
+          y := x
+        }
+    query: data.shadow.p
+    want_error: "var `x` is unsafe"
+
+  - note: unbound_some_var_in_rule_head
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        p contains x if {
+          some x
+          true
+        }
+    query: data.shadow.p
+    want_error: "var `x` is unsafe"
+
+  - note: unbound_some_var_in_comprehension
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        q := [1 | some x; x]
+    query: data.shadow.q
+    want_error: "var `x` is unsafe"
+
+  - note: some_var_bound_later_or_in_nested_query
+    input: {"n": 3}
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        x := 10
+
+        nested if {
+          some x
+          y := [1 | x = 1]
+        }
+
+        in_every if {
+          some x
+          every y in [1] { x = y }
+        }
+
+        later := x if {
+          some x
+          y := x
+          x = input.n
+        }
+
+        result := {"nested": nested, "in_every": in_every, "later": later, "global": x}
+    query: data.shadow.result
+    want_result: {"global": 10, "in_every": true, "later": 3, "nested": true}
+
+  - note: some_in_collection_reads_pattern_var_through_import
+    input: {"x": [1, 2]}
+    modules:
+      - |
+        package shadow
+        import rego.v1
+        import input.x
+
+        p := [x | some x in x]
+    query: data.shadow.p
+    want_error: "var `x` is used in the collection it iterates"
+
+  - note: some_in_collection_reads_pattern_var_in_nested_comprehension
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        x := [1, 2]
+
+        p := [x | some x in [z | some z in x]]
+    query: data.shadow.p
+    want_error: "var `x` is used in the collection it iterates"
+
+  - note: some_in_collection_reads_key_var
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        p := [k | some k, v in {"a": [k]}]
+    query: data.shadow.p
+    want_error: "var `k` is used in the collection it iterates"
+
+  - note: some_var_unbound_outside_comprehension_is_unsafe
+    input: {"arr": [20, 30]}
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        f := 10
+
+        p if {
+          some f
+          f == 10
+          y := [1 | f]
+        }
+    query: data.shadow.p
+    want_error: "var `f` is unsafe"
+
+  - note: some_var_negated_outside_comprehension_is_unsafe
+    input: {"arr": [20, 30]}
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        f := 10
+
+        p if {
+          some f
+          not f
+          y := [1 | f]
+        }
+    query: data.shadow.p
+    want_error: "var `f` is unsafe"
+
+  - note: some_var_read_by_assignment_outside_comprehension_is_unsafe
+    input: {"arr": [20, 30]}
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        f := 10
+
+        p if {
+          some f
+          y := f + 1
+          z := [1 | f]
+        }
+    query: data.shadow.p
+    want_error: "var `f` is unsafe"
+
+  - note: some_var_only_read_in_comprehension_is_unsafe
+    input: {"arr": [20, 30]}
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        f := 10
+
+        p if {
+          some f
+          y := [1 | f]
+        }
+    query: data.shadow.p
+    want_error: "variable `f` is unsafe"
+
+  - note: some_var_only_read_in_every_is_unsafe
+    input: {"arr": [20, 30]}
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        f := 10
+
+        p if {
+          some f
+          every z in input.arr { z > f }
+        }
+    query: data.shadow.p
+    want_error: "variable `f` is unsafe"
+
+  - note: colon_assign_read_before_its_definition
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        p if {
+          x := y + 1
+          y := 2
+          x == 3
+        }
+    query: data.shadow.p
+    want_error: "var `y` used before definition below"
+
+  - note: colon_assign_read_before_its_definition_shadowing_rule
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        y := 5
+
+        p if {
+          x := y + 1
+          y := 2
+          x == 3
+        }
+    query: data.shadow.p
+    want_error: "var `y` used before definition below"
+
+  - note: some_var_bound_in_nested_query_after_its_use
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        x := 10
+
+        shadowing := y if {
+          some x
+          y := [w | w := x; x = 1]
+        }
+
+        fresh := y if {
+          some q
+          y := [w | w := q; q = 1]
+        }
+
+        deeper := y if {
+          some x
+          y := [w | w := [v | v := x]; x = 1]
+        }
+
+        result := {"shadowing": shadowing, "fresh": fresh, "deeper": deeper}
+    query: data.shadow.result
+    want_result: {"shadowing": [1], "fresh": [1], "deeper": [[1]]}
+
+  - note: some_var_bound_in_one_comprehension_read_in_another
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        x := 10
+
+        p if {
+          some x
+          y := [1 | x = 1]
+          z := [2 | not x]
+        }
+    query: data.shadow.p
+    want_error: "variable `x` is unsafe"
+
+  - note: some_var_bound_in_comprehension_read_in_every
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        x := 10
+
+        p if {
+          some x
+          y := [1 | x = 1]
+          every q in [1] { q < x }
+        }
+    query: data.shadow.p
+    want_error: "variable `x` is unsafe"
+
+  - note: some_var_passed_to_call_in_comprehension_is_unsafe
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        x := 10
+
+        p if {
+          some x
+          y := [1 | count(x) == 2]
+        }
+    query: data.shadow.p
+    want_error: "variable `x` is unsafe"
+
+  - note: some_var_read_by_assignment_in_comprehension_is_unsafe
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        x := 10
+
+        p if {
+          some x
+          y := [w | w := x]
+        }
+    query: data.shadow.p
+    want_error: "variable `x` is unsafe"
+
+  - note: nested_some_var_does_not_read_outer_local
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        x := 10
+
+        p if {
+          x := 5
+          y := [w | some x; w := [v | v := x]]
+        }
+    query: data.shadow.p
+    want_error: "variable `x` is unsafe"
+
+  - note: assignment_rhs_does_not_bind
+    modules:
+      - |
+        package shadow
+        import rego.v1
+
+        x := 10
+
+        p if {
+          y := [w | w := q]
+        }
+    query: data.shadow.p
+    want_error: "variable `q` is unsafe"

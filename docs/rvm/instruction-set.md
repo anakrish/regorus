@@ -73,7 +73,7 @@ instructions.
 
 | Mnemonic                   | Operands / Params             | Behaviour                                                   |
 | :------------------------- | :---------------------------- | :---------------------------------------------------------- |
-| `ObjectSet`                | `obj, key, value`             | Mutates object in `obj` with key/value from registers.      |
+| `ObjectSet`                | `obj, key, value`             | Mutates object in `obj` with key/value from registers; a different defined value for an existing key is an error. |
 | `ObjectCreate`             | `params_index=pN`             | Builds object from literal template and register entries.   |
 | `ArrayNew`                 | `dest`                        | Creates empty array.                                        |
 | `ArrayPush`                | `arr, value`                  | Appends to array.                                           |
@@ -134,7 +134,7 @@ both execution modes. In suspendable mode, loops own their own `ExecutionFrame`.
 | Mnemonic             | Operands / Params       | Behaviour                                          |
 | :------------------- | :---------------------- | :------------------------------------------------- |
 | `ComprehensionBegin` | `params_index=pN`       | Allocates collection builder and iteration context. |
-| `ComprehensionYield` | `value_reg`, `key_reg?` | Emits defined values/keys into builder; skips undefined candidates. |
+| `ComprehensionYield` | `value_reg`, `key_reg?` | Emits defined values/keys into builder; skips undefined candidates; a different value for an existing object key is an error. |
 | `ComprehensionEnd`   | —                       | Finalises collection and stores result.             |
 
 `ComprehensionBeginParams` captures:
@@ -166,6 +166,7 @@ ordering guarantees (arrays), uniqueness (sets) or key/value pairing (objects).
 | `RuleInit`            | `result_reg, rule_index`  | Prepares rule accumulator and cache state.       |
 | `Return`              | `value_reg`               | Returns value from current function body.        |
 | `RuleReturn`          | —                         | Finalises rule evaluation frame.                 |
+| `RuleYield`           | `dest, src`               | Stores a complete rule or function value; fails on a different earlier value. |
 | `DestructuringSuccess`| —                         | Signals successful destructuring, breaks rule block. |
 
 Parameter tables:
@@ -176,6 +177,10 @@ Parameter tables:
 - `FunctionCall` returns undefined without invoking the function if any input
   argument is undefined. Defined values such as `false` and `null` remain valid
   arguments.
+- `RuleYield` ignores an undefined `src`. If `dest` already holds a different
+  value, it raises `VmError::RuleConflict` (or `VmError::FunctionConflict`),
+  as does a definition whose value differs from an earlier definition's.
+  Rule bodies do not swallow these errors.
 - The VM dynamically resizes registers when a callee requires a larger window
   using program metadata (`max_rule_window_size`).
 

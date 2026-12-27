@@ -22,6 +22,8 @@ pub struct Scope {
     pub unscoped: BTreeSet<SourceStr>,
     pub inputs: BTreeSet<SourceStr>,
     pub uses_input: bool,
+    // `some` vars that only nested queries use; each nested query binds its own.
+    pub hidden: BTreeSet<SourceStr>,
 }
 
 pub fn traverse(expr: &ExprRef, f: &mut dyn FnMut(&ExprRef) -> Result<bool>) -> Result<()> {
@@ -101,6 +103,10 @@ pub fn var_exists(var: &Span, parent_scopes: &[Scope]) -> bool {
     let name = var.source_str();
 
     for scope in parent_scopes.iter().rev() {
+        if scope.hidden.contains(&name) {
+            return false;
+        }
+
         if scope.unscoped.contains(&name) {
             return true;
         }
@@ -141,6 +147,9 @@ pub fn gather_assigned_vars(
             Ok(false)
         }
         Array { .. } | Object { .. } => Ok(true),
+        // Invalid as an assignment target; scope its vars so that the
+        // compiler can report it.
+        Set { .. } => Ok(can_shadow),
         _ => Ok(false),
     })
 }
@@ -182,7 +191,9 @@ pub fn gather_vars(
 ) -> Result<()> {
     if let AssignExpr { op, lhs, rhs, .. } = expr.as_ref() {
         gather_assigned_vars(lhs, *op == AssignOp::ColEq, parent_scopes, scope)?;
-        gather_assigned_vars(rhs, false, parent_scopes, scope)?;
+        if *op == AssignOp::Eq {
+            gather_assigned_vars(rhs, false, parent_scopes, scope)?;
+        }
     } else {
         gather_assigned_vars(expr, can_shadow, parent_scopes, scope)?;
     }

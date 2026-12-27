@@ -31,7 +31,7 @@ const REGEX_SIZE_LIMIT: usize = 100 * 1024;
 
 /// Compile a regex pattern with a size limit to bound resource consumption.
 fn compile_regex(pattern: &str) -> core::result::Result<Regex, regex::Error> {
-    RegexBuilder::new(pattern)
+    RegexBuilder::new(&crate::utils::go_regex::perl_classes_to_ascii(pattern))
         .size_limit(REGEX_SIZE_LIMIT)
         .build()
 }

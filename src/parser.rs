@@ -666,7 +666,6 @@ impl<'source> Parser<'source> {
         let mut nesting = 0_usize;
         let mut previous_end = token.1.start;
         let mut operand = true;
-        let mut unary = false;
         let mut field = false;
         let mut suffix = true;
         let mut possible_fcn = false;
@@ -688,10 +687,7 @@ impl<'source> Parser<'source> {
             } else if field {
                 field = false;
             } else if operand {
-                // Unary terms consume a complete in-expression, even across newlines.
-                if text == "-" {
-                    unary = true;
-                } else {
+                if text != "-" {
                     operand = false;
                     suffix = text != "(";
                     possible_fcn = token.0 == TokenKind::Ident
@@ -700,7 +696,7 @@ impl<'source> Parser<'source> {
                         nesting = 1;
                     }
                 }
-            } else if separators.contains(&text) && !(unary && text == "|") {
+            } else if separators.contains(&text) {
                 return Ok(true);
             } else {
                 match text {
@@ -739,20 +735,9 @@ impl<'source> Parser<'source> {
                         }
                         nesting = 1;
                     }
-                    "(" if suffix && possible_fcn => {
+                    "(" if suffix && possible_fcn && token.1.start == previous_end => {
                         nesting = 1;
                         possible_fcn = false;
-                    }
-                    "*" | "/" | "%" | "+" | "-" | "&" | "|" | "<" | "<=" | "==" | ">=" | ">"
-                    | "!="
-                        if unary =>
-                    {
-                        operand = true
-                    }
-                    "in" if unary && self.future_keywords.contains_key("in") => operand = true,
-                    _ if unary && token.0 == TokenKind::Number && text.starts_with('-') => {
-                        possible_fcn = false;
-                        suffix = true;
                     }
                     _ => return Ok(false),
                 }
@@ -1018,7 +1003,7 @@ impl<'source> Parser<'source> {
     fn parse_unary_expr(&mut self) -> Result<Expr> {
         let mut span = self.tok.1.clone();
         self.next_token()?;
-        let expr = self.parse_in_expr()?;
+        let expr = self.parse_ref()?;
         span.end = self.end;
         Ok(Expr::UnaryExpr {
             span,
@@ -1069,7 +1054,10 @@ impl<'source> Parser<'source> {
             let sep_pos = span.start;
             span.start = start;
             match self.token_text() {
-                "." | "[" if self.tok.1.start != self.end => {
+                "." | "[" | "("
+                    if self.tok.1.start != self.end
+                        && (self.token_text() != "(" || possible_fcn) =>
+                {
                     if self.line != self.tok.1.line {
                         // Newline encountered. This could be a separate
                         // literal.
@@ -2312,21 +2300,49 @@ impl<'source> Parser<'source> {
         })
     }
 
-    pub fn parse_rule(&mut self) -> Result<Rule> {
+    // As in OPA, each further v0 query block (`p = x { .. } { .. }`) is a
+    // separate definition with the same head, not an `else` of the first.
+    // The head is parsed again for each block so that expression indices
+    // stay unique.
+    pub fn parse_rules(&mut self) -> Result<Vec<Rule>> {
         let pos = self.end;
         match self.parse_default_rule() {
-            Ok(r) => return Ok(r),
+            Ok(r) => return Ok(vec![r]),
             Err(e) if pos != self.end => return Err(e),
             _ => (),
         }
 
+        let head_state = self.clone();
         let mut span = self.tok.1.clone();
         let head = self.parse_rule_head()?;
-        let bodies = self.parse_rule_bodies()?;
+        let mut bodies = self.parse_rule_bodies()?;
         span.end = self.end;
 
+        // Extra v0 query blocks are separate definitions.
+        if bodies.len() > 1 && bodies.iter().all(|body| !body.is_else) {
+            let mut rules = Vec::with_capacity(bodies.len());
+            let rest = bodies.split_off(1);
+            rules.push(self.check_rule(span.clone(), head, bodies)?);
+            for body in rest {
+                let mut reparse = head_state.clone();
+                reparse.eidx = self.eidx;
+                reparse.sidx = self.sidx;
+                reparse.qidx = self.qidx;
+                let head = reparse.parse_rule_head()?;
+                self.eidx = reparse.eidx;
+                self.sidx = reparse.sidx;
+                self.qidx = reparse.qidx;
+                rules.push(self.check_rule(span.clone(), head, vec![body])?);
+                check_memory_limit()?;
+            }
+            return Ok(rules);
+        }
+        Ok(vec![self.check_rule(span, head, bodies)?])
+    }
+
+    fn check_rule(&self, span: Span, head: RuleHead, bodies: Vec<RuleBody>) -> Result<Rule> {
         if let RuleHead::Set { .. } = &head {
-            if let Some(RuleBody { span, .. }) = bodies.get(1) {
+            if let Some(RuleBody { span, .. }) = bodies.iter().skip(1).find(|body| body.is_else) {
                 bail!(span.error("else cannot be used with set rules"));
             }
         }
@@ -2346,6 +2362,36 @@ impl<'source> Parser<'source> {
                 _ => (),
             }
         }
+
+        // `p.k { ... }` is the partial set rule `p contains "k"`.
+        let head = match head {
+            RuleHead::Set {
+                span: head_span,
+                refr,
+                key: None,
+            } => match refr.as_ref() {
+                Expr::RefDot {
+                    refr: set_refr,
+                    field,
+                    eidx,
+                    ..
+                } if matches!(set_refr.as_ref(), Expr::Var { .. }) => RuleHead::Set {
+                    span: head_span,
+                    refr: set_refr.clone(),
+                    key: Some(Ref::new(Expr::String {
+                        span: field.0.clone(),
+                        value: field.1.clone(),
+                        eidx: *eidx,
+                    })),
+                },
+                _ => RuleHead::Set {
+                    span: head_span,
+                    refr,
+                    key: None,
+                },
+            },
+            head => head,
+        };
 
         Ok(Rule::Spec { span, head, bodies })
     }
@@ -2525,7 +2571,9 @@ impl<'source> Parser<'source> {
 
         let mut policy = vec![];
         while self.tok.0 != TokenKind::Eof {
-            policy.push(Ref::new(self.parse_rule()?));
+            for rule in self.parse_rules()? {
+                policy.push(Ref::new(rule));
+            }
             // Guard policy rule accumulation against allocator limits.
             check_memory_limit()?;
             if self.token_text() == "__target__" {
@@ -2656,17 +2704,17 @@ mod lookahead_tests {
             ("`a`\n`b` = x", false, false),
             ("[1]\n[2] = x", false, false),
             ("(true)\n(true) = x", false, false),
-            ("f\n(1) = x", false, true),
-            ("f[\"x\"]\n(1) = x", false, true),
-            ("f[(\"x\")]\n(1) = x", false, true),
+            ("f\n(1) = x", false, false),
+            ("f[\"x\"]\n(1) = x", false, false),
+            ("f[(\"x\")]\n(1) = x", false, false),
             ("f[(\"x\")](1) | true]", true, false),
             ("f[1]\n(1) = x", false, false),
             ("f().g\n(1) = x", false, false),
             ("-\n1 = -1", false, true),
-            ("- 1\n+\n2 = -3", false, true),
-            ("- 1 | 2 = -3", false, true),
-            ("- 1\nin [1] = false", false, true),
-            ("- 1\n-2 = -3", false, true),
+            ("- 1\n+\n2 = -3", false, false),
+            ("- 1 | true]", true, false),
+            ("- 1\nin [1] = false", false, false),
+            ("- 1\n-2 = -3", false, false),
             ("- (1)\n[1] = x", false, false),
         ] {
             let source = Source::from_contents("probe.rego".to_string(), text.to_string())?;
@@ -2746,10 +2794,9 @@ mod lookahead_tests {
         for text in [
             "-\n1 = -1",
             "- # operand on next line\n1 = -1",
-            "- 1\n+\n2 = -3",
-            "- 1 | 2 = -3",
-            "- 1\nin [1] = false",
-            "- 1\n-2 = -3",
+            "x = - 1\n+\n2",
+            "x = - 1\nin [1]",
+            "x = - 1\n-2",
         ] {
             let source = Source::from_contents("unary.rego".to_string(), text.to_string())?;
             let mut parser = Parser::new(&source)?;

@@ -79,6 +79,7 @@ fn reading_an_unknown_is_unsupported() -> anyhow::Result<()> {
 fn checks_on_unknowns_are_unsupported() -> anyhow::Result<()> {
     for (body, instruction) in [
         ("input.u", "Guard"),
+        ("_v := input.u", "Guard"),
         ("input.u == 1", "Eq"),
         ("1 < input.u", "Lt"),
     ] {
@@ -106,7 +107,7 @@ fn unchecked_unknowns_are_unsupported() -> anyhow::Result<()> {
     let unknowns = &["u", "user.role"];
     let cases = [
         (
-            "allow if { _v := input.u }",
+            "allow if { [1 | input.u] }",
             "a value that depends on unknown input is not checked",
         ),
         // The supplied part of `input.user` is incomplete.
@@ -126,7 +127,7 @@ fn unchecked_unknowns_are_unsupported() -> anyhow::Result<()> {
         );
     }
     let twins = [
-        ("allow if { _v := input.k }", Value::from(true)),
+        ("allow if { [1 | input.k] }", Value::from(true)),
         ("allow := input.user.name", Value::from("a")),
     ];
     for (rules, want) in twins {
@@ -468,7 +469,7 @@ fn other_errors_after_a_read_are_unsupported() -> anyhow::Result<()> {
     program.add_instruction(Instruction::LoadTrue { dest: 0 }, None);
     program.add_instruction(Instruction::LoadNull { dest: 1 }, None);
     program.add_instruction(
-        Instruction::Lt {
+        Instruction::Div {
             dest: 0,
             left: 0,
             right: 1,
@@ -496,7 +497,7 @@ fn other_errors_after_a_read_are_unsupported() -> anyhow::Result<()> {
         assert!(
             matches!(
                 result,
-                Err(ExplainError::Vm(VmError::ArithmeticError { .. }))
+                Err(ExplainError::Vm(VmError::InvalidDivision { .. }))
             ),
             "{unknowns:?}: {result:?}"
         );
@@ -592,10 +593,10 @@ fn fatal_errors_are_not_unsupported() -> anyhow::Result<()> {
         vm.set_partial_eval_settings(settings);
         anyhow::Ok(vm.partial_eval("data.test.allow"))
     };
-    let looping = "package test\nallow if {\n  _u := input.u\n  input.k == 1\n  some i in numbers.range(1, 100000)\n  i < 0\n}";
+    let looping = "package test\nallow if {\n  _u := [1 | input.u]\n  input.k == 1\n  some i in numbers.range(1, 100000)\n  i < 0\n}";
     #[cfg(feature = "regex")]
-    let regex = "package test\nallow if { _u := input.u; regex.match(input.p, \"test\") }";
-    let overflow = "package test\nallow if {\n  _u := input.u\n  input.k == 1\n  y := input.a + input.a\n  y > 0\n}";
+    let regex = "package test\nallow if { _u := [1 | input.u]; regex.match(input.p, \"test\") }";
+    let overflow = "package test\nallow if {\n  _u := [1 | input.u]\n  input.k == 1\n  y := input.a + input.a\n  y > 0\n}";
     // Nothing is flagged with an unknown under `context`, so those cases
     // only check that the error isn't lost; the unchecked unknown read under
     // `input` must not turn a later fatal error into Unsupported.

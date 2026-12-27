@@ -84,7 +84,10 @@ struct LimitGuard {
 impl LimitGuard {
     fn lock() -> Self {
         let mutex = LIMIT_LOCK.get_or_init(|| Mutex::new(()));
-        let guard = mutex.lock().expect("limit mutex poisoned");
+        // A failed test must not cascade into every later one.
+        let guard = mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Start with no global limit while the caller prepares state.
         set_global_memory_limit(None);
         Self { _guard: guard }
@@ -248,7 +251,12 @@ fn scalar_set_membership_preserves_results_under_memory_limits() {
                     Value::from("missing"),
                     Value::Undefined,
                 ] {
-                    let expected = collection.as_set().unwrap().contains(&needle);
+                    // An undefined operand makes membership undefined (#944).
+                    let expected = if needle == Value::Undefined {
+                        Value::Undefined
+                    } else {
+                        Value::Bool(collection.as_set().unwrap().contains(&needle))
+                    };
                     let mut vm = comparison_vm(mode, false, 2);
                     vm.set_input(collection.clone());
                     vm.set_data(needle).unwrap();
@@ -271,7 +279,7 @@ fn scalar_set_membership_preserves_results_under_memory_limits() {
                         vm.execute()
                     };
                     guard.disable_limit();
-                    assert_eq!(result.unwrap(), Value::Bool(expected));
+                    assert_eq!(result.unwrap(), expected);
                 }
             }
         }
@@ -2837,7 +2845,7 @@ fn partial_eval_warning_after_vm_error_is_budgeted() {
         program.add_instruction(Instruction::LoadTrue { dest: 0 }, None);
         program.add_instruction(Instruction::LoadNull { dest: 1 }, None);
         program.add_instruction(
-            Instruction::Lt {
+            Instruction::Div {
                 dest: 0,
                 left: 0,
                 right: 1,
@@ -2873,7 +2881,7 @@ fn partial_eval_warning_after_vm_error_is_budgeted() {
             assert!(matches!(
                 vm.execution_state(),
                 ExecutionState::Error {
-                    error: VmError::ArithmeticError { pc: 4, .. }
+                    error: VmError::InvalidDivision { pc: 4, .. }
                 }
             ));
         }

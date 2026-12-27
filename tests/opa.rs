@@ -24,13 +24,8 @@ const NEGATED_UNIFICATION_NOTES: &[&str] =
     &["arithmetic/arity 2 ref dest (2)", "negation/neg: constants"];
 
 const OPA_TODO_FOLDERS: &[&str] = &[
-    "aggregates",
-    "baseandvirtualdocs",
     "dataderef",
-    "defaultkeyword",
-    "fix1863",
     "functions",
-    "partialdocconstants",
     "partialobjectdoc",
     "planner-ir",
     "refheads",
@@ -178,7 +173,8 @@ fn eval_test_case(case: &TestCase, is_rego_v0_test: bool) -> Result<Value> {
     for qr in query_results.result {
         values.push(if !qr.bindings.as_object()?.is_empty() {
             if case.sort_bindings == Some(true) {
-                let mut v = qr.bindings.clone();
+                // Like OPA's runner, sort after converting to JSON (sets become arrays).
+                let mut v = Value::from_json_str(&qr.bindings.to_string())?;
                 let bindings = v.as_object_mut()?;
                 for (_, v) in bindings.iter_mut() {
                     match v {
@@ -345,6 +341,12 @@ fn maybe_verify_rvm_case(case: &TestCase, is_rego_v0_test: bool, actual: &Value)
     let rvm_binding = if rvm_value == Value::Undefined {
         Value::new_array()
     } else {
+        let mut rvm_value = rvm_value;
+        if case.sort_bindings == Some(true) {
+            if let Value::Array(_) = rvm_value {
+                rvm_value.as_array_mut()?.sort();
+            }
+        }
         wrap_binding_result(&binding_var, rvm_value)
     };
 

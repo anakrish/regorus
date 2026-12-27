@@ -110,6 +110,28 @@ impl RegoVM {
         }
     }
 
+    /// Without strict builtin errors an operand type error makes only the
+    /// expression undefined, as a builtin error does.
+    pub(super) const fn arithmetic_error_is_undefined(&self, err: &VmError) -> bool {
+        !self.strict_builtin_errors
+            && matches!(
+                err,
+                VmError::InvalidAddition { .. }
+                    | VmError::InvalidSubtraction { .. }
+                    | VmError::InvalidMultiplication { .. }
+                    | VmError::InvalidDivision { .. }
+                    | VmError::InvalidModulo { .. }
+                    | VmError::ModuloOnFloat { .. }
+            )
+    }
+
+    pub(super) fn arithmetic_result(&self, result: Result<Value>) -> Result<Value> {
+        match result {
+            Err(ref err) if self.arithmetic_error_is_undefined(err) => Ok(Value::Undefined),
+            other => other,
+        }
+    }
+
     pub(super) const fn to_bool(&self, value: &Value) -> Option<bool> {
         match *value {
             Value::Bool(b) => Some(b),

@@ -1,0 +1,99 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# A prefix of ref-head rules is a virtual document holding those rules.
+cases:
+  - note: prefix of a ref-head rule is an object
+    modules:
+      - |
+        package t
+        a.b := 1
+        r := a
+    query: data.t.r
+    want_result: {"b": 1}
+
+  - note: prefix of several ref-head rules collects them
+    modules:
+      - |
+        package t
+        a.b := 1
+        a.c := 2
+        r := a
+    query: data.t.r
+    want_result: {"b": 1, "c": 2}
+
+  - note: intermediate prefixes of a deep ref head
+    modules:
+      - |
+        package t
+        a.b.c := 1
+        r := [a, a.b, data.t.a]
+    query: data.t.r
+    want_result: [{"b": {"c": 1}}, {"c": 1}, {"b": {"c": 1}}]
+
+  - note: prefix used as a collection
+    modules:
+      - |
+        package t
+        a.b := 1
+        x := "b"
+        r := [object.get(a, "b", 0), a[x], [k | a[k]], count(a)]
+    query: data.t.r
+    want_result: [1, 1, ["b"], 1]
+
+  - note: prefix of default, set and partial object ref heads
+    modules:
+      - |
+        package t
+        default d.b := 1
+        s.b contains 1
+        o.b[x] := 1 if some x in ["p", "q"]
+        r := [d, s, o]
+    query: data.t.r
+    want_result: [{"b": 1}, {"b": {"set!": [1]}}, {"b": {"p": 1, "q": 1}}]
+
+  - note: prefix across modules of a quoted package
+    modules:
+      - |
+        package g["a.b"]
+        x.y := 1
+        r := x
+      - |
+        package g["a.b"]
+        x.z := 2
+    query: data.g["a.b"].r
+    want_result: {"y": 1, "z": 2}
+
+  - note: rules of a nested package are not a prefix in the parent package
+    modules:
+      - |
+        package t
+        r := a
+      - |
+        package t.a
+        x := 1
+    query: data.t.r
+    want_error: "a"
+
+  - note: prefix of undefined ref-head rules is an empty object
+    modules:
+      - |
+        package t
+        a.b := input.x
+        c.d.e := input.x
+        r := [a, count(a), c, c.d, data.t.a]
+    query: data.t.r
+    input: {}
+    want_result: [{}, 0, {"d": {}}, {}, {}]
+
+  - note: prefix of undefined ref-head rules read from another package
+    modules:
+      - |
+        package t
+        a.b := input.x
+      - |
+        package u
+        r := [data.t, data.t.a]
+    query: data.u.r
+    input: {}
+    want_result: [{"a": {}}, {}]

@@ -250,3 +250,25 @@ cases:
         hit if is_scratch("scratch")
     query: data.test.hit
     want_result: true
+
+  - note: bodyless_v0_function_is_true
+    description: A v0 function head with neither a body nor a value is `true` (it was undefined in the RVM)
+    rego_v0: true
+    data: {}
+    modules:
+      - |
+        package test
+
+        accept("RunAsAny", _)
+
+        accept("MustRunAsNonRoot", user) = user != 0
+
+        any_arg(_)
+
+        literal := accept("RunAsAny", false)
+        other := accept("MustRunAsNonRoot", 0)
+        wildcard := any_arg(1)
+        missing { not accept("Other", 1) }
+        result := {"literal": literal, "other": other, "wildcard": wildcard, "missing": missing}
+    query: data.test.result
+    want_result: {"literal": true, "other": false, "wildcard": true, "missing": true}

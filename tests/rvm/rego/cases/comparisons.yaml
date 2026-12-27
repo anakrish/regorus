@@ -173,3 +173,72 @@ cases:
         }
     query: data.test.main
     want_result: [2, 1, 2]
+
+  - note: strict_ordering_across_types_does_not_raise
+    strict_builtin_errors: true
+    input: {"x": "a", "xs": ["b"]}
+    modules: &cross_type_ordering
+      - |
+        package test
+        import rego.v1
+        ordered := [input.x < 1, input.x > 1, input.x <= 1, input.x >= 1]
+        array_after_number if input.xs > 1
+        not_less if not input.x < 1
+    query: data.test.ordered
+    want_result: [false, true, false, true]
+
+  - note: strict_array_orders_after_number
+    strict_builtin_errors: true
+    input: {"x": "a", "xs": ["b"]}
+    modules: *cross_type_ordering
+    query: data.test.array_after_number
+    want_result: true
+
+  - note: strict_negated_ordering_across_types
+    strict_builtin_errors: true
+    input: {"x": "a", "xs": ["b"]}
+    modules: *cross_type_ordering
+    query: data.test.not_less
+    want_result: true
+
+  # Values of different kinds order null < boolean < number < string < array
+  # < object < set, as in OPA.
+  - note: objects_order_before_sets
+    modules:
+      - |
+        package test
+        import rego.v1
+        r := {
+          "gt": {1} > {"k": 1},
+          "lt": {"k": 1} < set(),
+          "sorted": sort([{1}, {"k": 1}]),
+          "max": max([{1}, {"k": 1}]),
+          "min": min([{1}, {"k": 1}]),
+          "nested": [{1}] > [{"k": 1}],
+          "iter": [x | some x in {{1}, {"k": 1}}],
+          "keys": [k | some k, _ in {{1}: 1, {"k": 1}: 2}],
+        }
+    query: data.test.r
+    want_result:
+      gt: true
+      lt: true
+      sorted: [{"k": 1}, {"set!": [1]}]
+      max: {"set!": [1]}
+      min: {"k": 1}
+      nested: true
+      iter: [{"k": 1}, {"set!": [1]}]
+      keys: [{"k": 1}, {"set!": [1]}]
+
+  - note: set_object_ordering_under_not
+    input: {"xs": [1]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        hit if {
+          some x in input.xs
+          {x} > {"k": x}
+        }
+        r if not hit
+    query: data.test.r
+    want_result: "#undefined"

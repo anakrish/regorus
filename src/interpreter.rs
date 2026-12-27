@@ -297,7 +297,7 @@ struct Context {
     rule_value: Value,
     is_set: bool,
     is_old_style_set: bool,
-    output_constness_determined: bool,
+    early_exit_on_value: bool,
     early_return: bool,
 }
 
@@ -314,7 +314,7 @@ impl Default for Context {
             rule_value: Value::new_object(),
             is_set: false,
             is_old_style_set: false,
-            output_constness_determined: false,
+            early_exit_on_value: false,
             early_return: false,
         }
     }
@@ -844,6 +844,12 @@ impl Interpreter {
             return Ok(Value::Undefined);
         }
 
+        if !self.compiled_policy.strict_builtin_errors
+            && !(matches!(lhs_value, Value::Set(_)) && matches!(rhs_value, Value::Set(_)))
+        {
+            return Ok(Value::Undefined);
+        }
+
         match op {
             BinOp::Union => builtins::sets::union(lhs, rhs, lhs_value, rhs_value),
             BinOp::Intersection => builtins::sets::intersection(lhs, rhs, lhs_value, rhs_value),
@@ -859,9 +865,36 @@ impl Interpreter {
     ) -> Result<Value> {
         let lhs_value = self.eval_expr(lhs)?;
         let rhs_value = self.eval_expr(rhs)?;
+        self.eval_arith_values(span, op, lhs, rhs, lhs_value, rhs_value)
+    }
 
+    fn eval_arith_values(
+        &mut self,
+        span: &Span,
+        op: &ArithOp,
+        lhs: &ExprRef,
+        rhs: &ExprRef,
+        lhs_value: Value,
+        rhs_value: Value,
+    ) -> Result<Value> {
         if lhs_value == Value::Undefined || rhs_value == Value::Undefined {
             return Ok(Value::Undefined);
+        }
+
+        if !self.compiled_policy.strict_builtin_errors {
+            // An operand type error makes only the expression undefined, as a
+            // builtin error does.
+            let valid = match (op, &lhs_value, &rhs_value) {
+                (ArithOp::Sub, Value::Set(_), Value::Set(_)) => true,
+                (ArithOp::Mod, Value::Number(a), Value::Number(b)) => {
+                    a.is_integer() && b.is_integer()
+                }
+                (_, Value::Number(_), Value::Number(_)) => true,
+                _ => false,
+            };
+            if !valid {
+                return Ok(Value::Undefined);
+            }
         }
 
         match (op, &lhs_value, &rhs_value) {
@@ -1566,7 +1599,8 @@ impl Interpreter {
     }
 
     fn eval_stmt(&mut self, stmt: &LiteralStmt) -> Result<bool> {
-        let terms = if stmt.with_mods.is_empty() {
+        let terms = if stmt.with_mods.is_empty() && !matches!(stmt.literal, Literal::NotExpr { .. })
+        {
             None
         } else {
             self.loop_hoisting_table(self.current_module_index)
@@ -1593,15 +1627,17 @@ impl Interpreter {
     fn eval_stmt_with_terms(&mut self, stmt: &LiteralStmt, terms: &[ExprRef]) -> Result<bool> {
         // These are the freshly installed overrides, before any virtual rules
         // have been evaluated. Each hoisted term starts from this same state.
-        let initial_state: State = (
-            self.with_document.clone(),
-            self.input.clone(),
-            self.data.clone(),
-            self.processed.clone(),
-            self.processed_paths.clone(),
-            self.with_functions.clone(),
-            self.rule_values.clone(),
-        );
+        let initial_state: Option<State> = (!stmt.with_mods.is_empty()).then(|| {
+            (
+                self.with_document.clone(),
+                self.input.clone(),
+                self.data.clone(),
+                self.processed.clone(),
+                self.processed_paths.clone(),
+                self.with_functions.clone(),
+                self.rule_values.clone(),
+            )
+        });
         let module_idx = self.current_module_index;
         let mut cached = Vec::new();
         let result = (|| {
@@ -1633,7 +1669,7 @@ impl Interpreter {
                     }
                     _ => self.eval_expr(term),
                 };
-                self.restore_state(Some(initial_state.clone()))?;
+                self.restore_state(initial_state.clone())?;
                 let value = value?;
                 if value == Value::Undefined {
                     self.clear_query_result();
@@ -1914,15 +1950,128 @@ impl Interpreter {
         ))
     }
 
-    // A rule's output expression is constant if it does not contain local variables.
-    // For now, we restrict output expressions to those that contain only simple literals.
-    fn is_constant_output(key_expr: &Option<Ref<Expr>>, output_expr: &Ref<Expr>) -> Result<bool> {
-        let is_const = if let Some(key_expr) = key_expr {
-            Self::is_simple_literal(key_expr)?
-        } else {
-            true
+    /// Rego v0 treats `p[k] = v { ... }` and `p.k = v { ... }`, written without
+    /// `if`, as partial object rules.
+    pub(crate) fn is_legacy_partial_object(refr: &Ref<Expr>, bodies: &[RuleBody]) -> bool {
+        let two_terms = matches!(
+            refr.as_ref(),
+            Expr::RefDot { refr, .. } | Expr::RefBrack { refr, .. }
+                if matches!(refr.as_ref(), Expr::Var { .. })
+        );
+        two_terms
+            && bodies
+                .first()
+                .is_some_and(|body| body.span.text().starts_with('{'))
+    }
+
+    /// As in OPA, a complete rule or function may stop at its first value when all
+    /// its definitions, else branches included and defaults excluded, yield the
+    /// same constant. Returns that constant.
+    fn agreed_value(rules: &[Ref<Rule>]) -> Option<Value> {
+        let mut agreed: Option<Value> = None;
+        let mut matches_agreed = |assign: &Option<RuleAssign>| {
+            let value = match assign {
+                Some(assign) => match assign.value.constant_value() {
+                    Some(value) => value,
+                    None => return false,
+                },
+                None => Value::Bool(true),
+            };
+            match agreed {
+                Some(ref agreed) => *agreed == value,
+                None => {
+                    agreed = Some(value);
+                    true
+                }
+            }
         };
-        Ok(is_const && Self::is_simple_literal(output_expr)?)
+        for rule in rules {
+            let Rule::Spec { head, bodies, .. } = rule.as_ref() else {
+                continue;
+            };
+            let assign = match *head {
+                RuleHead::Compr {
+                    ref refr,
+                    ref assign,
+                    ..
+                } if matches!(Self::is_constant_ref(refr), Ok(true))
+                    && !Self::is_legacy_partial_object(refr, bodies) =>
+                {
+                    assign
+                }
+                RuleHead::Func { ref assign, .. } => assign,
+                _ => return None,
+            };
+            if !matches_agreed(assign)
+                || !bodies
+                    .iter()
+                    .filter(|b| b.is_else)
+                    .all(|b| matches_agreed(&b.assign))
+            {
+                return None;
+            }
+        }
+        agreed
+    }
+
+    fn rule_ref_value(&mut self, module: &Ref<Module>, refr: &Ref<Expr>) -> Result<Value> {
+        let mut path = self.eval_rule_ref(&module.package.refr)?;
+        path.append(&mut self.eval_rule_ref(refr)?);
+        let mut value = &self.data;
+        for component in &path {
+            value = &value[component];
+        }
+        Ok(value.clone())
+    }
+
+    fn last_ref_component(refr: &Ref<Expr>) -> Option<(&Ref<Expr>, Value)> {
+        match refr.as_ref() {
+            Expr::RefDot { refr, field, .. } => Some((refr, Value::String(field.0.text().into()))),
+            Expr::RefBrack { refr, index, .. } => Some((refr, index.constant_value()?)),
+            _ => None,
+        }
+    }
+
+    /// The value at which the complete rule at `refr` may stop. Rules are looked up
+    /// under the parent ref since heads with non-string keys are recorded there;
+    /// candidates that do not share the last key are filtered out.
+    fn early_exit_value(&self, refr: &Ref<Expr>) -> Result<Option<Value>> {
+        if !Self::is_constant_ref(refr)? {
+            return Ok(None);
+        }
+        let mut components = self.current_module_data_path_components()?;
+        let Some((parent, key)) = Self::last_ref_component(refr) else {
+            components.extend(get_rule_path_components(refr)?);
+            let path = format_path_components(&components)?;
+            return Ok(self
+                .compiled_policy
+                .rules
+                .get(&path)
+                .and_then(|rules| Self::agreed_value(rules)));
+        };
+        components.extend(get_rule_path_components(parent)?);
+        let path = format_path_components(&components)?;
+        let Some(rules) = self.compiled_policy.rules.get(&path) else {
+            return Ok(None);
+        };
+        let candidates: Vec<Ref<Rule>> = rules
+            .iter()
+            .filter(|rule| match rule.as_ref() {
+                Rule::Spec {
+                    head:
+                        RuleHead::Compr {
+                            refr: head_refr, ..
+                        }
+                        | RuleHead::Set {
+                            refr: head_refr, ..
+                        },
+                    ..
+                } => Self::last_ref_component(head_refr).is_some_and(|(_, k)| k == key),
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        Ok(Self::agreed_value(&candidates))
     }
 
     fn eval_output_expr_in_loop(&mut self, loops: &[HoistedLoop]) -> Result<bool> {
@@ -1935,30 +2084,14 @@ impl Interpreter {
             let (key_expr, output_expr) = self.get_exprs_from_context()?;
 
             let ctx = self.get_current_context()?;
-            let (is_set, is_old_style_set, is_rule, constness_determined) = (
-                ctx.is_set,
-                ctx.is_old_style_set,
-                !ctx.is_compr,
-                ctx.output_constness_determined,
-            );
+            let (is_set, is_old_style_set) = (ctx.is_set, ctx.is_old_style_set);
 
             if let Some(rule_ref) = ctx.rule_ref.clone() {
-                let mut is_const_rule = if is_rule && !constness_determined {
-                    Self::is_constant_ref(&rule_ref)?
-                } else {
-                    // Constness has already been determined or is not a rule.
-                    // Treat the expression as not constant.
-                    false
-                };
-
                 let mut comps = self.eval_rule_ref(&rule_ref)?;
                 if let Some(ke) = &key_expr {
-                    is_const_rule = is_const_rule && Self::is_simple_literal(ke)?;
                     comps.push(self.eval_expr(ke)?);
                 }
                 let output = if let Some(oe) = &output_expr {
-                    // Rule is constant only if its ref, key and output are constant.
-                    is_const_rule = is_const_rule && Self::is_constant_output(&key_expr, oe)?;
                     self.eval_expr(oe)?
                 } else if is_old_style_set && !comps.is_empty() {
                     // Rule's constness is determined only by its ref.
@@ -1976,16 +2109,19 @@ impl Interpreter {
                 let comps_defined = comps.iter().all(|v| v != &Value::Undefined);
                 let ctx_mut = self.get_current_context_mut()?;
 
-                if is_const_rule {
+                if ctx_mut.early_exit_on_value {
                     ctx_mut.early_return = true;
-                }
-                if is_rule {
-                    ctx_mut.output_constness_determined = true;
                 }
 
                 if output == Value::Undefined || !comps_defined {
-                    ctx_mut.rule_value = Value::Undefined;
+                    // An undefined head value is skipped; other values are kept.
+                    if matches!(&ctx_mut.rule_value, Value::Object(o) if o.is_empty()) {
+                        ctx_mut.rule_value = Value::Undefined;
+                    }
                     return Ok(false);
+                }
+                if ctx_mut.rule_value == Value::Undefined {
+                    ctx_mut.rule_value = Value::new_object();
                 }
 
                 if is_set {
@@ -2069,6 +2205,13 @@ impl Interpreter {
                 // No output expression.
                 // TODO: should we just push a Bool(true)?
                 _ => (),
+            }
+
+            {
+                let context = self.get_current_context_mut()?;
+                if context.early_exit_on_value {
+                    context.early_return = true;
+                }
             }
 
             // If a query snippet is being run, gather results.
@@ -2198,6 +2341,14 @@ impl Interpreter {
         let r = self.eval_output_expr_in_loop(&loops[..])?;
 
         let ctx = self.get_current_context()?;
+        // An undefined function body fails, so `else` is tried.
+        let is_function_body = ctx.rule_ref.is_none() && !ctx.is_compr;
+        if ctx.output_expr.is_some()
+            && is_function_body
+            && matches!(&ctx.value, Value::Set(s) if s.is_empty())
+        {
+            return Ok(false);
+        }
         ctx.output_expr
             .as_ref()
             .map_or_else(|| Ok(r), |_oe| Ok(ctx.rule_value != Value::Undefined))
@@ -2259,16 +2410,8 @@ impl Interpreter {
             else {
                 bail!("internal error: missing binding plan for some..in expression");
             };
+            // A scalar domain yields no iterations, as in OPA.
             let value = self.eval_expr(collection)?;
-            if !matches!(
-                value,
-                Value::Array(_) | Value::Set(_) | Value::Object(_) | Value::Undefined
-            ) {
-                bail!(collection.span().error(
-                    format!("`some .. in collection` expects array/set/object. Got `{value}`")
-                        .as_str()
-                ));
-            }
             Ok(StatementLoop {
                 position: self.statement_position(tail)?,
                 cursor: statement_cursor(value, &mut || {
@@ -3064,6 +3207,7 @@ impl Interpreter {
         }
 
         let fcns = fcns_rules.clone();
+        let early_exit = Self::agreed_value(&fcns).is_some();
 
         let mut results: Vec<Value> = Vec::new();
         let mut errors: Vec<anyhow::Error> = Vec::new();
@@ -3143,6 +3287,7 @@ impl Interpreter {
             let ctx = Context {
                 output_expr: output_expr.clone(),
                 value: Value::new_set(),
+                early_exit_on_value: early_exit,
                 ..Context::default()
             };
 
@@ -3200,6 +3345,9 @@ impl Interpreter {
 
             if result != Value::Undefined {
                 results.push(result);
+                if early_exit {
+                    break;
+                }
             }
         }
 
@@ -3639,6 +3787,17 @@ impl Interpreter {
 
             if !found {
                 if let Some(imported_var) = self.compiled_policy.imports.get(&rule_path).cloned() {
+                    // `lib.p` from `import data.lib` evaluates only rule `p`.
+                    if !fields.is_empty() {
+                        if let Some((root, target)) = Self::static_data_import(&imported_var) {
+                            let combined: Vec<&str> = target
+                                .iter()
+                                .map(String::as_str)
+                                .chain(fields.iter().copied())
+                                .collect();
+                            return self.lookup_var(&root, &combined, no_error);
+                        }
+                    }
                     return Ok(Self::get_value_chained(
                         self.eval_expr(&imported_var)?,
                         fields,
@@ -3651,6 +3810,22 @@ impl Interpreter {
         } else {
             Ok(Value::Undefined)
         }
+    }
+
+    /// Static path of an `import data.a.b` import.
+    fn static_data_import(import: &Ref<Expr>) -> Option<(Span, Vec<String>)> {
+        let components = Parser::get_static_string_path_components(import.as_ref()).ok()?;
+        if components.first().map(String::as_str) != Some("data") {
+            return None;
+        }
+        let mut root = import.as_ref();
+        while let Expr::RefDot { refr, .. } | Expr::RefBrack { refr, .. } = root {
+            root = refr.as_ref();
+        }
+        let Expr::Var { span, .. } = root else {
+            return None;
+        };
+        Some((span.clone(), components.into_iter().skip(1).collect()))
     }
 
     fn eval_expr(&mut self, expr: &ExprRef) -> Result<Value> {
@@ -3768,6 +3943,14 @@ impl Interpreter {
                         self.eval_expr(uexpr)?,
                         self.compiled_policy.strict_builtin_errors,
                     )
+                }
+                // As in OPA, `-x` on a reference or call is `0 - x`.
+                Expr::Var { .. }
+                | Expr::RefDot { .. }
+                | Expr::RefBrack { .. }
+                | Expr::Call { .. } => {
+                    let value = self.eval_expr(uexpr)?;
+                    self.eval_arith_values(span, &ArithOp::Sub, expr, uexpr, Value::from(0), value)
                 }
                 _ => bail!(expr
                     .span()
@@ -4208,6 +4391,16 @@ impl Interpreter {
             for (rule, _) in rules {
                 for module in self.compiled_policy.modules.iter() {
                     if module.policy.contains(&rule) {
+                        // Function defaults are not stored in `data`; evaluate the value.
+                        if let Rule::Default { args, value, .. } = rule.as_ref() {
+                            if !args.is_empty() {
+                                let prev_module = self.set_current_module(Some(module.clone()))?;
+                                let result = Self::check_default_value(value)
+                                    .and_then(|()| self.eval_expr(value));
+                                self.set_current_module(prev_module)?;
+                                return result;
+                            }
+                        }
                         let prev_module = self.set_current_module(Some(module.clone()))?;
                         let result = self.eval_default_rule(&rule);
                         self.set_current_module(prev_module)?;
@@ -4323,7 +4516,17 @@ impl Interpreter {
             } => {
                 match rule_head {
                     RuleHead::Compr { refr, .. } | RuleHead::Set { refr, .. } => {
-                        let (ctx, _) = self.make_rule_context(rule_head)?;
+                        let (mut ctx, _) = self.make_rule_context(rule_head)?;
+                        if let RuleHead::Compr { .. } = *rule_head {
+                            if let Some(agreed) = self.early_exit_value(refr)? {
+                                // Another definition has already produced the value.
+                                if self.rule_ref_value(module, refr)? == agreed {
+                                    self.processed.insert(rule.clone());
+                                    return Ok(());
+                                }
+                                ctx.early_exit_on_value = true;
+                            }
+                        }
                         let is_set = ctx.is_set;
                         let is_object = ctx.key_expr.is_some() && !is_set;
 

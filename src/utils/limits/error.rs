@@ -23,9 +23,9 @@ pub enum LimitError {
         /// Configured memory ceiling in bytes.
         limit: u64,
     },
-    /// Reported when a compiled regex NFA exceeds the configured size limit.
+    /// Reported when a compiled regex NFA or translated glob exceeds its size limit.
     RegexSizeLimitExceeded {
-        /// Configured compiled-NFA size ceiling in bytes.
+        /// Size ceiling in bytes.
         limit: usize,
     },
     /// Reported when generic Serde serialization exhausts its container callback budget.

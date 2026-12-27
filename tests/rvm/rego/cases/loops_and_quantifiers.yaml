@@ -376,3 +376,721 @@ cases:
       a: 2
       b: 4
       c: 6
+
+
+  - note: some_in_over_iterated_collection_listeners_a
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTP"}, {"protocol": "HTTPS"}], "b": {"x": {"protocol": "HTTPS"}}, "c": []}, "wanted": ["HTTP", "HTTPS"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.listeners
+    want_result:
+      set!: ["a"]
+
+  - note: some_in_over_iterated_collection_pairs_a
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTP"}, {"protocol": "HTTPS"}], "b": {"x": {"protocol": "HTTPS"}}, "c": []}, "wanted": ["HTTP", "HTTPS"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.pairs
+    want_result:
+      set!: [["a", 1], ["b", "x"]]
+
+  - note: some_in_over_iterated_collection_all_have_http_a
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTP"}, {"protocol": "HTTPS"}], "b": {"x": {"protocol": "HTTPS"}}, "c": []}, "wanted": ["HTTP", "HTTPS"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.all_have_http
+    want_result: true
+
+  - note: some_in_over_iterated_collection_nested_a
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTP"}, {"protocol": "HTTPS"}], "b": {"x": {"protocol": "HTTPS"}}, "c": []}, "wanted": ["HTTP", "HTTPS"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.nested
+    want_result: ["a"]
+
+  - note: some_in_over_iterated_collection_none_tcp_a
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTP"}, {"protocol": "HTTPS"}], "b": {"x": {"protocol": "HTTPS"}}, "c": []}, "wanted": ["HTTP", "HTTPS"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.none_tcp
+    want_result: true
+
+  - note: some_in_over_iterated_collection_listeners_b
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTPS"}], "b": {"x": {"protocol": "TCP"}}}, "wanted": ["HTTPS", "HTTP"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.listeners
+    want_result:
+      set!: []
+
+  - note: some_in_over_iterated_collection_pairs_b
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTPS"}], "b": {"x": {"protocol": "TCP"}}}, "wanted": ["HTTPS", "HTTP"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.pairs
+    want_result:
+      set!: [["a", 0]]
+
+  - note: some_in_over_iterated_collection_all_have_http_b
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTPS"}], "b": {"x": {"protocol": "TCP"}}}, "wanted": ["HTTPS", "HTTP"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.all_have_http
+    want_result: "#undefined"
+
+  - note: some_in_over_iterated_collection_nested_b
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTPS"}], "b": {"x": {"protocol": "TCP"}}}, "wanted": ["HTTPS", "HTTP"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.nested
+    want_result: []
+
+  - note: some_in_over_iterated_collection_none_tcp_b
+    data: {}
+    input: {"r": {"a": [{"protocol": "HTTPS"}], "b": {"x": {"protocol": "TCP"}}}, "wanted": ["HTTPS", "HTTP"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        listeners contains name if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "HTTP"
+        }
+
+        pairs contains [name, k] if {
+        	some name
+        	some k, lb in input.r[name]
+        	lb.protocol == "HTTPS"
+        }
+
+        all_have_http if {
+        	every want in input.wanted {
+        		some name
+        		some lb in input.r[name]
+        		lb.protocol == want
+        	}
+        }
+
+        nested := [name | some name; some lb in input.r[name]; lb.protocol == "HTTP"]
+
+        none_tcp if {
+        	not tcp
+        }
+
+        tcp if {
+        	some name
+        	some lb in input.r[name]
+        	lb.protocol == "TCP"
+        }
+    query: data.test.none_tcp
+    want_result: "#undefined"
+
+  # A scalar domain yields no iterations, so `every` over it is undefined.
+
+  - note: scalar_domain_string
+    modules: &scalar_domain_modules
+      - |
+        package scalar_domain
+        import rego.v1
+
+        values := [x | some x in input.v]
+
+        pairs := [[k, v] | some k, v in input.v]
+
+        literal := [x | some x in "abc"]
+
+        literal_pairs := [[k, v] | some k, v in null]
+
+        default some_value := false
+        some_value if some _ in input.v
+
+        default every_value := false
+        every_value if every x in input.v { x == 1 }
+
+        default every_pair := false
+        every_pair if every k, v in input.v { [k, v] != 1 }
+
+        member := "x" in input.v
+
+        member_key := (0, "x" in input.v)
+
+        default not_member := false
+        not_member if not 1 in input.v
+
+        result := {
+          "values": values,
+          "pairs": pairs,
+          "literal": literal,
+          "literal_pairs": literal_pairs,
+          "some_value": some_value,
+          "every_value": every_value,
+          "every_pair": every_pair,
+          "member": member,
+          "member_key": member_key,
+          "not_member": not_member,
+        }
+    input: {"v": "abc"}
+    query: data.scalar_domain.result
+    want_result:
+      values: []
+      pairs: []
+      literal: []
+      literal_pairs: []
+      some_value: false
+      every_value: false
+      every_pair: false
+      member: false
+      member_key: false
+      not_member: true
+
+  - note: scalar_domain_number
+    modules: *scalar_domain_modules
+    input: {"v": 1}
+    query: data.scalar_domain.result
+    want_result:
+      values: []
+      pairs: []
+      literal: []
+      literal_pairs: []
+      some_value: false
+      every_value: false
+      every_pair: false
+      member: false
+      member_key: false
+      not_member: true
+
+  - note: scalar_domain_bool
+    modules: *scalar_domain_modules
+    input: {"v": true}
+    query: data.scalar_domain.result
+    want_result:
+      values: []
+      pairs: []
+      literal: []
+      literal_pairs: []
+      some_value: false
+      every_value: false
+      every_pair: false
+      member: false
+      member_key: false
+      not_member: true
+
+  - note: scalar_domain_null
+    modules: *scalar_domain_modules
+    input: {"v": null}
+    query: data.scalar_domain.result
+    want_result:
+      values: []
+      pairs: []
+      literal: []
+      literal_pairs: []
+      some_value: false
+      every_value: false
+      every_pair: false
+      member: false
+      member_key: false
+      not_member: true
+
+  - note: scalar_domain_string_strict
+    modules: *scalar_domain_modules
+    input: {"v": "abc"}
+    strict_builtin_errors: true
+    query: data.scalar_domain.result
+    want_result:
+      values: []
+      pairs: []
+      literal: []
+      literal_pairs: []
+      some_value: false
+      every_value: false
+      every_pair: false
+      member: false
+      member_key: false
+      not_member: true
+
+  - note: scalar_domain_empty_array
+    modules: *scalar_domain_modules
+    input: {"v": []}
+    query: data.scalar_domain.result
+    want_result:
+      values: []
+      pairs: []
+      literal: []
+      literal_pairs: []
+      some_value: false
+      every_value: true
+      every_pair: true
+      member: false
+      member_key: false
+      not_member: true
+
+  - note: some_in_constant_key
+    input: {"obj": {"foo": 1, "bar": 2}, "arr": ["a", "b", "a"], "s": "abc"}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        result := {
+          "obj_hit": [x | some "foo", x in input.obj],
+          "obj_miss": [x | some "baz", x in input.obj],
+          "arr_index": [x | some 1, x in input.arr],
+          "arr_index_miss": [x | some 5, x in input.arr],
+          "arr_index_str": [x | some "1", x in input.arr],
+          "arr_float_index": [x | some 1.0, x in input.arr],
+          "set": [x | some "a", x in {s | some s in input.arr}],
+          "missing": [x | some "foo", x in input.nope],
+          "const_value": [k | some k, 1 in input.obj],
+          "both_const": [1 | some "foo", 1 in input.obj],
+          "both_const_miss": [1 | some "foo", 2 in input.obj],
+          "string_domain": [x | some "foo", x in input.s],
+          "array_key": [x | some ["k"], x in {["k"]: 7, ["j"]: input.obj.foo}],
+          "number_key": [x | some 1, x in {1: "one", "1": input.s}],
+          "null_key": [x | some null, x in {null: input.s}],
+          "key_pattern": [[a, x] | some ["k", a], x in {["k", 1]: "p", ["j", 2]: "q", ["k", 3]: input.s}],
+          "value_pattern": [a | some "foo", [a, 2] in {"foo": [1, 2], "bar": [3, 2]}],
+        }
+    query: data.test.result
+    want_result:
+      obj_hit: [1]
+      obj_miss: []
+      arr_index: ["b"]
+      arr_index_miss: []
+      arr_index_str: []
+      arr_float_index: ["b"]
+      set: ["a"]
+      missing: []
+      const_value: ["foo"]
+      both_const: [1]
+      both_const_miss: []
+      string_domain: []
+      array_key: [7]
+      number_key: ["one"]
+      null_key: ["abc"]
+      key_pattern: [[1, "p"], [3, "abc"]]
+      value_pattern: [1]
+
+  # A variable in both the key and the value must match both.
+  - note: some_in_variable_shared_by_key_and_value
+    input: {"s": "abc"}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        o := {["a", 1]: 1, ["b", 2]: 3, ["c", 4]: [4, 5]}
+
+        f(x) := [x | some x, x in {"q": "q", "z": input.s}]
+
+        result := {
+          "object": [x | some x, x in {"a": "a", "b": "c", 1: input.s}],
+          "array": [x | some x, x in [0, 5, 2]],
+          "key_composite": [y | some [y, x], x in o],
+          "value_composite": [x | some x, [x, y] in [[0, 9], [0, 8], [5, 7]]],
+          "shadows_outer": [v | x := 2; v := [x | some x, x in [0, 7, 2]]],
+          "shadows_argument": f(1),
+        }
+    query: data.test.result
+    want_result:
+      object: ["a"]
+      array: [0, 2]
+      key_composite: ["a"]
+      value_composite: [0]
+      shadows_outer: [[0, 2]]
+      shadows_argument: ["q"]
+
+  - note: every_body_var_bound_after_every
+    data: {}
+    input: {"xs": [1, 2]}
+    modules: &every_body_var_bound_later
+      - |
+        package test
+        import rego.v1
+        p if {
+          some x
+          every v in input.xs { v >= x }
+          x = input.min
+        }
+        q if {
+          every v in input.xs { v >= z }
+          z = 1
+        }
+        r := [z | every v in input.xs { v >= z }; z = 1]
+        s if {
+          every v in input.xs {
+            every w in [z] { v >= w }
+          }
+          z = 1
+        }
+        t if {
+          every v in input.xs { [1 | v >= z] }
+          z = 1
+        }
+        all := [q, r, s, t]
+    query: data.test.all
+    want_result: [true, [1], true, true]
+
+  - note: every_body_var_bound_after_every_checks_value
+    data: {}
+    input: {"xs": [1, 2], "min": 1}
+    modules: *every_body_var_bound_later
+    query: data.test.p
+    want_result: true
+
+  - note: every_body_var_bound_after_every_fails
+    data: {}
+    input: {"xs": [1, 2], "min": 3}
+    modules: *every_body_var_bound_later
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: every_body_reads_global_when_not_declared_local
+    data: {}
+    input: {"xs": [1, 5]}
+    modules: &every_body_global_name
+      - |
+        package test
+        import rego.v1
+        z := 7
+        p if {
+          every v in input.xs { v < z }
+          z = 3
+        }
+        q if {
+          some z
+          every v in input.xs { v < z }
+          z = 3
+        }
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: every_body_reads_local_declared_with_some
+    data: {}
+    input: {"xs": [1, 2]}
+    modules: *every_body_global_name
+    query: data.test.q
+    want_result: true
+
+  - note: every_body_local_declared_with_some_fails
+    data: {}
+    input: {"xs": [1, 5]}
+    modules: *every_body_global_name
+    query: data.test.q
+    want_result: "#undefined"

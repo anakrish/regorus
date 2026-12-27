@@ -52,3 +52,17 @@ cases:
       assign_rule_shadowing: 10
       assign_comparison_true: true
       assign_comparison_reverse_true: true
+
+  - note: colon assignment to a wildcard requires a defined value
+    data: {}
+    input: {"v": false}
+    modules:
+      - |
+        package test
+        import rego.v1
+
+        missing if { _ := input.u }
+        present if { _ := input.v }
+    query: data.test
+    want_result:
+      present: true

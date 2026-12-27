@@ -61,3 +61,9 @@ cases:
                         eidx: 11
                   eidx: 12
           bodies: []
+
+  - note: space-before-paren
+    rego: |
+      package test
+      x = count ([1])
+    error: invalid whitespace before (

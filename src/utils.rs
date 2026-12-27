@@ -11,6 +11,8 @@
 pub(crate) mod depth;
 #[cfg(feature = "rvm")]
 pub(crate) mod diagnostic;
+#[cfg(feature = "regex")]
+pub(crate) mod go_regex;
 #[cfg(any(feature = "jsonschema", feature = "rvm"))]
 pub(crate) mod json;
 pub mod limits;

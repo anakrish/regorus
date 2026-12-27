@@ -324,6 +324,11 @@ fn format_instruction_readable(
             let comment = format!("Copy value from r{} to r{}", src, dest);
             align_comment(&base, &comment, config.comment_column)
         }
+        Instruction::RuleYield { dest, src } => {
+            let base = format!("{}RuleYield    r{} ← r{}", indent, dest, src);
+            let comment = format!("Rule result r{}; conflicts with a different r{}", src, dest);
+            align_comment(&base, &comment, config.comment_column)
+        }
         Instruction::Add { dest, left, right } => {
             let base = format!("{}Add          r{} ← r{} + r{}", indent, dest, left, right);
             let comment = format!("Arithmetic addition: r{} + r{}", left, right);
@@ -1009,6 +1014,7 @@ const fn get_instruction_name(instruction: &Instruction) -> &'static str {
         Instruction::LoadContext { .. } => "LOAD_CONTEXT",
         Instruction::LoadMetadata { .. } => "LOAD_METADATA",
         Instruction::Move { .. } => "MOVE",
+        Instruction::RuleYield { .. } => "RULE_YIELD",
         Instruction::Add { .. } => "ADD",
         Instruction::Sub { .. } => "SUB",
         Instruction::Mul { .. } => "MUL",
@@ -1098,7 +1104,7 @@ fn format_operation_compact(
         Instruction::LoadData { dest } => {
             format!("{}r{} ← data", indent, dest)
         }
-        Instruction::Move { dest, src } => {
+        Instruction::Move { dest, src } | Instruction::RuleYield { dest, src } => {
             format!("{}r{} ← r{}", indent, dest, src)
         }
         Instruction::Add { dest, left, right } => {

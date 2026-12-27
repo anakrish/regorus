@@ -44,15 +44,12 @@ cases:
         b7 := `world` { a[_] + 1 }
 
         # constant refs
-        c[null] := true { a[_] + 1 }
-        c["hello"] := false { a[_] + 1 }
-        c[`world`] := 1 { a[_] + 1 }
-        c[true] := null { a[_] + 1 }
-        c[false] := "hello" { a[_] + 1 }
-        c[7] := `world` { a[_] + 1 }
-
-        # Old style set must should also be considered for early return.
-        old.style { a[_] + 1 }
+        c[null] := true if { a[_] + 1 }
+        c["hello"] := false if { a[_] + 1 }
+        c[`world`] := 1 if { a[_] + 1 }
+        c[true] := null if { a[_] + 1 }
+        c[false] := "hello" if { a[_] + 1 }
+        c[7] := `world` if { a[_] + 1 }
 
         # Multi part constant refactor
         multi[1]["hello"] := 5 { a[_] +1 }
@@ -102,6 +99,37 @@ cases:
       multi:
         1:
           "hello": 5
-      old:
-        set!: ["style"]
+
+  - note: legacy partial object does not return early
+    data: {}
+    modules:
+      - |
+        package test
+
+        a = [1, "hello"]
+        c[null] := true { a[_] + 1 }
+    query: data.test.c
+    error: "`add` expects numeric argument"
+
+  - note: legacy partial set does not return early
+    data: {}
+    modules:
+      - |
+        package test
+
+        a = [1, "hello"]
+        old.style { a[_] + 1 }
+    query: data.test.old
+    error: "`add` expects numeric argument"
+
+  - note: legacy dotted partial object does not return early
+    data: {}
+    modules:
+      - |
+        package test
+
+        a = [1, "hello"]
+        c.d := 1 { a[_] + 1 }
+    query: data.test.c
+    error: "`add` expects numeric argument"
         

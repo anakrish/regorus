@@ -51,3 +51,37 @@ cases:
         answer := [false | true]
     query: data.probe.answer
     want_result: [false]
+
+  - note: parser-lookahead/newline-before-paren-ends-the-reference
+    input:
+      a: true
+      b: 1
+    modules:
+      - |
+        package probe
+        import rego.v1
+        allow if {
+          input.a
+          (input.b) == 1
+        }
+    query: data.probe.allow
+    want_result: true
+
+  - note: parser-lookahead/newline-before-paren-ends-the-reference-v0
+    rego_v0: true
+    input:
+      parameters:
+        spread: 2
+      spec:
+        min: 3
+        max: 4
+    modules:
+      - |
+        package probe
+        wide {
+          input.parameters.spread
+          (input.spec.max - input.spec.min) >= input.parameters.spread
+        }
+        narrow { not wide }
+    query: data.probe.narrow
+    want_result: true

@@ -45,6 +45,24 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    pub(super) fn get_statement_terms(
+        &self,
+        stmt: &LiteralStmt,
+    ) -> Result<crate::Rc<Vec<ExprRef>>> {
+        let terms = self
+            .policy
+            .inner
+            .loop_hoisting_table
+            .get_statement_terms(self.current_module_index, stmt.sidx)
+            .map_err(|err| {
+                CompilerError::General {
+                    message: format!("statement terms out of bounds: {err}"),
+                }
+                .at(&stmt.span)
+            })?;
+        Ok(terms.cloned().unwrap_or_default())
+    }
+
     pub(super) fn get_expr_loops(&self, expr: &ExprRef) -> Result<Vec<HoistedLoop>> {
         let module_idx = self.current_module_index;
         let expr_idx = expr.as_ref().eidx();
@@ -79,6 +97,9 @@ impl<'a> Compiler<'a> {
     ) -> Result<()> {
         if loops.is_empty() {
             if !stmts.is_empty() {
+                if self.compile_some_in_with_remaining_statements(stmts)? {
+                    return Ok(());
+                }
                 self.compile_single_statement(stmts[0])?;
                 return self.hoist_loops_and_compile_statements(&stmts[1..]);
             } else {

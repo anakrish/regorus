@@ -37,3 +37,223 @@ cases:
         p if { not [1 | every x in [1] { y := x; y = 1 }] == [] }
     query: data.test.p
     want_result: true
+
+  - note: negated ref index is bound by a later statement
+    input: {"name": "mallory"}
+    modules: &negated_allowlist
+      - |
+        package test
+        import rego.v1
+        allowlist := {"alice": true, "bob": true}
+        deny if {
+          not allowlist[name]
+          name = input.name
+        }
+    query: data.test.deny
+    want_result: true
+
+  - note: negated ref index is bound by a later statement, allowed name
+    input: {"name": "alice"}
+    modules: *negated_allowlist
+    query: data.test.deny
+    want_result: "#undefined"
+
+  - note: negated ref index declared by some
+    input: {"name": "mallory"}
+    modules:
+      - |
+        package test
+        import rego.v1
+        allowlist := {"alice", "bob"}
+        deny if {
+          some name
+          not allowlist[name]
+          name = input.name
+        }
+    query: data.test.deny
+    want_result: true
+
+  - note: negated nested ref indices are bound later
+    input: {"o": {"a": {"c": 1}}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if {
+          not input.o[k][j]
+          k = "a"
+          j = "b"
+        }
+    query: data.test.p
+    want_result: true
+
+  - note: negated ref index bound by a later ref
+    input: {"o": {"a": 1}, "p": {"a": 1, "b": 2}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := [k, v] if {
+          not input.o[k]
+          input.p[k] = v
+        }
+    query: data.test.p
+    want_result: ["b", 2]
+
+  - note: negated ref index bound later in a comprehension
+    input: {"o": {"a": 1}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := count([v | some x; not input.o[x]; v := 1; x = "z"])
+    query: data.test.p
+    want_result: 1
+
+  - note: negated ref index bound later in every
+    input: {"o": {"a": 1}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if {
+          every q in ["z"] {
+            not input.o[k]
+            k = q
+          }
+        }
+    query: data.test.p
+    want_result: true
+
+  - note: negated ref index that is never bound is unsafe
+    input: {"name": "mallory"}
+    modules:
+      - |
+        package test
+        import rego.v1
+        allowlist := {"alice": true, "bob": true}
+        deny if not allowlist[name]
+    query: data.test.deny
+    want_error: "var `name` is unsafe"
+
+  - note: negated ref index used before some-in declaration
+    input: {"o": {"a": 1}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := k if {
+          not input.o[k]
+          some k in ["a", "z"]
+        }
+    query: data.test.p
+    want_error: "used before definition"
+
+  - note: wildcard ref index inside negation is unsafe
+    input: {"xs": [false]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if not input.xs[_]
+    query: data.test.p
+    want_error: "var `_` is unsafe"
+
+  - note: wildcard in negated equality operand is unsafe
+    input: {"o": {"a": 1}}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if not input.o[_] == 5
+    query: data.test.p
+    want_error: "var `_` is unsafe"
+
+  - note: wildcard in negated call argument is unsafe
+    input: {"xs": ["b"]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if not startswith(input.xs[_], "a")
+    query: data.test.p
+    want_error: "var `_` is unsafe"
+
+  - note: wildcard in negated membership collection is unsafe
+    input: {"xs": [[2]]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p if not 1 in input.xs[_]
+    query: data.test.p
+    want_error: "var `_` is unsafe"
+
+  - note: wildcard inside negation in a comprehension is unsafe
+    input: {"xs": [false]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        p := [1 | not input.xs[_]]
+    query: data.test.p
+    want_error: "var `_` is unsafe"
+
+  - note: wildcard in a call nested in a negation is evaluated before it
+    input: {"xs": [5]}
+    modules: &nested_call_wildcard
+      - |
+        package test
+        import rego.v1
+        p if not abs(input.xs[_]) == 1
+        q if not input.xs[_] + 1 == 2
+        r if not [1 | input.xs[_]]
+    query: data.test.p
+    want_result: true
+
+  - note: wildcard in a call nested in a negation iterates outside it
+    input: {"xs": [1]}
+    modules: *nested_call_wildcard
+    query: data.test.p
+    want_result: "#undefined"
+
+  - note: wildcard in an operator nested in a negation is evaluated before it
+    input: {"xs": [5]}
+    modules: *nested_call_wildcard
+    query: data.test.q
+    want_result: true
+
+  - note: wildcard in a comprehension inside a negation is safe
+    input: {"xs": [5]}
+    modules: *nested_call_wildcard
+    query: data.test.r
+    want_result: "#undefined"
+
+  - note: wildcard argument of a user function in a negation is unsafe
+    input: {"xs": [false]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        r if not f(input.xs[_])
+    query: data.test.r
+    want_error: "var `_` is unsafe"
+
+  - note: wildcard in a nested user function call in a negation is evaluated before it
+    input: {"xs": [false]}
+    modules: &nested_user_call_wildcard
+      - |
+        package test
+        import rego.v1
+        f(x) := x
+        g(x) := x
+        r if not f(g(input.xs[_]))
+    query: data.test.r
+    want_result: true
+
+  - note: wildcard in a nested user function call in a negation iterates outside it
+    input: {"xs": [true]}
+    modules: *nested_user_call_wildcard
+    query: data.test.r
+    want_result: "#undefined"

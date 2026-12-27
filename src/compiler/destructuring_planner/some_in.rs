@@ -24,16 +24,17 @@ pub fn create_some_in_binding_plan<T: VariableBindingContext>(
     collection_expr: &ExprRef,
     context: &T,
 ) -> Result<BindingPlan> {
+    // Variables bound by the key are compared, not rebound, in the value.
+    let mut newly_bound_value = BTreeSet::new();
     let key_plan = if let Some(key) = key_expr {
-        let mut newly_bound = BTreeSet::new();
         let plan = create_destructuring_plan_with_tracking(
             key,
             context,
             ScopingMode::RespectParent,
-            &mut newly_bound,
+            &mut newly_bound_value,
         );
         if let Some(plan) = plan {
-            validate_pattern_bindings(key, &newly_bound, context)?;
+            validate_pattern_bindings(key, &newly_bound_value, context)?;
             Some(plan)
         } else {
             None
@@ -42,7 +43,6 @@ pub fn create_some_in_binding_plan<T: VariableBindingContext>(
         None
     };
 
-    let mut newly_bound_value = BTreeSet::new();
     let value_plan = create_destructuring_plan_with_tracking(
         value_expr,
         context,

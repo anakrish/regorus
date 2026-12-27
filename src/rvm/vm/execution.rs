@@ -591,7 +591,10 @@ impl RegoVM {
                     }
                 }
                 Ok(InstructionOutcome::Break) => {
-                    self.handle_instruction_break(last_result)?;
+                    if let Err(err) = self.handle_instruction_break(last_result) {
+                        self.execution_stack.clear();
+                        return Err(err);
+                    }
                     if self.execution_stack.is_empty() {
                         break;
                     }
@@ -740,7 +743,7 @@ impl RegoVM {
         // They represent engine-level constraints, not rule-level failures.
         // Returning Ok(false) causes the caller to clear execution_stack and
         // propagate the error, terminating the evaluation entirely.
-        if self.is_fatal_vm_error(&err) {
+        if self.propagates_from_rule_body(&err) {
             return Ok(false);
         }
 
@@ -941,7 +944,7 @@ mod tests {
         program.add_instruction(Instruction::LoadTrue { dest: 0 }, None);
         program.add_instruction(Instruction::LoadNull { dest: 1 }, None);
         program.add_instruction(
-            Instruction::Lt {
+            Instruction::Div {
                 dest: 2,
                 left: 0,
                 right: 1,
@@ -956,7 +959,7 @@ mod tests {
         let result = vm.execute();
         assert!(matches!(
             result,
-            Err(VmError::ArithmeticError { pc: 2, .. })
+            Err(VmError::InvalidDivision { pc: 2, .. })
         ));
         assert_eq!(vm.executed_instructions, 3);
     }

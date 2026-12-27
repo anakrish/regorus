@@ -18,38 +18,7 @@ use alloc::vec::Vec;
 
 /// Try to evaluate an expression as a compile-time constant.
 pub(in crate::languages::rego::compiler) fn try_eval_const(expr: &Expr) -> Option<Value> {
-    match expr {
-        Expr::Number { value, .. }
-        | Expr::String { value, .. }
-        | Expr::RawString { value, .. }
-        | Expr::Bool { value, .. }
-        | Expr::Null { value, .. } => Some(value.clone()),
-        Expr::UnaryExpr { expr, .. } => match expr.as_ref() {
-            Expr::Number {
-                value: Value::Number(n),
-                ..
-            } if !expr.span().text().starts_with('-') => Some(Value::Number(
-                crate::number::Number::from(0_u64).sub(n).ok()?,
-            )),
-            _ => None,
-        },
-        Expr::Array { items, .. } => items
-            .iter()
-            .map(|i| try_eval_const(i.as_ref()))
-            .collect::<Option<Vec<_>>>()
-            .map(Value::from_array),
-        Expr::Set { items, .. } => items
-            .iter()
-            .map(|i| try_eval_const(i.as_ref()))
-            .collect::<Option<BTreeSet<_>>>()
-            .map(Value::from_set),
-        Expr::Object { fields, .. } => fields
-            .iter()
-            .map(|(_, k, v)| Some((try_eval_const(k.as_ref())?, try_eval_const(v.as_ref())?)))
-            .collect::<Option<Object>>()
-            .map(|m| Value::Object(Rc::new(m))),
-        _ => None,
-    }
+    expr.constant_value()
 }
 
 impl<'a> Compiler<'a> {

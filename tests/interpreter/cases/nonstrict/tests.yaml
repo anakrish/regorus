@@ -52,3 +52,37 @@
         a: null
       query: data.test
       error: "`count` requires array/object/set/string argument"
+
+    - note: arithmetic operand type error fails only that iteration in non strict mode
+      modules:
+        - |
+          package test
+          import rego.v1
+
+          added if { some x in input.xs; x + 1 > 5 }
+          float_remainder if { some x in input.fs; x % 3 == 1 }
+          set_diff if { some x in input.xs; count(x - {1}) == 0 }
+          helper if input.x + 1 > 0
+          negated if not helper
+      input:
+        xs: ["a", 10]
+        fs: [5.5, 10]
+        x: "a"
+      query: data.test
+      strict: false
+      want_result:
+        added: true
+        float_remainder: true
+        negated: true
+
+    - note: arithmetic operand type error in strict mode
+      modules:
+        - |
+          package test
+          import rego.v1
+
+          added if { some x in input.xs; x + 1 > 5 }
+      input:
+        xs: ["a", 10]
+      query: data.test
+      error: "`add` expects numeric argument"

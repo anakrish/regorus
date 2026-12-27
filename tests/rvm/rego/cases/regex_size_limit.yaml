@@ -245,7 +245,7 @@ cases:
     modules:
       - |
         package test
-        main := regex.match(`(((\w{1,8}\d{1,8}){1,8}\s{1,8}){1,4}\D{1,4})+`, "test")
+        main := regex.match(`(((\w{1,16}\d{1,16}){1,16}\s{1,16}){1,8}\D{1,8})+`, "test")
     query: data.test.main
     want_error: "size limit"
 

@@ -40,7 +40,7 @@ coverage = []
 explanations = ["rvm"]
 hex = ["dep:data-encoding"]
 http = []
-glob = ["dep:globset"]
+glob = ["dep:regex"]
 graph = []
 jsonschema = ["dep:jsonschema"]
 jsonpatch = []
@@ -121,7 +121,6 @@ num-traits = { version = "0.2", default-features = false }
 parking_lot = { version = "0.13", optional = true }
 spin = { version = "0.12.0", default-features = false, features = ["mutex", "spin_mutex"] }
 
-globset = { version = "0.4.16", features = ["simd-accel"], default-features = false, optional = true }
 regex = {version = "1.12.3", optional = true, default-features = false }
 semver = {version = "1.0.28", optional = true, default-features = false }
 url = { version = "2.5.9", optional = true }

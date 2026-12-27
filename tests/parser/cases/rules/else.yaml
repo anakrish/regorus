@@ -12,7 +12,7 @@ cases:
     error: unexpected keyword `else`
 
   - note: no-query
-    num_expressions: 5
+    num_expressions: 7
     num_statements: 2
     num_queries: 2
     rego: |
@@ -44,6 +44,18 @@ cases:
                         bool: false
                         eidx: 3
                     sidx: 0
+      - spec:
+          head:
+            compr:
+              refr:
+                var: x
+                eidx: 5
+              assign:
+                op: "="
+                value:
+                  number: 10
+                  eidx: 6
+          bodies:
             - query:
                 qidx: 1
                 stmts:
@@ -62,7 +74,7 @@ cases:
       } {
         true
       }
-    num_expressions: 5
+    num_expressions: 7
     num_statements: 2
     num_queries: 2
     policy:
@@ -86,6 +98,18 @@ cases:
                         bool: false
                         eidx: 3
                     sidx: 0
+      - spec:
+          head:
+            compr:
+              refr:
+                var: x
+                eidx: 5
+              assign:
+                op: "="
+                value:
+                  number: 10
+                  eidx: 6
+          bodies:
             - query:
                 qidx: 1
                 stmts:
@@ -105,7 +129,7 @@ cases:
       } {
         true
       }
-    num_expressions: 8
+    num_expressions: 10
     num_statements: 2
     num_queries: 2
     policy:
@@ -129,6 +153,18 @@ cases:
                         bool: false
                         eidx: 6
                     sidx: 0
+      - spec:
+          head:
+            compr:
+              refr:
+                var: x
+                eidx: 8
+              assign:
+                op: "="
+                value:
+                  number: 10
+                  eidx: 9
+          bodies:
             - query:
                 qidx: 1
                 stmts:
@@ -147,7 +183,7 @@ cases:
       } {
         true
       }
-    num_expressions: 6
+    num_expressions: 7
     num_statements: 2
     num_queries: 2
     policy:
@@ -178,6 +214,13 @@ cases:
                         bool: false
                         eidx: 4
                     sidx: 0
+      - spec:
+          head:
+            compr:
+              refr:
+                var: if
+                eidx: 6
+          bodies:
             - query:
                 qidx: 1
                 stmts:

@@ -12,9 +12,9 @@ cases:
         default allow_verify := false
         allow_verify if { not json.verify_schema(schema)[0] }
         default allow_match_schema := false
-        allow_match_schema if { not json.match_schema(1, schema)[0] }
+        allow_match_schema if { not json.match_schema("1", schema)[0] }
         default allow_match_document := false
-        allow_match_document if { not json.match_schema(schema, true)[0] }
+        allow_match_document if { not json.match_schema(schema, "true")[0] }
         result := {
           "allow_verify": allow_verify,
           "allow_match_schema": allow_match_schema,
@@ -37,9 +37,9 @@ cases:
         default allow_verify := false
         allow_verify if { not json.verify_schema(schema)[0] }
         default allow_match_schema := false
-        allow_match_schema if { not json.match_schema(1, schema)[0] }
+        allow_match_schema if { not json.match_schema("1", schema)[0] }
         default allow_match_document := false
-        allow_match_document if { not json.match_schema(schema, true)[0] }
+        allow_match_document if { not json.match_schema(schema, "true")[0] }
         result := {
           "allow_verify": allow_verify,
           "allow_match_schema": allow_match_schema,
@@ -57,9 +57,9 @@ cases:
       - |
         package test
         result := {
-          "string_schema_matches": json.match_schema(1, input)[0],
-          "object_schema_matches": json.match_schema(1, {"const": {"$serde_json::private::Number": "1"}})[0],
-          "numeric_const_matches": json.match_schema(1, "{\"const\":1}")[0],
+          "string_schema_matches": json.match_schema("1", input)[0],
+          "object_schema_matches": json.match_schema("1", {"const": {"$serde_json::private::Number": "1"}})[0],
+          "numeric_const_matches": json.match_schema("1", "{\"const\":1}")[0],
         }
     query: data.test.result
     want_result:
@@ -75,9 +75,9 @@ cases:
       - |
         package test
         result := {
-          "string_schema_matches": json.match_schema(1, input)[0],
-          "object_schema_matches": json.match_schema(1, {"const": {"$serde_json::private::Number": "1"}})[0],
-          "numeric_const_matches": json.match_schema(1, "{\"const\":1}")[0],
+          "string_schema_matches": json.match_schema("1", input)[0],
+          "object_schema_matches": json.match_schema("1", {"const": {"$serde_json::private::Number": "1"}})[0],
+          "numeric_const_matches": json.match_schema("1", "{\"const\":1}")[0],
         }
     query: data.test.result
     want_result:
@@ -92,7 +92,7 @@ cases:
         package test
         result := {
           "verified": json.verify_schema(input)[0],
-          "matched": json.match_schema(123, input)[0],
+          "matched": json.match_schema("123", input)[0],
         }
     query: data.test.result
     want_result:
@@ -106,11 +106,11 @@ cases:
         package test
         result := {
           "verified": json.verify_schema(input)[0],
-          "minimum": json.match_schema(-1.25, input)[0],
-          "below_minimum": json.match_schema(-2, input)[0],
-          "maximum": json.match_schema(1e30, input)[0],
-          "above_maximum": json.match_schema(1e31, input)[0],
-          "wrong_type": json.match_schema("123", input)[0],
+          "minimum": json.match_schema("-1.25", input)[0],
+          "below_minimum": json.match_schema("-2", input)[0],
+          "maximum": json.match_schema("1e30", input)[0],
+          "above_maximum": json.match_schema("1e31", input)[0],
+          "wrong_type": json.match_schema("\"123\"", input)[0],
         }
     query: data.test.result
     strict_builtin_errors: true
@@ -145,7 +145,7 @@ cases:
         package test
         result := {
           "verified": json.verify_schema(input)[0],
-          "matched": json.match_schema(123, input)[0],
+          "matched": json.match_schema("123", input)[0],
         }
     query: data.test.result
     want_result:
@@ -159,7 +159,7 @@ cases:
         package test
         result := {
           "verified": json.verify_schema(input)[0],
-          "matched": json.match_schema(123, input)[0],
+          "matched": json.match_schema("123", input)[0],
         }
     query: data.test.result
     want_result:
@@ -175,7 +175,7 @@ cases:
         package test
         result := {
           "verified": json.verify_schema(input)[0],
-          "matched": json.match_schema(123, input)[0],
+          "matched": json.match_schema("123", input)[0],
         }
     query: data.test.result
     want_result:
@@ -208,7 +208,7 @@ cases:
         package test
         result := {
           "verified": json.verify_schema(input)[0],
-          "matched": json.match_schema(123, input)[0],
+          "matched": json.match_schema("123", input)[0],
         }
     query: data.test.result
     want_result:

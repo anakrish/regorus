@@ -112,57 +112,53 @@ impl<'a> Compiler<'a> {
                         .collect()
                 });
 
-            // Compute early_exit_on_first_success: if every definition has
-            // the same static value, the VM can stop after the first success.
-            // Only relevant for Complete rules and function rules with ≥2 defs.
-            let static_values = self.rule_definition_static_values.get(rule_index as usize);
-            if let Some(svs) = static_values {
-                if svs.len() >= 2 {
-                    // Check that all definitions have a known static value and
-                    // that they are all equal.
-                    let mut all_same = true;
-                    let mut reference: Option<&Value> = None;
-                    for sv in svs {
-                        match sv {
-                            Some(v) => match reference {
-                                None => reference = Some(v),
-                                Some(r) => {
-                                    if r != v {
-                                        all_same = false;
-                                        break;
-                                    }
-                                }
-                            },
-                            None => {
-                                all_same = false;
-                                break;
-                            }
-                        }
-                    }
-                    rule_info.early_exit_on_first_success = all_same && reference.is_some();
+            // As in OPA, a complete rule or function may stop at its first value
+            // when every definition (else branches included, defaults excluded)
+            // yields the same constant.
+            if rule_info.rule_type == RuleType::Complete {
+                if let Some(svs) = self.rule_definition_static_values.get(rule_index as usize) {
+                    let mut values = svs
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !rule_info.is_fallback_definition(*i))
+                        .map(|(_, sv)| sv.as_ref());
+                    rule_info.early_exit_on_first_success = match values.next() {
+                        Some(Some(first)) => values.all(|v| v == Some(first)),
+                        _ => false,
+                    };
                 }
             }
 
             rule_infos_map.insert(rule_index as usize, rule_info);
         }
 
-        let rule_paths_to_evaluate: Vec<(String, usize)> = self
+        let rule_paths_to_evaluate: Vec<(String, usize, bool)> = self
             .rule_index_map
             .iter()
             .filter_map(|(rule_path, &rule_index)| {
                 let rule_type = &self.rule_types[rule_index as usize];
                 if *rule_type == RuleType::Complete {
-                    Some((rule_path.clone(), rule_index as usize))
+                    let deferred = self.rule_default_definitions.contains(&rule_index);
+                    Some((rule_path.clone(), rule_index as usize, deferred))
                 } else {
                     None
                 }
             })
             .collect();
 
-        for (rule_path, rule_index) in rule_paths_to_evaluate {
-            if let Some(default_literal_index) = self.evaluate_default_rule(&rule_path)? {
-                if let Some(rule_info) = rule_infos_map.get_mut(&rule_index) {
-                    rule_info.set_default_literal_index(default_literal_index);
+        Interpreter::new_from_compiled_policy(self.policy.inner.clone())
+            .check_default_rules()
+            .map_err(CompilerError::from)?;
+
+        for (rule_path, rule_index, deferred) in rule_paths_to_evaluate {
+            // A default computed at run time is still evaluated here so that
+            // it is held to the same evaluation limits; its value is unused.
+            if let Some(value) = self.evaluate_default_rule(&rule_path)? {
+                if !deferred {
+                    let default_literal_index = self.add_literal(value);
+                    if let Some(rule_info) = rule_infos_map.get_mut(&rule_index) {
+                        rule_info.set_default_literal_index(default_literal_index);
+                    }
                 }
             }
         }
@@ -213,7 +209,7 @@ impl<'a> Compiler<'a> {
         Ok(self.program)
     }
 
-    fn evaluate_default_rule(&mut self, rule_path: &str) -> Result<Option<u16>> {
+    fn evaluate_default_rule(&self, rule_path: &str) -> Result<Option<Value>> {
         if !self.policy.inner.default_rules.contains_key(rule_path) {
             return Ok(None);
         }
@@ -223,8 +219,7 @@ impl<'a> Compiler<'a> {
         match interpreter.eval_default_rule_for_compiler(rule_path) {
             Ok(computed_value) => {
                 if computed_value != Value::Undefined {
-                    let literal_index = self.add_literal(computed_value);
-                    return Ok(Some(literal_index));
+                    return Ok(Some(computed_value));
                 }
             }
             Err(error) if crate::interpreter::is_evaluation_limit_error(&error) => {

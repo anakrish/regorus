@@ -1,0 +1,250 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# A complete rule or function that produces different values for the same
+# inputs is a conflict error (OPA: "produced conflicting values"), whether the
+# values come from different definitions or from iterations of one body.
+# Equal values are fine.
+cases:
+  - note: complete_rule_conflict_across_definitions
+    modules: &across_definitions
+      - |
+        package test
+        r := 1 if input.a
+        r := 2 if input.b
+    input: {a: true, b: true}
+    query: data.test.r
+    want_error: "rule data.test.r produced conflicting values"
+
+  - note: complete_rule_conflict_across_definitions_suspendable
+    execution_mode: suspendable
+    modules: *across_definitions
+    input: {a: true, b: true}
+    query: data.test.r
+    want_error: "rule data.test.r produced conflicting values"
+
+  - note: complete_rule_conflict_across_definitions_not_strict
+    strict_builtin_errors: false
+    modules: *across_definitions
+    input: {a: true, b: true}
+    query: data.test.r
+    want_error: "rule data.test.r produced conflicting values"
+
+  - note: complete_rule_conflict_within_body
+    modules: &within_body
+      - |
+        package test
+        r := v if { some v in input.xs }
+    input: {xs: [1, 2]}
+    query: data.test.r
+    want_error: "rule data.test.r produced conflicting values"
+
+  - note: complete_rule_conflict_within_body_suspendable
+    execution_mode: suspendable
+    modules: *within_body
+    input: {xs: [1, 2]}
+    query: data.test.r
+    want_error: "rule data.test.r produced conflicting values"
+
+  - note: complete_rule_conflict_within_body_not_strict
+    strict_builtin_errors: false
+    modules: *within_body
+    input: {xs: [1, 2]}
+    query: data.test.r
+    want_error: "rule data.test.r produced conflicting values"
+
+  - note: complete_rule_equal_values_within_body
+    modules: *within_body
+    input: {xs: [1, 1.0]}
+    query: data.test.r
+    want_result: 1
+
+  - note: complete_rule_equal_values_within_body_suspendable
+    execution_mode: suspendable
+    modules: *within_body
+    input: {xs: [1, 1]}
+    query: data.test.r
+    want_result: 1
+
+  - note: complete_rule_equal_values_across_definitions
+    modules:
+      - |
+        package test
+        r := 1 if input.a
+        r := 1.0 if input.b
+    input: {a: true, b: true}
+    query: data.test.r
+    want_result: 1
+
+  - note: implicit_true_conflicts_with_false
+    modules:
+      - |
+        package test
+        r if input.a
+        r := false if input.b
+    input: {a: true, b: true}
+    query: data.test.r
+    want_error: "rule data.test.r produced conflicting values"
+
+  - note: conflict_with_default_present
+    modules: &with_default
+      - |
+        package test
+        default r := false
+        r := 1 if input.a
+        r := 2 if input.b
+    input: {a: true, b: true}
+    query: data.test.r
+    want_error: "rule data.test.r produced conflicting values"
+
+  - note: conflict_with_default_present_suspendable
+    execution_mode: suspendable
+    modules: *with_default
+    input: {a: true, b: true}
+    query: data.test.r
+    want_error: "rule data.test.r produced conflicting values"
+
+  - note: conflict_does_not_fail_open_in_deny
+    modules: &deny_level
+      - |
+        package test
+        deny if level == "high"
+        level := "high" if input.a
+        level := "low" if input.b
+    input: {a: true, b: true}
+    query: data.test.deny
+    want_error: "rule data.test.level produced conflicting values"
+
+  - note: conflict_does_not_fail_open_in_deny_suspendable
+    execution_mode: suspendable
+    modules: *deny_level
+    input: {a: true, b: true}
+    query: data.test.deny
+    want_error: "rule data.test.level produced conflicting values"
+
+  - note: conflict_through_not
+    modules:
+      - |
+        package test
+        r if not q
+        q := v if some v in [1, 2]
+    query: data.test.r
+    want_error: "rule data.test.q produced conflicting values"
+
+  - note: conflict_through_comprehension
+    modules:
+      - |
+        package test
+        r := count([1 | q])
+        q := v if some v in [1, 2]
+    query: data.test.r
+    want_error: "rule data.test.q produced conflicting values"
+
+  - note: else_chain_conflict_within_body
+    modules: &else_within_body
+      - |
+        package test
+        r := v if { some v in [1, 2] } else := 3
+    query: data.test.r
+    want_error: "rule data.test.r produced conflicting values"
+
+  - note: else_chain_conflict_within_body_suspendable
+    execution_mode: suspendable
+    modules: *else_within_body
+    query: data.test.r
+    want_error: "rule data.test.r produced conflicting values"
+
+  - note: else_chain_conflict_across_definitions
+    modules:
+      - |
+        package test
+        r := 1 if { false } else := 2
+        r := 3 if true
+    query: data.test.r
+    want_error: "rule data.test.r produced conflicting values"
+
+  - note: else_chain_falls_through_without_conflict
+    modules:
+      - |
+        package test
+        r := v if { some v in [1, 2]; v > 5 } else := 3
+    query: data.test.r
+    want_result: 3
+
+  - note: function_conflict_across_definitions
+    modules: &function_across
+      - |
+        package test
+        f(x) := 1 if x > 0
+        f(x) := 2 if x > 1
+        r := f(5)
+    query: data.test.r
+    want_error: "function data.test.f produced conflicting values for the same inputs"
+
+  - note: function_conflict_across_definitions_suspendable
+    execution_mode: suspendable
+    modules: *function_across
+    query: data.test.r
+    want_error: "function data.test.f produced conflicting values for the same inputs"
+
+  - note: function_conflict_within_body
+    modules: &function_within
+      - |
+        package test
+        f(x) := v if some v in [x, x + 1]
+        r := f(5)
+    query: data.test.r
+    want_error: "function data.test.f produced conflicting values for the same inputs"
+
+  - note: function_conflict_within_body_suspendable
+    execution_mode: suspendable
+    modules: *function_within
+    query: data.test.r
+    want_error: "function data.test.f produced conflicting values for the same inputs"
+
+  - note: function_conflict_within_body_not_strict
+    strict_builtin_errors: false
+    modules: *function_within
+    query: data.test.r
+    want_error: "function data.test.f produced conflicting values for the same inputs"
+
+  - note: function_implicit_true_conflicts_with_false
+    modules:
+      - |
+        package test
+        f(x) if x > 0
+        f(x) := false if x > 1
+        r := f(5)
+    query: data.test.r
+    want_error: "function data.test.f produced conflicting values for the same inputs"
+
+  - note: function_conflict_in_comprehension
+    modules:
+      - |
+        package test
+        f(_) := 1
+        f(_) := 2
+        r := [y | y := f(1)]
+    query: data.test.r
+    want_error: "function data.test.f produced conflicting values for the same inputs"
+
+  - note: function_equal_values
+    modules:
+      - |
+        package test
+        f(x) := v if some v in [x, x]
+        g(x) := 1 if x > 0
+        g(x) := 1 if x > 1
+        r := [f(5), g(5)]
+    query: data.test.r
+    want_result: [5, 1]
+
+  - note: unqueried_conflicting_rule_does_not_raise
+    modules:
+      - |
+        package test
+        p := 1
+        p := 2
+        r := 5
+    query: data.test.r
+    want_result: 5

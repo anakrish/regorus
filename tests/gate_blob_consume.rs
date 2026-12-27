@@ -101,7 +101,7 @@ fn future_version_is_rejected() {
 fn legacy_versions_still_take_the_recompile_path() {
     // Pinned on purpose: the decision above is about CURRENT-version blobs only. Do not turn the
     // documented legacy path into an error.
-    for v in 1..=5u32 {
+    for v in 1..Program::SERIALIZATION_VERSION {
         let mut blob = sample();
         blob[4..8].copy_from_slice(&v.to_le_bytes());
         match consume(&blob)

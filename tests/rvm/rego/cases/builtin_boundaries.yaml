@@ -94,3 +94,134 @@ cases:
     query: data.test.result
     want_result: "#undefined"
     skip_interpreter: true
+
+  # `glob.match` is host-independent.
+  - note: glob_match_backslash_is_not_a_separator
+    input:
+      s: "a\\b"
+    modules:
+      - |
+        package test
+        result := {
+          "null_star": glob.match("*", null, input.s),
+          "empty_star": glob.match("*", [], input.s),
+          "dot_star": glob.match("*", ["."], input.s),
+          "question": glob.match("a?b", [], input.s),
+          "prefix": glob.match("a*", ["."], input.s),
+          "backslash_delimiter": glob.match("*", ["\\"], input.s),
+          "escaped_star": glob.match("a\\*", [], "a*"),
+          "escaped_star_other": glob.match("a\\*", [], "ab"),
+          "escaped_backslash": glob.match("a\\\\b", [], input.s),
+          "slash_star": glob.match("*", null, "a/b"),
+          "slash_star_dot": glob.match("*", ["."], "a/b"),
+        }
+    query: data.test.result
+    want_result:
+      null_star: true
+      empty_star: true
+      dot_star: true
+      question: true
+      prefix: true
+      backslash_delimiter: false
+      escaped_star: true
+      escaped_star_other: false
+      escaped_backslash: true
+      slash_star: true
+      slash_star_dot: true
+
+  # `glob.match` follows OPA's glob library: `?`, `*` and classes match characters, not
+  # bytes, classes also match separators, `**` matches anything anywhere and each
+  # delimiter is one character.
+  - note: glob_match_characters_and_syntax
+    strict_builtin_errors: false
+    modules: &glob_match_characters
+      - |
+        package test
+        result := {
+          "question_two_bytes": glob.match("?", [], "é"),
+          "question_four_bytes": glob.match("?", null, "😀"),
+          "two_questions_one_char": glob.match("??", [], "é"),
+          "question_inside": glob.match("a?c", [], "a日c"),
+          "question_delimiter": glob.match("?", ["é"], "é"),
+          "repeated_delimiters": glob.match("?é*", ["/", "é", "/", "é"], "aéb"),
+          "repeated_delimiters_reject": glob.match("*", ["é", "/", "é"], "a/b"),
+          "star_multibyte_delimiter": glob.match("*", ["日"], "a日b"),
+          "star_around_delimiter": glob.match("*日*", ["日"], "a日b"),
+          "class_multibyte": glob.match("[é]", [], "é"),
+          "range_multibyte": glob.match("[à-ÿ]", [], "é"),
+          "negated_class_multibyte": glob.match("[!a]", [], "é"),
+          "negated_class_separator": glob.match("[!a]", [], "."),
+          "class_separator": glob.match("[.]", ["."], "."),
+          "caret_is_literal": glob.match("[^a]", [], "b"),
+          "super_suffix": glob.match("a**", [], "ab.c"),
+          "super_inside": glob.match("a**b", [], "a.x.b"),
+          "super_component": glob.match("a/**/b", ["/"], "a/b"),
+          "empty_alternative": glob.match("{a,}", [], ""),
+          "colon_delimiter": glob.match("*", [":"], "a:b"),
+          "nul_in_subject": glob.match("*", [], "a\u0000b"),
+        }
+        invalid := {k: v |
+          some k, c in {
+            "class_close_first": ["[]a]", [], "]"],
+            "open_range": ["[a-]", [], "-"],
+            "trailing_backslash": ["a\\", [], "a"],
+            "unclosed_alternatives": ["{a", [], "a"],
+            "empty_delimiter": ["*", ["", "."], "a.b"],
+            "long_delimiter": ["*", ["éé"], "a"],
+          }
+          v := glob.match(c[0], c[1], c[2])
+        }
+    query: data.test.result
+    want_result:
+      question_two_bytes: true
+      question_four_bytes: true
+      two_questions_one_char: false
+      question_inside: true
+      question_delimiter: false
+      repeated_delimiters: true
+      repeated_delimiters_reject: false
+      star_multibyte_delimiter: false
+      star_around_delimiter: true
+      class_multibyte: true
+      range_multibyte: true
+      negated_class_multibyte: true
+      negated_class_separator: true
+      class_separator: true
+      caret_is_literal: false
+      super_suffix: true
+      super_inside: true
+      super_component: false
+      empty_alternative: true
+      colon_delimiter: false
+      nul_in_subject: true
+
+  - note: glob_match_invalid_pattern_or_delimiter_is_undefined
+    strict_builtin_errors: false
+    modules: *glob_match_characters
+    query: data.test.invalid
+    want_result: {}
+
+  - note: glob_match_invalid_pattern_strict
+    strict_builtin_errors: true
+    modules:
+      - |
+        package test
+        result := glob.match("[]a]", [], "]")
+    query: data.test.result
+    want_error: "invalid glob"
+
+  # `glob.quote_meta` escapes every glob metacharacter and accepts any string, as in OPA.
+  - note: glob_quote_meta_escapes_all_metacharacters
+    input:
+      s: ["a*b", "?", "[a]", "{a,b}", "\\", "a.b", "[", "x]", "é*", "!-,"]
+    modules:
+      - |
+        package test
+        result := {
+          "quoted": [glob.quote_meta(s) | some s in input.s],
+          "round_trip": [s | some s in input.s; glob.match(glob.quote_meta(s), [], s)],
+        }
+    query: data.test.result
+    want_result:
+      quoted: ["a\\*b", "\\?", "\\[a\\]", "\\{a,b\\}", "\\\\", "a.b", "\\[", "x\\]", "é\\*", "!-,"]
+      round_trip: ["a*b", "?", "[a]", "{a,b}", "\\", "a.b", "[", "x]", "é*", "!-,"]

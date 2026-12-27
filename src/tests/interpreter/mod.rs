@@ -968,6 +968,31 @@ fn yaml_test(file: &str) -> Result<()> {
         return Ok(());
     }
 
+    #[cfg(not(feature = "jsonschema"))]
+    if file.contains("json.match_schema.yaml") {
+        return Ok(());
+    }
+
+    #[cfg(not(feature = "glob"))]
+    if file.contains("builtins/glob/") {
+        return Ok(());
+    }
+
+    #[cfg(not(feature = "semver"))]
+    if file.contains("builtins/semver/") {
+        return Ok(());
+    }
+
+    #[cfg(not(feature = "uuid"))]
+    if file.contains("builtins/uuid/") {
+        return Ok(());
+    }
+
+    #[cfg(not(feature = "time"))]
+    if file.contains("builtins/time/") {
+        return Ok(());
+    }
+
     // Targets are supported only with azure_policy feature.
     #[cfg(not(feature = "azure_policy"))]
     if file.contains("target") {

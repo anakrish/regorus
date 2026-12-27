@@ -31,7 +31,43 @@ impl RegoVM {
                     | VmError::SerializationDepthExceeded { .. }
                     | VmError::InstructionLimitExceeded { .. }
                     | VmError::NumericOverflow { .. }
+                    | VmError::ObjectKeyConflict { .. }
+                    | VmError::RuleConflict { .. }
+                    | VmError::FunctionConflict { .. }
             )
+    }
+
+    /// Errors that end the evaluation rather than fail the rule body. With
+    /// strict builtin errors, builtin and arithmetic errors raise, so `not`
+    /// and default values must not absorb them.
+    pub(super) const fn propagates_from_rule_body(&self, err: &VmError) -> bool {
+        self.is_fatal_vm_error(err)
+            || (self.strict_builtin_errors
+                && matches!(
+                    err,
+                    VmError::ArithmeticError { .. }
+                        | VmError::InvalidAddition { .. }
+                        | VmError::InvalidSubtraction { .. }
+                        | VmError::InvalidMultiplication { .. }
+                        | VmError::InvalidDivision { .. }
+                        | VmError::InvalidModulo { .. }
+                        | VmError::ModuloOnFloat { .. }
+                ))
+    }
+
+    pub(super) fn rule_conflict_error(&self, rule_info: &RuleInfo) -> VmError {
+        let name = rule_info.name.clone();
+        if rule_info.function_info.is_some() {
+            VmError::FunctionConflict {
+                function: name,
+                pc: self.pc,
+            }
+        } else {
+            VmError::RuleConflict {
+                rule: name,
+                pc: self.pc,
+            }
+        }
     }
 
     /// Restore VM state that was swapped out for rule execution.
@@ -57,9 +93,8 @@ impl RegoVM {
         rule_definitions: &[Vec<u32>],
         rule_info: &RuleInfo,
         function_call_params: Option<&FunctionCallParams>,
-    ) -> Result<(Value, bool)> {
+    ) -> Result<Value> {
         let mut first_successful_result: Option<Value> = None;
-        let mut rule_failed_due_to_inconsistency = false;
         let is_function_call = rule_info.function_info.is_some();
         let result_reg = rule_info.result_reg;
 
@@ -99,6 +134,9 @@ impl RegoVM {
         self.registers = register_window;
 
         'outer: for (def_idx, definition_bodies) in rule_definitions.iter().enumerate() {
+            if first_successful_result.is_some() && rule_info.is_fallback_definition(def_idx) {
+                continue;
+            }
             for (body_entry_point_idx, body_entry_point) in definition_bodies.iter().enumerate() {
                 if let Some(ctx) = self.call_rule_stack.last_mut() {
                     ctx.current_body_index = body_entry_point_idx;
@@ -131,7 +169,7 @@ impl RegoVM {
                     }
                     match destructuring_result {
                         Ok(_result) => {}
-                        Err(e) if self.is_fatal_vm_error(&e) => {
+                        Err(e) if self.propagates_from_rule_body(&e) => {
                             self.restore_rule_state(
                                 &mut previous_loop_stack,
                                 &mut previous_comprehension_stack,
@@ -153,7 +191,7 @@ impl RegoVM {
                             (matches!(rule_info.rule_type, RuleType::Complete) || is_function_call)
                                 .then_some(result_reg),
                         ),
-                        Err(ref e) if !self.is_fatal_vm_error(e) => {
+                        Err(ref e) if !self.propagates_from_rule_body(e) => {
                             // An error inside a loop or comprehension leaves
                             // its entries, which would misplace the body end.
                             self.loop_stack.clear();
@@ -171,20 +209,25 @@ impl RegoVM {
                         }
                         if matches!(rule_info.rule_type, RuleType::Complete) || is_function_call {
                             let current_result = self.get_register(result_reg)?.clone();
-                            if current_result != Value::Undefined {
-                                if let Some(ref expected) = first_successful_result {
-                                    if *expected != current_result {
-                                        rule_failed_due_to_inconsistency = true;
-                                        self.set_register(result_reg, Value::Undefined)?;
-                                        break;
-                                    }
-                                } else {
-                                    first_successful_result = Some(current_result.clone());
-                                    // All definitions produce the same static value;
-                                    // no need to verify consistency with the rest.
-                                    if rule_info.early_exit_on_first_success {
-                                        break 'outer;
-                                    }
+                            // A failed body falls through to `else`.
+                            if current_result == Value::Undefined {
+                                continue;
+                            }
+                            if let Some(ref expected) = first_successful_result {
+                                if *expected != current_result {
+                                    let error = self.rule_conflict_error(rule_info);
+                                    self.restore_rule_state(
+                                        &mut previous_loop_stack,
+                                        &mut previous_comprehension_stack,
+                                    );
+                                    return Err(error);
+                                }
+                            } else {
+                                first_successful_result = Some(current_result.clone());
+                                // All definitions produce the same static value;
+                                // no need to verify consistency with the rest.
+                                if rule_info.early_exit_on_first_success {
+                                    break 'outer;
                                 }
                             }
                         }
@@ -210,7 +253,7 @@ impl RegoVM {
                             break;
                         }
                     }
-                    Err(e) if self.is_fatal_vm_error(&e) => {
+                    Err(e) if self.propagates_from_rule_body(&e) => {
                         self.restore_rule_state(
                             &mut previous_loop_stack,
                             &mut previous_comprehension_stack,
@@ -220,15 +263,9 @@ impl RegoVM {
                     Err(_e) => {}
                 }
             }
-
-            if rule_failed_due_to_inconsistency {
-                break;
-            }
         }
 
-        let final_result = if rule_failed_due_to_inconsistency {
-            Value::Undefined
-        } else if let Some(successful_result) = first_successful_result {
+        let final_result = if let Some(successful_result) = first_successful_result {
             successful_result
         } else {
             self.get_register(result_reg)?.clone()
@@ -245,7 +282,7 @@ impl RegoVM {
         self.loop_stack = previous_loop_stack;
         self.comprehension_stack = previous_comprehension_stack;
 
-        Ok((final_result, rule_failed_due_to_inconsistency))
+        Ok(final_result)
     }
 
     #[cfg_attr(not(feature = "explanations"), inline(always))]
@@ -399,7 +436,7 @@ impl RegoVM {
 
         let call_context = self.call_rule_stack.pop();
         // A cleanup diagnostic must not replace a fatal execution error.
-        let (final_result, rule_failed_due_to_inconsistency) = execution_result?;
+        let final_result = execution_result?;
         let call_context = call_context.ok_or(VmError::CallRuleStackUnderflow { pc: self.pc })?;
         // Stack discipline: the context we just popped must belong to the
         // rule we are finalizing. A mismatch indicates a missing push or an
@@ -415,17 +452,9 @@ impl RegoVM {
             });
         }
         self.pc = call_context.return_pc;
-        self.set_register(dest, Value::Undefined)?;
+        self.set_register(dest, final_result)?;
 
-        let result_from_rule = if !rule_failed_due_to_inconsistency {
-            final_result
-        } else {
-            Value::Undefined
-        };
-
-        self.set_register(dest, result_from_rule.clone())?;
-
-        if self.get_register(dest)? == &Value::Undefined && !rule_failed_due_to_inconsistency {
+        if self.get_register(dest)? == &Value::Undefined {
             match call_context.rule_type {
                 RuleType::PartialSet => {
                     self.set_register(dest, Value::new_set())?;
@@ -638,7 +667,6 @@ impl RegoVM {
             phase: RuleFramePhase::Initializing,
             accumulated_result: None,
             any_body_succeeded: false,
-            rule_failed_due_to_inconsistency: false,
             rule_type: rule_info.rule_type.clone(),
             result_reg: rule_info.result_reg,
             is_function_rule,
@@ -685,6 +713,46 @@ impl RegoVM {
         Ok(())
     }
 
+    /// Ends the body at its first value when the rule allows early exit, dropping
+    /// the body's open loops. Returns false when the body must run on.
+    pub(super) fn end_body_after_yield(&mut self) -> bool {
+        #[cfg(feature = "explanations")]
+        if self.pe.is_some() {
+            return false;
+        }
+        let early_exit = self
+            .call_rule_stack
+            .last()
+            .and_then(|ctx| self.program.rule_infos.get(usize::from(ctx.rule_index)))
+            .is_some_and(|info| info.early_exit_on_first_success);
+        if !early_exit {
+            return false;
+        }
+        match self.execution_mode {
+            ExecutionMode::RunToCompletion => {
+                self.loop_stack.clear();
+                true
+            }
+            ExecutionMode::Suspendable => {
+                let mut depth = self.execution_stack.len();
+                while let Some(index) = depth.checked_sub(1) {
+                    match self.execution_stack.get(index).map(|frame| &frame.kind) {
+                        Some(&FrameKind::Loop { .. }) => depth = index,
+                        Some(&FrameKind::Rule(_)) => break,
+                        _ => return false,
+                    }
+                }
+                if depth == 0 {
+                    return false;
+                }
+                while self.execution_stack.len() > depth {
+                    self.execution_stack.pop();
+                }
+                true
+            }
+        }
+    }
+
     pub(super) const fn execute_rule_return(&mut self) -> Result<()> {
         let _ = self;
         Ok(())
@@ -706,12 +774,17 @@ impl RegoVM {
         frame_data: &mut RuleFrameData,
         rule_info: &RuleInfo,
     ) -> Result<Option<usize>> {
-        if frame_data.rule_failed_due_to_inconsistency {
-            frame_data.phase = RuleFramePhase::Finalizing;
-            return Ok(None);
-        }
-
         while frame_data.current_definition_index < frame_data.total_definitions {
+            if frame_data.accumulated_result.is_some()
+                && rule_info.is_fallback_definition(frame_data.current_definition_index)
+            {
+                self.increment_counter(
+                    &mut frame_data.current_definition_index,
+                    "rule definition index",
+                )?;
+                frame_data.current_body_index = 0;
+                continue;
+            }
             let definition_bodies = match rule_info
                 .definitions
                 .get(frame_data.current_definition_index)
@@ -811,8 +884,6 @@ impl RegoVM {
         frame_data: &mut RuleFrameData,
         rule_info: &RuleInfo,
     ) -> Result<Option<usize>> {
-        frame_data.any_body_succeeded = true;
-
         if matches!(frame_data.rule_type, RuleType::Complete) || frame_data.is_function_rule {
             let current_result = self
                 .registers
@@ -820,29 +891,27 @@ impl RegoVM {
                 .cloned()
                 .unwrap_or(Value::Undefined);
 
-            if current_result != Value::Undefined {
-                if let Some(ref expected) = frame_data.accumulated_result {
-                    if *expected != current_result {
-                        frame_data.rule_failed_due_to_inconsistency = true;
-                        if let Some(result_slot) =
-                            self.registers.get_mut(usize::from(frame_data.result_reg))
-                        {
-                            *result_slot = Value::Undefined;
-                        }
-                    }
-                } else {
-                    frame_data.accumulated_result = Some(current_result);
-                    // All definitions produce the same static value;
-                    // skip remaining definitions.
-                    if rule_info.early_exit_on_first_success {
-                        frame_data.current_definition_index = frame_data.total_definitions;
-                        frame_data.phase = RuleFramePhase::Finalizing;
-                        return Ok(None);
-                    }
+            // A failed body falls through to `else`.
+            if current_result == Value::Undefined {
+                return self.rule_frame_after_failure(frame_data, rule_info);
+            }
+            if let Some(ref expected) = frame_data.accumulated_result {
+                if *expected != current_result {
+                    return Err(self.rule_conflict_error(rule_info));
+                }
+            } else {
+                frame_data.accumulated_result = Some(current_result);
+                // All definitions produce the same static value;
+                // skip remaining definitions.
+                if rule_info.early_exit_on_first_success {
+                    frame_data.current_definition_index = frame_data.total_definitions;
+                    frame_data.phase = RuleFramePhase::Finalizing;
+                    return Ok(None);
                 }
             }
         }
 
+        frame_data.any_body_succeeded = true;
         if let Some(definition_bodies) = rule_info
             .definitions
             .get(frame_data.current_definition_index)
@@ -860,7 +929,6 @@ impl RegoVM {
             dest_reg,
             rule_index,
             accumulated_result,
-            rule_failed_due_to_inconsistency,
             rule_type,
             result_reg,
             is_function_rule,
@@ -882,9 +950,7 @@ impl RegoVM {
             })?
             .clone();
 
-        let result_from_rule = if rule_failed_due_to_inconsistency {
-            Value::Undefined
-        } else if let Some(value) = accumulated_result {
+        let result_from_rule = if let Some(value) = accumulated_result {
             value
         } else {
             self.registers
@@ -924,7 +990,7 @@ impl RegoVM {
             .get(dest_idx)
             .is_some_and(|value| *value == Value::Undefined);
 
-        if needs_default && !rule_failed_due_to_inconsistency {
+        if needs_default {
             match rule_type {
                 RuleType::PartialSet => {
                     let register_count = parent_registers.len();

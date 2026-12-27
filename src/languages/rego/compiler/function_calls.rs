@@ -76,6 +76,16 @@ impl<'a> Compiler<'a> {
                 .map_err(|_| CompilerError::InvalidFunctionExpressionWithPackage.at(&span))?
         };
 
+        // `print` is always true; arguments are evaluated for their errors.
+        if original_fcn_path == "print" && !self.policy.inner.rules.contains_key(&full_fcn_path) {
+            for param in params {
+                self.compile_rego_expr_with_span(param, param.span(), false)?;
+            }
+            let dest = self.alloc_register()?;
+            self.emit_instruction(Instruction::LoadBool { dest, value: true }, &span);
+            return Ok(dest);
+        }
+
         let mut out_param_plan: Option<(BindingPlan, Span)> = None;
         let mut any_of_next_patch: Option<usize> = None;
         let mut params_to_compile = params.len();

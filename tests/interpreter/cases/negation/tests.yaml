@@ -37,7 +37,7 @@ cases:
         set!: [hello]
 
   # https://github.com/open-policy-agent/opa/issues/1877
-  - note: not-more-undefined-OPA-INCOMPATIBLE
+  - note: not-more-undefined
     data: {}
     modules:
       - |
@@ -54,13 +54,79 @@ cases:
         q2 = [p] # q2 = [undefined] = undefined
         
         q3 {
-          not [p] # `not undefined` evaluates to true
+          not [p] # p is evaluated before the negation, so q3 is undefined
         }
 
         q4 {
-          not q3 # `not true` making it undefined
+          not q3 # `not undefined` evaluates to true
         }
     query: data.test
     want_result:
       q1: true
-      q3: true
+      q4: true
+
+  - note: not-undefined-arguments-with
+    data: {}
+    modules:
+      - |
+        package w
+        import rego.v1
+
+        f(x) if x == 1
+
+        default with_mod := false
+        with_mod if not f(input.missing) with input.missing as 2
+
+        default with_other := false
+        with_other if not f(input.missing) with input.other as 2
+
+        default with_data := false
+        with_data if not f(data.nope) with data.nope as 2
+    input: {}
+    query: data.w
+    want_result:
+      with_mod: true
+      with_other: false
+      with_data: true
+
+  # With `with`, a negated `==` keeps its operands inside the negation, as
+  # without it: an undefined operand makes `not` succeed.
+  - note: not-eq-operands-with
+    data: {}
+    modules:
+      - |
+        package w
+        import rego.v1
+
+        default e2 := false
+        e2 if { not input.role == "admin" with data.x as 1 }
+
+        default w1 := false
+        w1 if { x := 1; not x == input.missing with input.foo as 1 }
+
+        default w2 := false
+        w2 if { not input.missing == 1 with input.foo as 1 }
+
+        default w7 := false
+        w7 if { x := input.obj; not x.missing == 1 with input.foo as 2 }
+
+        default w8 := false
+        w8 if { not data.t.q == true with input.foo as 2 }
+
+        f(x) if x == 1
+
+        default hoisted_reads_override := false
+        hoisted_reads_override if { not f(input.foo) with input.foo as 2 }
+
+        default hoisted_override_undefined := false
+        hoisted_override_undefined if { not f(input.bar) with input.foo as 2 }
+    input: {"a": 1, "obj": {}}
+    query: data.w
+    want_result:
+      e2: true
+      w1: true
+      w2: true
+      w7: true
+      w8: true
+      hoisted_reads_override: true
+      hoisted_override_undefined: false

@@ -365,30 +365,38 @@ impl<'a> Compiler<'a> {
     pub(super) fn compile_unary_minus(&mut self, expr: &ExprRef, span: &Span) -> Result<Register> {
         match expr.as_ref() {
             crate::ast::Expr::Number { .. } if !expr.span().text().starts_with('-') => {
-                let operand_reg = self.compile_rego_expr_with_span(expr, expr.span(), false)?;
-                let zero_literal_idx = self.add_literal(Value::from(0));
-                let zero_reg = self.alloc_register()?;
-                self.emit_instruction(
-                    Instruction::Load {
-                        dest: zero_reg,
-                        literal_idx: zero_literal_idx,
-                    },
-                    span,
-                );
-
-                let dest = self.alloc_register()?;
-                self.emit_instruction(
-                    Instruction::Sub {
-                        dest,
-                        left: zero_reg,
-                        right: operand_reg,
-                    },
-                    span,
-                );
-                Ok(dest)
+                self.compile_negation(expr, span)
             }
+            crate::ast::Expr::Var { .. }
+            | crate::ast::Expr::RefDot { .. }
+            | crate::ast::Expr::RefBrack { .. }
+            | crate::ast::Expr::Call { .. } => self.compile_negation(expr, span),
             _ => Err(CompilerError::InvalidUnaryMinus.at(span)),
         }
+    }
+
+    fn compile_negation(&mut self, expr: &ExprRef, span: &Span) -> Result<Register> {
+        let operand_reg = self.compile_rego_expr_with_span(expr, expr.span(), false)?;
+        let zero_literal_idx = self.add_literal(Value::from(0));
+        let zero_reg = self.alloc_register()?;
+        self.emit_instruction(
+            Instruction::Load {
+                dest: zero_reg,
+                literal_idx: zero_literal_idx,
+            },
+            span,
+        );
+
+        let dest = self.alloc_register()?;
+        self.emit_instruction(
+            Instruction::Sub {
+                dest,
+                left: zero_reg,
+                right: operand_reg,
+            },
+            span,
+        );
+        Ok(dest)
     }
 
     #[cfg(feature = "rego-extensions")]

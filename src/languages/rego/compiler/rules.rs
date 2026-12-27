@@ -13,6 +13,7 @@
 use super::{CompilationContext, Compiler, CompilerError, ContextType, Result, WorklistEntry};
 use crate::ast::{Expr, ExprRef, Rule, RuleHead};
 use crate::compiler::destructuring_planner::plans::BindingPlan;
+use crate::interpreter::Interpreter;
 use crate::lexer::Span;
 use crate::parser::Parser;
 use crate::rvm::program::{Program, RuleType};
@@ -38,7 +39,15 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn compute_rule_type(&self, rule_path: &str) -> Result<RuleType> {
-        let Some(definitions) = self.policy.inner.rules.get(rule_path) else {
+        // `rules` also lists every rule under each prefix of its path; a prefix such
+        // as `data.t.a` for `a.b := 1` is a virtual document, not a rule.
+        let definitions = self
+            .policy
+            .inner
+            .rules
+            .get(rule_path)
+            .filter(|_| self.policy.inner.rule_paths.contains(rule_path));
+        let Some(definitions) = definitions else {
             // Default-only rules (e.g., `default deny := true`) have no regular definitions
             // in the `rules` map — they only exist in `default_rules`. Treat them as Complete.
             if self.policy.inner.default_rules.contains_key(rule_path) {
@@ -135,6 +144,118 @@ impl<'a> Compiler<'a> {
             Expr::UnaryExpr { expr, .. } => Self::is_simple_literal(expr),
             _ => false,
         }
+    }
+
+    fn contains_comprehension(expr: &ExprRef) -> bool {
+        match expr.as_ref() {
+            Expr::ArrayCompr { .. } | Expr::SetCompr { .. } | Expr::ObjectCompr { .. } => true,
+            Expr::Array { items, .. } | Expr::Set { items, .. } => {
+                items.iter().any(Self::contains_comprehension)
+            }
+            Expr::Object { fields, .. } => fields.iter().any(|(_, key, value)| {
+                Self::contains_comprehension(key) || Self::contains_comprehension(value)
+            }),
+            _ => false,
+        }
+    }
+
+    /// A `default` value holding a comprehension depends on `data` and `input`, so
+    /// it cannot be evaluated at compile time. It is compiled as a last, fallback
+    /// definition instead, which the VM runs only when no other definition yields a value.
+    fn compile_default_definition(
+        &mut self,
+        rule_path: &str,
+        rule_index: u16,
+        param_count: Option<usize>,
+    ) -> Result<()> {
+        let Some((rule_ref, _)) = self
+            .policy
+            .inner
+            .default_rules
+            .get(rule_path)
+            .and_then(|rules| rules.first())
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let Rule::Default { args, value, .. } = rule_ref.as_ref() else {
+            return Ok(());
+        };
+        let arity = (!args.is_empty()).then_some(args.len());
+        if arity != param_count || !Self::contains_comprehension(value) {
+            return Ok(());
+        }
+
+        let index = rule_index as usize;
+        while self.rule_result_registers.len() <= index {
+            self.rule_result_registers.push(0);
+        }
+        while self.rule_definitions.len() <= index {
+            self.rule_definitions.push(Vec::new());
+        }
+        while self.rule_definition_function_params.len() <= index {
+            self.rule_definition_function_params.push(Vec::new());
+        }
+        while self.rule_definition_destructuring_patterns.len() <= index {
+            self.rule_definition_destructuring_patterns.push(Vec::new());
+        }
+        while self.rule_definition_else_bodies.len() <= index {
+            self.rule_definition_else_bodies.push(Vec::new());
+        }
+        while self.rule_definition_static_values.len() <= index {
+            self.rule_definition_static_values.push(Vec::new());
+        }
+        while self.rule_num_registers.len() <= index {
+            self.rule_num_registers.push(0);
+        }
+
+        let saved_register_counter = self.register_counter;
+        let saved_module_index = self.current_module_index;
+        self.current_module_index = self.find_module_index_for_rule(&rule_ref)?;
+
+        self.push_scope();
+        self.register_counter = 0;
+        let result_register = self.alloc_register()?;
+        self.register_counter = self.register_counter.saturating_add(args.len() as u8);
+        self.push_context(CompilationContext {
+            dest_register: result_register,
+            context_type: ContextType::Rule(RuleType::Complete),
+            key_expr: None,
+            value_expr: Some(value.clone()),
+            span: value.span().clone(),
+            key_value_loops_hoisted: false,
+        });
+
+        let entry_point = self.program.instructions.len() as u32;
+        self.push_scope();
+        self.reset_rule_definition_registers();
+        self.emit_instruction(
+            Instruction::RuleInit {
+                result_reg: result_register,
+                rule_index,
+            },
+            value.span(),
+        );
+        self.emit_context_yield()?;
+        self.emit_instruction(Instruction::RuleReturn {}, value.span());
+        self.pop_scope();
+        self.pop_context();
+        self.pop_scope();
+
+        self.rule_result_registers[index] = result_register;
+        self.rule_definitions[index].push(alloc::vec![entry_point]);
+        self.rule_definition_function_params[index].push(None);
+        self.rule_definition_destructuring_patterns[index].push(None);
+        self.rule_definition_else_bodies[index].push(alloc::vec![true]);
+        self.rule_definition_static_values[index].push(None);
+        if self.register_counter > self.rule_num_registers[index] {
+            self.rule_num_registers[index] = self.register_counter;
+        }
+        self.rule_default_definitions.insert(rule_index);
+
+        self.register_counter = saved_register_counter;
+        self.current_module_index = saved_module_index;
+        Ok(())
     }
 
     pub(super) fn get_or_assign_rule_index(&mut self, rule_path: &str) -> Result<u16> {
@@ -692,7 +813,13 @@ impl<'a> Compiler<'a> {
                     // Compute this definition's static value for early-exit analysis.
                     // A definition has a known static value if every body (including
                     // else-branches) would produce the same literal.
-                    let def_static_value = if bodies.is_empty() {
+                    let def_static_value = if matches!(
+                        head,
+                        RuleHead::Compr { refr, .. }
+                            if Interpreter::is_legacy_partial_object(refr, bodies)
+                    ) {
+                        None
+                    } else if bodies.is_empty() {
                         let head_value = self
                             .context_stack
                             .last()
@@ -757,6 +884,8 @@ impl<'a> Compiler<'a> {
 
             self.rule_function_param_count[rule_index as usize] = rule_param_count;
 
+            self.compile_default_definition(rule_path, rule_index, rule_param_count)?;
+
             if rule_param_count.is_none() {
                 let components = self
                     .policy
@@ -790,6 +919,8 @@ impl<'a> Compiler<'a> {
                 while self.rule_num_registers.len() <= rule_index as usize {
                     self.rule_num_registers.push(0);
                 }
+
+                self.compile_default_definition(rule_path, rule_index, None)?;
 
                 // Add the rule to the data tree so it is discoverable.
                 let components = self

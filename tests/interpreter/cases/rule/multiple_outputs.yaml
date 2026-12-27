@@ -221,3 +221,34 @@ cases:
         }
     query: data.test.p
     error: "rules must not produce multiple outputs"
+
+  # ----------------------------------------------------------------------------
+  # v0 query blocks `{ .. } { .. }` are separate definitions sharing the head.
+  # ----------------------------------------------------------------------------
+  - note: query_blocks_complete_rule_conflict
+    data: {}
+    modules:
+      - |
+        package test
+
+        c = x {
+          x := 1
+        } {
+          x := 2
+        }
+    query: data.test.c
+    error: "rule conflicts with rule"
+
+  - note: query_blocks_function_conflict
+    data: {}
+    modules:
+      - |
+        package test
+
+        g(o) = x {
+          x := o
+        } {
+          x := o + 1
+        }
+    query: data.test.g(1)
+    error: "functions must not produce multiple outputs"

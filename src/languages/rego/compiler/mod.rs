@@ -132,6 +132,8 @@ pub struct Compiler<'a> {
     /// or `None` if the value is dynamic or differs across else-branches.
     /// Used to compute `RuleInfo::early_exit_on_first_success`.
     rule_definition_static_values: Vec<Vec<Option<Value>>>,
+    /// Rules whose last definition is their `default`.
+    rule_default_definitions: BTreeSet<u16>,
     rule_types: Vec<RuleType>,
     rule_function_param_count: Vec<Option<usize>>,
     rule_result_registers: Vec<u8>,
@@ -183,6 +185,7 @@ impl<'a> Compiler<'a> {
             rule_definition_destructuring_patterns: Vec::new(),
             rule_definition_else_bodies: Vec::new(),
             rule_definition_static_values: Vec::new(),
+            rule_default_definitions: BTreeSet::new(),
             rule_types: Vec::new(),
             rule_function_param_count: Vec::new(),
             rule_result_registers: Vec::new(),

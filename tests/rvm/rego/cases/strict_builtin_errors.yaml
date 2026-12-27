@@ -1,0 +1,816 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# With strict builtin errors, a builtin or arithmetic error ends the
+# evaluation, as in OPA. Negation, comprehensions, helper rules and functions
+# must not turn it into a failed body.
+
+cases:
+  - note: strict_error_in_negated_helper_rule
+    strict_builtin_errors: true
+    input: {"x": [1]}
+    modules: &negated_helper
+      - |
+        package test
+        import rego.v1
+        helper if abs(input.x) > 1
+        r if not helper
+    query: data.test.r
+    want_error: "`abs` expects numeric argument"
+
+  - note: nonstrict_error_in_negated_helper_rule_is_undefined
+    strict_builtin_errors: false
+    input: {"x": [1]}
+    modules: *negated_helper
+    query: data.test.r
+    want_result: true
+
+  - note: strict_error_under_not
+    strict_builtin_errors: true
+    input: {"x": 1}
+    modules: &direct_forms
+      - |
+        package test
+        import rego.v1
+        negated_call if not count(input.x) > 0
+        assigned if y := count(input.x)
+        negated_division if not input.x / 0 > 1
+        negated_addition if not input.x + 1 > 0
+        comprehension := [c | c := count(input.x)]
+        f(x) := count(x)
+        negated_function if not f(input.x) > 0
+        quantified if every v in [input.x] { count(v) > 0 }
+        deny contains "x" if count(input.x) > 100
+        negated_membership if not "x" in deny
+        r := 1 if abs(input.s) > 0 else := 2
+    query: data.test.negated_call
+    want_error: "`count` requires array/object/set/string argument"
+
+  - note: strict_error_in_assignment
+    strict_builtin_errors: true
+    input: {"x": 1}
+    modules: *direct_forms
+    query: data.test.assigned
+    want_error: "`count` requires array/object/set/string argument"
+
+  - note: strict_division_by_zero_under_not
+    strict_builtin_errors: true
+    input: {"x": 1}
+    modules: *direct_forms
+    query: data.test.negated_division
+    want_error: "Cannot divide"
+
+  - note: strict_arithmetic_type_error_under_not
+    strict_builtin_errors: true
+    input: {"x": "a"}
+    modules: *direct_forms
+    query: data.test.negated_addition
+    want_error: "Cannot add"
+
+  - note: strict_error_in_comprehension
+    strict_builtin_errors: true
+    input: {"x": 1}
+    modules: *direct_forms
+    query: data.test.comprehension
+    want_error: "`count` requires array/object/set/string argument"
+
+  - note: strict_error_in_negated_function
+    strict_builtin_errors: true
+    input: {"x": 1}
+    modules: *direct_forms
+    query: data.test.negated_function
+    want_error: "`count` requires array/object/set/string argument"
+
+  - note: strict_error_in_every
+    strict_builtin_errors: true
+    input: {"x": 1}
+    modules: *direct_forms
+    query: data.test.quantified
+    want_error: "`count` requires array/object/set/string argument"
+
+  - note: strict_error_in_partial_set_under_not
+    strict_builtin_errors: true
+    input: {"x": 1}
+    modules: *direct_forms
+    query: data.test.negated_membership
+    want_error: "`count` requires array/object/set/string argument"
+
+  - note: strict_error_does_not_fall_through_to_else
+    strict_builtin_errors: true
+    input: {"x": [], "s": "a"}
+    modules: *direct_forms
+    query: data.test.r
+    want_error: "`abs` expects numeric argument"
+
+  - note: nonstrict_error_negated_call
+    strict_builtin_errors: false
+    input: {"x": 1, "s": "a"}
+    modules: *direct_forms
+    query: data.test.negated_call
+    want_result: "#undefined"
+
+  - note: nonstrict_error_negated_function
+    strict_builtin_errors: false
+    input: {"x": 1, "s": "a"}
+    modules: *direct_forms
+    query: data.test.negated_function
+    want_result: "#undefined"
+
+  - note: nonstrict_error_negated_membership
+    strict_builtin_errors: false
+    input: {"x": 1, "s": "a"}
+    modules: *direct_forms
+    query: data.test.negated_membership
+    want_result: true
+
+  - note: nonstrict_error_r
+    strict_builtin_errors: false
+    input: {"x": 1, "s": "a"}
+    modules: *direct_forms
+    query: data.test.r
+    want_result: 2
+
+  - note: nonstrict_error_comprehension
+    strict_builtin_errors: false
+    input: {"x": 1, "s": "a"}
+    modules: *direct_forms
+    query: data.test.comprehension
+    want_result: []
+
+  # A complete rule whose definitions all yield one constant stops at the
+  # first iteration that holds, as in OPA, so later iterations never raise.
+  - note: strict_error_after_holding_iteration
+    strict_builtin_errors: true
+    input: {"xs": [1, "a"]}
+    modules: &early_exit_constant_rules
+      - |
+        package test
+        r if {
+          some x in input.xs
+          abs(x) > 0
+        }
+        one := 1 if {
+          some x in input.xs
+          abs(x) > 0
+        }
+        indexed if {
+          x := input.xs[_]
+          abs(x) > 0
+        }
+        nested if {
+          some x in input.xs
+          abs(x) > 0
+          some y in input.xs
+          abs(y) > 0
+        }
+        default with_default := false
+        with_default if {
+          some x in input.xs
+          abs(x) > 0
+        }
+        else_agrees if {
+          some x in input.xs
+          abs(x) > 0
+        } else := true
+        h if {
+          some x in input.xs
+          abs(x) > 0
+        }
+        via_helper if h
+        variable := x if {
+          some x in input.xs
+          abs(x) > 0
+        }
+        compr if {
+          some x in input.xs
+          abs(x) > 0
+          [y | some y in input.xs; abs(y) > 0]
+        }
+        all := [r, one, indexed, nested, with_default, else_agrees, via_helper]
+    query: data.test.all
+    want_result: [true, 1, true, true, true, true, true]
+
+  - note: strict_error_after_holding_iteration_suspendable
+    strict_builtin_errors: true
+    execution_mode: suspendable
+    input: {"xs": [1, "a"]}
+    modules: *early_exit_constant_rules
+    query: data.test.all
+    want_result: [true, 1, true, true, true, true, true]
+
+  # A head value that depends on the iteration gives no early exit.
+  - note: strict_error_after_holding_iteration_variable_value
+    strict_builtin_errors: true
+    input: {"xs": [1, "a"]}
+    modules: *early_exit_constant_rules
+    query: data.test.variable
+    want_error: "`abs` expects numeric argument"
+
+  - note: strict_error_in_comprehension_after_holding_iteration
+    strict_builtin_errors: true
+    input: {"xs": [1, "a"]}
+    modules: *early_exit_constant_rules
+    query: data.test.compr
+    want_error: "`abs` expects numeric argument"
+
+  # Early exit only applies when every definition, else branches included,
+  # yields the same constant. Otherwise all bodies run, as in OPA.
+  - note: strict_error_partial_set_with_constant_key
+    strict_builtin_errors: true
+    input: {"xs": [1, "a"], "s": "x", "ys": ["a", 10]}
+    modules: &early_exit_definitions
+      - |
+        package test
+
+        p contains "k" if {
+          some x in input.xs
+          abs(x) > 0
+        }
+        partial_set_key if p["k"]
+        else_differs if {
+          some x in input.xs
+          abs(x) > 0
+        } else := 5
+        other_def_differs if {
+          some x in input.xs
+          abs(x) > 0
+        }
+        other_def_differs := 2 if false
+        first_def_raises if abs(input.s) > 0
+        first_def_raises if {
+          some x in input.xs
+          abs(x) > 0
+        }
+        second_def_differs := 1 if {
+          some x in input.xs
+          abs(x) > 0
+        }
+        second_def_differs := 2 if abs(input.s) > 0
+        f_variable(v) := v if {
+          some x in v
+          abs(x) > 0
+        }
+        variable_function := f_variable(input.xs)
+        f_else_differs(v) if {
+          some x in v
+          abs(x) > 0
+        } else := 5
+        else_differs_function := f_else_differs(input.xs)
+        f_differs(v) if {
+          some x in v
+          abs(x) > 0
+        }
+        f_differs(_) := 2 if false
+        differs_function := f_differs(input.xs)
+
+        second_def_skipped if {
+          some x in input.xs
+          abs(x) > 0
+        }
+        second_def_skipped if abs(input.s) > 0
+        numbers_agree := 1 if {
+          some x in input.xs
+          abs(x) > 0
+        }
+        numbers_agree := 1.0 if abs(input.s) > 0
+        q.r if {
+          some x in input.xs
+          abs(x) > 0
+        }
+        q.r if abs(input.s) > 0
+        else_agrees := 1 if {
+          some x in input.xs
+          abs(x) > 0
+        } else := 1
+        else_agrees := 1 if abs(input.s) > 0
+        array_value := [1] if {
+          some x in input.xs
+          abs(x) > 0
+        }
+        object_value := {"a": 1} if {
+          some x in input.xs
+          abs(x) > 0
+        }
+        negative_value := -1 if {
+          some x in input.xs
+          abs(x) > 0
+        }
+        f_true(v) if {
+          some x in v
+          abs(x) > 0
+        }
+        f_one(v) := 1 if {
+          some x in v
+          abs(x) > 0
+        }
+        f_one(_) := 1 if abs(input.s) > 0
+        f_parse(xs) := 1 if {
+          some x in xs
+          to_number(x) > 5
+        }
+        agreeing := [
+          second_def_skipped, numbers_agree, q.r, else_agrees, array_value,
+          object_value, negative_value, f_true(input.xs), f_one(input.xs),
+          f_parse({v | some v in input.ys}),
+        ]
+    query: data.test.partial_set_key
+    want_error: "`abs` expects numeric argument"
+
+  - note: strict_error_else_with_other_value
+    strict_builtin_errors: true
+    input: {"xs": [1, "a"], "s": "x", "ys": ["a", 10]}
+    modules: *early_exit_definitions
+    query: data.test.else_differs
+    want_error: "`abs` expects numeric argument"
+
+  - note: strict_error_definition_with_other_value
+    strict_builtin_errors: true
+    input: {"xs": [1, "a"], "s": "x", "ys": ["a", 10]}
+    modules: *early_exit_definitions
+    query: data.test.other_def_differs
+    want_error: "`abs` expects numeric argument"
+
+  - note: strict_error_in_first_definition
+    strict_builtin_errors: true
+    input: {"xs": [1, "a"], "s": "x", "ys": ["a", 10]}
+    modules: *early_exit_definitions
+    query: data.test.first_def_raises
+    want_error: "`abs` expects numeric argument"
+
+  - note: strict_error_in_definition_with_other_value
+    strict_builtin_errors: true
+    input: {"xs": [1, "a"], "s": "x", "ys": ["a", 10]}
+    modules: *early_exit_definitions
+    query: data.test.second_def_differs
+    want_error: "`abs` expects numeric argument"
+
+  - note: strict_error_function_with_variable_value
+    strict_builtin_errors: true
+    input: {"xs": [1, "a"], "s": "x", "ys": ["a", 10]}
+    modules: *early_exit_definitions
+    query: data.test.variable_function
+    want_error: "`abs` expects numeric argument"
+
+  - note: strict_error_function_else_with_other_value
+    strict_builtin_errors: true
+    input: {"xs": [1, "a"], "s": "x", "ys": ["a", 10]}
+    modules: *early_exit_definitions
+    query: data.test.else_differs_function
+    want_error: "`abs` expects numeric argument"
+
+  - note: strict_error_function_definition_with_other_value
+    strict_builtin_errors: true
+    input: {"xs": [1, "a"], "s": "x", "ys": ["a", 10]}
+    modules: *early_exit_definitions
+    query: data.test.differs_function
+    want_error: "`abs` expects numeric argument"
+
+  - note: strict_error_skipped_when_definitions_agree
+    strict_builtin_errors: true
+    input: {"xs": [1, "a"], "s": "x", "ys": ["a", 10]}
+    modules: *early_exit_definitions
+    query: data.test.agreeing
+    want_result: [true, 1, true, 1, [1], {"a": 1}, -1, true, 1, 1]
+
+  # Known divergences: OPA's rule indexing skips a body whose indexed
+  # condition fails, and a ground lookup into a partial set or object only
+  # evaluates that key. Both engines evaluate the bodies and raise.
+  - note: strict_error_rule_indexing_divergence
+    strict_builtin_errors: true
+    input: {"s": "x", "kind": "b"}
+    modules:
+      - |
+        package test
+        r if {
+          abs(input.s) > 0
+          input.kind == "a"
+        }
+    query: data.test.r
+    want_error: "`abs` expects numeric argument"
+
+  - note: strict_error_partial_key_lookup_divergence
+    strict_builtin_errors: true
+    input: {"xs": [1, "a"]}
+    modules:
+      - |
+        package test
+        p contains x if {
+          some x in input.xs
+          abs(x) > 0
+        }
+        q[k] := 1 if {
+          some k in input.xs
+          abs(k) > 0
+        }
+        r if p[1]
+        s if q[1] == 1
+    query: data.test.r
+    want_error: "`abs` expects numeric argument"
+
+  # Without strict builtin errors an arithmetic operand type error makes only
+  # that expression undefined, so later iterations still run.
+  - note: nonstrict_arithmetic_type_error_added
+    strict_builtin_errors: false
+    input: {"xs": ["a", 10], "x": "a", "fs": [5.5, 10]}
+    modules: &nonstrict_arithmetic
+      - |
+        package test
+        import rego.v1
+        added if { some x in input.xs; x + 1 > 5 }
+        multiplied contains x if { some x in input.xs; x * 2 > 5 }
+        subtracted := count([x | some x in input.xs; x - 1 > 5])
+        divided if { some x in [{"k": 1}, 10]; x / 1 > 5 }
+        remainder if { some x in input.xs; x % 3 == 1 }
+        float_remainder if { some x in input.fs; x % 3 == 1 }
+        set_diff if { some x in input.xs; count(x - {1}) == 0 }
+        assigned := [y | some x in input.xs; y := x + 1]
+        helper if input.x + 1 > 0
+        negated if not helper
+        direct := input.x + 1
+    query: data.test.added
+    want_result: true
+
+  - note: nonstrict_arithmetic_type_error_multiplied
+    strict_builtin_errors: false
+    input: {"xs": ["a", 10], "x": "a", "fs": [5.5, 10]}
+    modules: *nonstrict_arithmetic
+    query: data.test.multiplied
+    want_result:
+      set!: [10]
+
+  - note: nonstrict_arithmetic_type_error_subtracted
+    strict_builtin_errors: false
+    input: {"xs": ["a", 10], "x": "a", "fs": [5.5, 10]}
+    modules: *nonstrict_arithmetic
+    query: data.test.subtracted
+    want_result: 1
+
+  - note: nonstrict_arithmetic_type_error_divided
+    strict_builtin_errors: false
+    input: {"xs": ["a", 10], "x": "a", "fs": [5.5, 10]}
+    modules: *nonstrict_arithmetic
+    query: data.test.divided
+    want_result: true
+
+  - note: nonstrict_arithmetic_type_error_remainder
+    strict_builtin_errors: false
+    input: {"xs": ["a", 10], "x": "a", "fs": [5.5, 10]}
+    modules: *nonstrict_arithmetic
+    query: data.test.remainder
+    want_result: true
+
+  - note: nonstrict_arithmetic_type_error_float_remainder
+    strict_builtin_errors: false
+    input: {"xs": ["a", 10], "x": "a", "fs": [5.5, 10]}
+    modules: *nonstrict_arithmetic
+    query: data.test.float_remainder
+    want_result: true
+
+  - note: nonstrict_arithmetic_type_error_set_diff
+    strict_builtin_errors: false
+    input: {"xs": ["a", 10], "x": "a", "fs": [5.5, 10]}
+    modules: *nonstrict_arithmetic
+    query: data.test.set_diff
+    want_result: "#undefined"
+
+  - note: nonstrict_arithmetic_type_error_assigned
+    strict_builtin_errors: false
+    input: {"xs": ["a", 10], "x": "a", "fs": [5.5, 10]}
+    modules: *nonstrict_arithmetic
+    query: data.test.assigned
+    want_result: [11]
+
+  - note: nonstrict_arithmetic_type_error_negated
+    strict_builtin_errors: false
+    input: {"xs": ["a", 10], "x": "a", "fs": [5.5, 10]}
+    modules: *nonstrict_arithmetic
+    query: data.test.negated
+    want_result: true
+
+  - note: nonstrict_arithmetic_type_error_direct
+    strict_builtin_errors: false
+    input: {"xs": ["a", 10], "x": "a", "fs": [5.5, 10]}
+    modules: *nonstrict_arithmetic
+    query: data.test.direct
+    want_result: "#undefined"
+
+  # A null operand must not end the body before the element that holds, or
+  # the negation would succeed.
+  - note: nonstrict_arithmetic_error_before_holding_element_under_not
+    strict_builtin_errors: false
+    input: {"xs": [null, 10], "ys": [0, 5], "zs": [0, 3]}
+    modules: &nonstrict_arithmetic_iteration
+      - |
+        package test
+        import rego.v1
+        hit if {
+          some x in input.xs
+          x / 2 > 2
+        }
+        r if not hit
+        divided := [y | some y in input.ys; 10 / y > 1]
+        remainder := [z | some z in input.zs; 10 % z == 1]
+    query: data.test.r
+    want_result: "#undefined"
+
+  - note: nonstrict_division_by_zero_in_comprehension
+    strict_builtin_errors: false
+    input: {"xs": [null, 10], "ys": [0, 5], "zs": [0, 3]}
+    modules: *nonstrict_arithmetic_iteration
+    query: data.test.divided
+    want_result: [5]
+
+  - note: nonstrict_modulo_by_zero_in_comprehension
+    strict_builtin_errors: false
+    input: {"xs": [null, 10], "ys": [0, 5], "zs": [0, 3]}
+    modules: *nonstrict_arithmetic_iteration
+    query: data.test.remainder
+    want_result: [3]
+
+  - note: strict_arithmetic_error_before_holding_element_under_not
+    strict_builtin_errors: true
+    input: {"xs": [null, 10], "ys": [0, 5], "zs": [0, 3]}
+    modules: *nonstrict_arithmetic_iteration
+    query: data.test.r
+    want_error: "Cannot divide"
+
+  - note: strict_arithmetic_type_error_in_iteration
+    strict_builtin_errors: true
+    input: {"xs": ["a", 10]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        r if { some x in input.xs; x * 2 > 5 }
+    query: data.test.r
+    want_error: "Cannot multiply"
+
+  - note: strict_modulo_on_float_in_iteration
+    strict_builtin_errors: true
+    input: {"xs": [5.5, 10]}
+    modules:
+      - |
+        package test
+        import rego.v1
+        r if { some x in input.xs; x % 3 == 1 }
+    query: data.test.r
+    want_error: "modulo on floating-point number"
+
+  - note: strict_builtin_error_in_function_argument
+    strict_builtin_errors: true
+    input: {"vaults": [1, {"e": 2}]}
+    modules: &builtin_error_in_function_argument
+      - |
+        package test
+        import rego.v1
+        g(c) := 5 if c == 1
+        g(c) := c
+        r if {
+          some vault in input.vaults
+          g(object.get(vault, "e", vault))
+        }
+    query: data.test.r
+    want_error: "`object.get` expects object argument"
+
+  - note: nonstrict_builtin_error_in_function_argument
+    strict_builtin_errors: false
+    input: {"vaults": [1, {"e": 2}]}
+    modules: *builtin_error_in_function_argument
+    query: data.test.r
+    want_result: true
+
+  - note: nonstrict_builtin_error_in_function_argument_only
+    strict_builtin_errors: false
+    input: {"vaults": [1]}
+    modules: *builtin_error_in_function_argument
+    query: data.test.r
+    want_result: "#undefined"
+
+  - note: function_conflict_after_builtin_argument
+    input: {"vaults": [{"e": 1}]}
+    modules: *builtin_error_in_function_argument
+    query: data.test.r
+    want_error: "conflicting values"
+
+  - note: strict_error_in_every_domain
+    strict_builtin_errors: true
+    input: {"x": "s"}
+    modules: &sort_error_forms
+      - |
+        package test
+        import rego.v1
+        every_domain if {
+          input.x == "s"
+          every v in sort(input.x) { v > 1 }
+        }
+        negated if not sort(input.x)
+        default defaulted := true
+        defaulted := false if sort(input.x)
+    query: data.test.every_domain
+    want_error: "`sort` requires array/set argument"
+
+  - note: strict_error_in_negated_sort
+    strict_builtin_errors: true
+    input: {"x": "s"}
+    modules: *sort_error_forms
+    query: data.test.negated
+    want_error: "`sort` requires array/set argument"
+
+  - note: strict_error_behind_default
+    strict_builtin_errors: true
+    input: {"x": "s"}
+    modules: *sort_error_forms
+    query: data.test.defaulted
+    want_error: "`sort` requires array/set argument"
+
+  - note: nonstrict_error_in_every_domain
+    strict_builtin_errors: false
+    input: {"x": "s"}
+    modules: *sort_error_forms
+    query: data.test.every_domain
+    want_result: "#undefined"
+
+  - note: nonstrict_error_in_negated_sort
+    strict_builtin_errors: false
+    input: {"x": "s"}
+    modules: *sort_error_forms
+    query: data.test.negated
+    want_result: true
+
+  - note: nonstrict_error_behind_default
+    strict_builtin_errors: false
+    input: {"x": "s"}
+    modules: *sort_error_forms
+    query: data.test.defaulted
+    want_result: true
+
+  # Rego v0 `p.k = v { ... }` is a partial object rule, so every iteration runs.
+  - note: strict_error_v0_two_term_ref_head
+    rego_v0: true
+    strict_builtin_errors: true
+    input: {"xs": [1, "a"]}
+    modules: &v0_two_term_ref_head
+      - |
+        package test
+        p.k = 1 { x := input.xs[_]; abs(x) > 0 }
+        q.k := 1 { x := input.xs[_]; abs(x) > 0 }
+        q.k := 1 { true }
+        s.a.k = 1 { x := input.xs[_]; abs(x) > 0 }
+        rp := p
+        rq := q.k
+        rs := s
+        all := [rp, rq, rs]
+    query: data.test.rp
+    want_error: "`abs` expects numeric argument"
+
+  - note: strict_error_v0_two_term_ref_head_assign
+    rego_v0: true
+    strict_builtin_errors: true
+    input: {"xs": [1, "a"]}
+    modules: *v0_two_term_ref_head
+    query: data.test.rq
+    want_error: "`abs` expects numeric argument"
+
+  - note: strict_error_v0_three_term_ref_head
+    rego_v0: true
+    strict_builtin_errors: true
+    input: {"xs": [1, "a"]}
+    modules: *v0_two_term_ref_head
+    query: data.test.rs
+    want_result: {"a": {"k": 1}}
+
+  - note: strict_error_v0_two_term_ref_head_non_strict
+    rego_v0: true
+    strict_builtin_errors: false
+    input: {"xs": [1, "a"]}
+    modules: *v0_two_term_ref_head
+    query: data.test.all
+    want_result: [{"k": 1}, 1, {"a": {"k": 1}}]
+
+  # Set union and intersection with a non-set operand are undefined without
+  # strict builtin errors, like the other operators.
+  - note: nonstrict_set_operator_type_error
+    strict_builtin_errors: false
+    input: {"x": 1, "a": [1]}
+    modules: &set_operator_type_error
+      - |
+        package test
+        import rego.v1
+        xs := [{2}, 1, {3}, "a"]
+        unions := [y | some x in xs; y := x | {1}]
+        intersections := [y | some x in xs; y := {1, 2} & x]
+        negated_union if not input.x | {1}
+        negated_intersection if not {1} & input.a
+        all := [unions, intersections, negated_union, negated_intersection]
+    query: data.test.all
+    want_result:
+      - [{"set!": [1, 2]}, {"set!": [1, 3]}]
+      - [{"set!": [2]}, {"set!": []}]
+      - true
+      - true
+
+  - note: strict_set_operator_type_error
+    strict_builtin_errors: true
+    input: {"x": 1, "a": [1]}
+    modules: *set_operator_type_error
+    query: data.test.unions
+    want_error: "expects set argument"
+
+  # Unary minus on a reference or call is `0 - x`, like OPA's minus.
+  - note: unary_minus_reference_and_call
+    data: {}
+    input: {"x": 5, "y": 5.5, "xs": [5]}
+    modules: &unary_minus
+      - |
+        package test
+        f(x) := -x
+        vals := [-input.x, -input.y, -input.xs[0], -count([1, 2]), 1 - -input.x, f(3), - input.x]
+        missing := -input.missing
+        typed := -input.s
+        mixed := [y | some x in input.m; y := -x]
+    query: data.test.vals
+    want_result: [-5, -5.5, -5, -2, 6, -3, -5]
+
+  - note: unary_minus_undefined_operand
+    data: {}
+    input: {"x": 5}
+    modules: *unary_minus
+    query: data.test.missing
+    want_result: "#undefined"
+
+  - note: unary_minus_binds_before_infix
+    input: {"x": 5, "xs": [2, 3]}
+    modules:
+      - |
+        package test
+        result := [add, -input.x < 0, -input.x in [-5], -2 + 3, -count(input.xs) + 1, [-x | some x in input.xs]]
+        add := -x + 2 * 3 if { x := input.x }
+    query: data.test.result
+    want_result: [1, true, true, 1, -1, [-2, -3]]
+
+  - note: unary_minus_non_number_not_strict
+    data: {}
+    strict_builtin_errors: false
+    input: {"s": "a", "m": [1, "a", 3]}
+    modules: *unary_minus
+    query: data.test.mixed
+    want_result: [-1, -3]
+
+  - note: unary_minus_non_number_not_strict_undefined
+    data: {}
+    strict_builtin_errors: false
+    input: {"s": [1]}
+    modules: *unary_minus
+    query: data.test.typed
+    want_result: "#undefined"
+
+  - note: unary_minus_non_number_strict
+    data: {}
+    strict_builtin_errors: true
+    input: {"m": [1, "a", 3]}
+    modules: *unary_minus
+    query: data.test.mixed
+    want_error: "Cannot subtract"
+
+  # Early exit from inside nested loops in suspendable mode.
+  - note: strict_error_after_holding_nested_iteration_suspendable
+    strict_builtin_errors: true
+    execution_mode: suspendable
+    input: {"xs": [1, "a"], "o": {"a": [1, "b"], "b": ["c"]}}
+    modules: &early_exit_nested_loops
+      - |
+        package test
+        deep if {
+          some x in input.xs
+          abs(x) > 0
+          some k, vs in input.o
+          some v in vs
+          abs(v) > 0
+          some y in input.xs
+          abs(y) > 0
+        }
+        f(xs) if {
+          some x in xs
+          abs(x) > 0
+          some y in xs
+          abs(y) > 0
+        }
+        all := [deep, f(input.xs)]
+    query: data.test.all
+    want_result: [true, true]
+
+  - note: strict_error_after_holding_nested_iteration_suspendable_rule
+    strict_builtin_errors: true
+    execution_mode: suspendable
+    input: {"xs": [1, "a"], "o": {"a": [1, "b"], "b": ["c"]}}
+    modules: *early_exit_nested_loops
+    query: data.test.deep
+    want_result: true
+
+  - note: strict_error_after_holding_iteration_suspendable_nested
+    strict_builtin_errors: true
+    execution_mode: suspendable
+    input: {"xs": [1, "a"]}
+    modules: *early_exit_constant_rules
+    query: data.test.nested
+    want_result: true

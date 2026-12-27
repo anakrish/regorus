@@ -1,0 +1,74 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Expected values were checked against OPA.
+cases:
+  - note: non-JSON document is an error in strict mode
+    input: {"n": 123}
+    modules:
+      - |
+        package test
+        result := json.match_schema(input.n, {})
+    query: data.test.result
+    error: "json.match_schema: wrong type, expected string or object"
+
+  - note: invalid JSON string is an error in strict mode
+    modules:
+      - |
+        package test
+        result := json.match_schema("{", {})
+    query: data.test.result
+    error: "json.match_schema: invalid JSON string"
+
+  - note: invalid schema is an error in strict mode
+    modules:
+      - |
+        package test
+        result := json.match_schema({}, {"type": 5})
+    query: data.test.result
+    error: "json.match_schema:"
+
+  - note: schema root must be an object or boolean in strict mode
+    input: {"arr": [1]}
+    modules:
+      - |
+        package test
+        result := json.match_schema({}, input.arr)
+    query: data.test.result
+    error: "json.match_schema: schema is invalid"
+
+  - note: errors are undefined in non-strict mode
+    input: {"n": 123}
+    modules:
+      - |
+        package test
+        document := json.match_schema(input.n, {})
+        invalid_json := json.match_schema("{", {})
+        schema := json.match_schema({}, {"type": 5})
+        valid := json.match_schema("{}", "{}")
+    query: data.test
+    strict: false
+    want_result:
+      valid: [true, []]
+
+  - note: uniqueItems compares numbers by value
+    modules:
+      - |
+        package test
+        import rego.v1
+        s := {"type": "array", "uniqueItems": true}
+        unique(doc) := [r[0], [e.desc | some e in r[1]]] if r := json.match_schema(doc, s)
+        result := {
+          "int_float": unique("[1, 1.0]"),
+          "exponent": unique("[10, 1e1]"),
+          "nested": unique("[{\"a\": [1]}, {\"a\": [1.0]}]"),
+          "key_order": unique("[{\"a\": 1, \"b\": 2}, {\"b\": 2, \"a\": 1}]"),
+          "distinct": unique("[1, 1.5, \"1\", true, null, [1], {\"1\": 1}]"),
+        }
+    query: data.test.result
+    want_result:
+      int_float: [false, ["array items[0,1] must be unique"]]
+      exponent: [false, ["array items[0,1] must be unique"]]
+      nested: [false, ["array items[0,1] must be unique"]]
+      key_order: [false, ["array items[0,1] must be unique"]]
+      distinct: [true, []]

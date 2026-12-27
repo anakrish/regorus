@@ -744,7 +744,7 @@ cases:
         import rego.v1
         allow if { not echo(input.missing) }
     query: data.demo.allow
-    want_result: true
+    want_result: "#undefined"
 
   - note: registered_builtin_undefined_argument_with_output_parameter
     data: {}
@@ -779,9 +779,9 @@ cases:
           not echo(input.missing, expected)
         }
     query: data.demo.allow
-    want_result: true
+    want_result: "#undefined"
 
-  - note: registered_builtin_undefined_argument_in_wildcard_negation
+  - note: registered_builtin_wildcard_output_in_negation_is_unsafe
     data: {}
     input: {}
     skip_interpreter: true
@@ -795,7 +795,7 @@ cases:
         import rego.v1
         allow if { not echo(input.missing, _) }
     query: data.demo.allow
-    want_result: true
+    want_error: "var `_` is unsafe"
 
   - note: registered_builtin_undefined_argument_in_structured_output_negation
     data: {}
@@ -811,7 +811,7 @@ cases:
         import rego.v1
         allow if { not echo(input.missing, ["expected"]) }
     query: data.demo.allow
-    want_result: true
+    want_result: "#undefined"
 
   - note: registered_builtin_multi_input_reentry_conserves_responses_run_to_completion
     data: {}

@@ -61,10 +61,6 @@ pub struct ScopeContext {
 
     /// Shared set of module-level globals available in this scope
     pub module_globals: Option<crate::Rc<BTreeSet<String>>>,
-
-    /// Key and value variables of enclosing `every` quantifiers. A `some .. in`
-    /// in a nested scope may redeclare them, as in OPA.
-    pub quantifier_vars: BTreeSet<String>,
 }
 
 impl ScopeContext {
@@ -80,7 +76,6 @@ impl ScopeContext {
             key_expr: None,
             value_expr: None,
             module_globals: None,
-            quantifier_vars: BTreeSet::new(),
         }
     }
 
@@ -97,7 +92,6 @@ impl ScopeContext {
             key_expr: None,
             value_expr: None,
             module_globals: None,
-            quantifier_vars: BTreeSet::new(),
         }
     }
 
@@ -118,7 +112,6 @@ impl ScopeContext {
             key_expr,
             value_expr,
             module_globals: None,
-            quantifier_vars: BTreeSet::new(),
         }
     }
 
@@ -139,7 +132,6 @@ impl ScopeContext {
             key_expr,
             value_expr,
             module_globals: self.module_globals.clone(),
-            quantifier_vars: self.quantifier_vars.clone(),
         }
     }
 
@@ -175,16 +167,16 @@ impl ScopeContext {
             return true;
         }
 
+        if self.is_unbound(var_name) {
+            return true;
+        }
+
         if self
             .module_globals
             .as_ref()
             .is_some_and(|globals| globals.contains(var_name))
         {
             return false;
-        }
-
-        if self.is_unbound(var_name) {
-            return true;
         }
 
         if self.has_scheduler_scope {

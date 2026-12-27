@@ -32,9 +32,9 @@ schema := {0: input, 1: true}
 default allow_verify := false
 allow_verify if { not json.verify_schema(schema)[0] }
 default allow_match_schema := false
-allow_match_schema if { not json.match_schema(1, schema)[0] }
+allow_match_schema if { not json.match_schema("1", schema)[0] }
 default allow_match_document := false
-allow_match_document if { not json.match_schema(schema, true)[0] }
+allow_match_document if { not json.match_schema(schema, "true")[0] }
 "#;
     let large_input = Value::from("x".repeat(4 * 1024 * 1024));
     let small_input = Value::from("small");

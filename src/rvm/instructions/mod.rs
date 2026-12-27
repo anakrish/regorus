@@ -417,6 +417,14 @@ pub enum Instruction {
         /// Register that accumulates the result.
         result: u8,
     },
+
+    /// Store a complete rule or function result: copy `src` into `dest`
+    /// unless `src` is undefined. A different value already in `dest` is a
+    /// conflict error.
+    RuleYield {
+        dest: u8,
+        src: u8,
+    },
 }
 
 impl Instruction {

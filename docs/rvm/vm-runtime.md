@@ -54,7 +54,9 @@ fields to responsibilities.
   FIFO order when `HostAwait` executes in run-to-completion mode. A registered
   call with an undefined input skips `HostAwait` and leaves the queue untouched.
 - `set_strict_builtin_errors`: toggles builtin failure semantics between
-  `VmError::ArithmeticError` and returning `Value::Undefined`.
+  `VmError::ArithmeticError` and returning `Value::Undefined`. In strict mode
+  builtin and arithmetic type errors end evaluation, like conflicts; `not`,
+  `default`, `else`, comprehensions and helper rules do not absorb them.
 - Accessors (`get_pc`, `get_registers`, `get_loop_stack`, etc.) aid debugging
   and visualisation tooling.
 - `get_host_await_argument`: when the VM is suspended on a `HostAwait`, returns
@@ -124,7 +126,7 @@ a hard interruption guarantee: builtins and other internal VM comparisons
 are not wired to these checks, and interpreter comparisons do not gain timer
 checks here.
 
-Strict comparison and shared builtin argument diagnostics report structural
+Shared builtin argument diagnostics report structural
 summaries such as `Array(len=1)` or `String(bytes=4096)`, without rendering the
 contents. Public Value Debug and successful JSON output are unchanged.
 Display, `to_json_str`, `to_json_str_compact`, `QueryResults::to_json_str`, and
@@ -352,8 +354,9 @@ the caller's PC when needed, and decides whether to continue or exit.
 - `iteration_state` for nested loops bound to the comprehension.
 
 `ComprehensionYield` writes to the builder, respecting set uniqueness and object
-key/value pairing. `ComprehensionEnd` publishes the result to `result_reg` and
-pops the context.
+key/value pairing. Yielding a different value for an existing object key fails
+with "object keys must be unique". `ComprehensionEnd` publishes the result to
+`result_reg` and pops the context.
 
 ---
 
@@ -372,6 +375,10 @@ pops the context.
 - `execute_rule_init` writes the rule result register to `Value::Undefined`
   (or initialises sets/objects) before running the bodies and records the
   result register in the active `CallRuleContext`.
+- Complete rules and functions must produce one value. `RuleYield` checks
+  values within a body, and the callers compare each definition's value with
+  the earlier ones; a difference raises `VmError::RuleConflict` or
+  `VmError::FunctionConflict` instead of leaving the rule undefined.
 - `execute_rule_return` lets the scheduler finalise the frame and propagate the
   cached value to the caller.
 - `functions.rs::execute_function_call` prepares argument registers and delegates

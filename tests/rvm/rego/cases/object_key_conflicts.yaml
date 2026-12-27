@@ -1,0 +1,178 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# An object comprehension or partial object rule that produces the same key
+# with different values is a conflict error (OPA: "object keys must be
+# unique"), not last-write-wins. Equal values for the same key are fine.
+cases:
+  - note: object_comprehension_conflicting_values
+    data: {}
+    input: {}
+    modules: &comprehension_conflict
+      - |
+        package test
+        r := {k: v | some v in [1, 2]; k := "a"}
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: object_comprehension_conflicting_values_suspendable
+    execution_mode: suspendable
+    data: {}
+    input: {}
+    modules: *comprehension_conflict
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: object_comprehension_conflict_not_strict
+    strict_builtin_errors: false
+    data: {}
+    input: {}
+    modules: *comprehension_conflict
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: object_comprehension_same_key_same_value
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r := {k: 1 | some _ in [1, 2]; k := "a"}
+    query: data.test.r
+    want_result: {"a": 1}
+
+  - note: object_comprehension_distinct_keys
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r := {k: v | some k in ["a", "b"]; v := k}
+    query: data.test.r
+    want_result: {"a": "a", "b": "b"}
+
+  - note: object_comprehension_conflict_from_input
+    data: {}
+    input: {"xs": [{"k": "a", "v": 1}, {"k": "b", "v": 2}, {"k": "a", "v": 3}]}
+    modules:
+      - |
+        package test
+        r := {x.k: x.v | some x in input.xs}
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: object_comprehension_conflict_under_negation
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r if not {k: v | some v in [1, 2]; k := "a"}
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: object_comprehension_conflict_not_caught_by_else
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r := x if {
+          x := {k: v | some v in [1, 2]; k := "a"}
+        } else := 5
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: object_comprehension_conflict_nested_in_array_comprehension
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r := [o | o := {k: v | some v in [1, 2]; k := "a"}]
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: object_comprehension_conflict_in_function
+    data: {}
+    input: {}
+    modules: &function_conflict
+      - |
+        package test
+        f(xs) := {k: v | some v in xs; k := "a"}
+        ok := f([1, 1])
+        r := [y | some xs in [[1], [1, 2]]; y := f(xs)]
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: object_comprehension_conflict_in_function_suspendable
+    execution_mode: suspendable
+    data: {}
+    input: {}
+    modules: *function_conflict
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: object_comprehension_in_function_same_value
+    data: {}
+    input: {}
+    modules: *function_conflict
+    query: data.test.ok
+    want_result: {"a": 1}
+
+  - note: partial_object_conflict_within_one_body
+    data: {}
+    input: {}
+    modules: &partial_object_conflict
+      - |
+        package test
+        r[k] := v if {
+          some v in [1, 2]
+          k := "a"
+        }
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: partial_object_conflict_within_one_body_suspendable
+    execution_mode: suspendable
+    data: {}
+    input: {}
+    modules: *partial_object_conflict
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: partial_object_conflict_across_definitions
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r[k] := 1 if k := "a"
+        r[k] := 2 if k := "a"
+    query: data.test.r
+    want_error: "object keys must be unique"
+
+  - note: partial_object_same_value_across_definitions
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        r[k] := 1 if k := "a"
+        r[k] := 1 if k := "a"
+    query: data.test.r
+    want_result: {"a": 1}
+
+  # Divergence: OPA evaluates only the `p.b` lookup, so it never sees the
+  # conflict on "a" and r is true. Regorus builds all of `p` and raises,
+  # which fails closed.
+  - note: partial_object_conflict_on_other_key_lookup
+    data: {}
+    input: {}
+    modules:
+      - |
+        package test
+        p[k] := v if { some v in [1, 2]; k := "a" }
+        r if { not p.b }
+    query: data.test.r
+    want_error: "object keys must be unique"

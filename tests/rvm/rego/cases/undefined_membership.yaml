@@ -71,10 +71,12 @@ cases:
     modules: &skipped_key
       - |
         package membership
+        skipped_data if { (data.bad + 1), input.missing in [] }
+        skipped_input if { (input.bad + 1), 1 in data.missing }
         result if {
-          not (data.bad + 1), input.missing in []
+          not skipped_data
           data.marker == "data_loaded"
-          not (input.bad + 1), 1 in data.missing
+          not skipped_input
           input.marker == "input_loaded"
         }
     data: &skipped_key_data {bad: invalid, marker: data_loaded}
@@ -90,8 +92,8 @@ cases:
     query: data.membership.result
     want_result: true
 
-  # Preserve Regorus negation semantics rather than OPA's operand hoisting.
-  - note: undefined_membership_negation_OPA_INCOMPATIBLE_rtc
+  # Negation evaluates membership operands first, as in OPA.
+  - note: undefined_membership_negation_rtc
     modules: &negation
       - |
         package membership
@@ -104,13 +106,13 @@ cases:
         }
     query: data.membership.result
     want_result: &negation_result
-      keyed_value: [true]
-      keyed_key: [true]
-      keyed_collection: [true]
-      unkeyed_value: [true]
-      unkeyed_collection: [true]
+      keyed_value: []
+      keyed_key: []
+      keyed_collection: []
+      unkeyed_value: []
+      unkeyed_collection: []
 
-  - note: undefined_membership_negation_OPA_INCOMPATIBLE_suspendable
+  - note: undefined_membership_negation_suspendable
     execution_mode: suspendable
     modules: *negation
     query: data.membership.result

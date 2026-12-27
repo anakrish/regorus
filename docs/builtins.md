@@ -91,6 +91,29 @@ native `Value`s or using their iterative comparison and output methods.
   | [object.union](https://www.openpolicyagent.org/docs/latest/policy-reference/#builtin-object-objectunion)             | _            |
   | [object.union_n](https://www.openpolicyagent.org/docs/latest/policy-reference/#builtin-object-objectunion_n)         | _            |
 
+  `json.match_schema` and `json.verify_schema` follow OPA's argument handling
+  and result shapes:
+  - Documents and schemas may be strings (parsed as JSON), objects or arrays.
+    Other values, invalid JSON and invalid schemas make `json.match_schema`
+    undefined, or an error with strict builtin errors.
+  - `json.match_schema` returns `[true, []]` or `[false, errors]`, where each
+    error is an object with `error`, `type`, `field` and `desc`.
+  - `json.verify_schema` returns `[true, null]` or `[false, message]`. A schema
+    whose root is not an object or boolean is reported as
+    `jsonschema: schema is invalid`.
+  - Schemas without `$schema` are checked as draft 7, so 2020-12 keywords such
+    as `unevaluatedProperties`, `prefixItems` and `dependentRequired` are
+    ignored, as in OPA. Formats are always asserted.
+
+  Known differences from OPA: the `desc` text matches for common keywords, but
+  the error order, combinator (`anyOf`, `oneOf`, `allOf`, `if`) sub-errors and
+  schema-compilation messages may differ. Schemas that declare draft 2019-09 or
+  2020-12 in `$schema` are checked with those drafts, while OPA ignores their
+  newer keywords. `uniqueItems` treats `0` and `-0` as equal, and compares
+  integers beyond 2^53 exactly, whereas OPA compares them as 64-bit floats:
+  `[0, -0]` fails here but passes in OPA, and
+  `[9007199254740993, 9007199254740992]` passes here but fails in OPA.
+
 - [Strings](https://www.openpolicyagent.org/docs/latest/policy-reference/#strings)
   | Builtin                                                                                                                           | Feature |
   |-----------------------------------------------------------------------------------------------------------------------------------|---------|
@@ -138,6 +161,8 @@ native `Value`s or using their iterative comparison and output methods.
   | [regex.replace](https://www.openpolicyagent.org/docs/latest/policy-reference/#builtin-regex-regexreplace)                                       | `regex` |
   | [regex.split](https://www.openpolicyagent.org/docs/latest/policy-reference/#builtin-regex-regexsplit)                                           | `regex` |
   | [regex.template_match](https://www.openpolicyagent.org/docs/latest/policy-reference/#builtin-regex-regextemplate_match)                         | `regex` |
+
+  As in Go, `\d`, `\w`, `\s` (and their negations) and `\b`/`\B` are ASCII-only.
 
 - [Glob](https://www.openpolicyagent.org/docs/latest/policy-reference/#regex)
   | Builtin                                                                                                      | Feature |

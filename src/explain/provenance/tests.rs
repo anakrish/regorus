@@ -1681,29 +1681,31 @@ fn operation_candidates_do_not_stop_before_an_operator() {
 
 #[test]
 fn operation_iteration_text_keeps_contains_calls() -> anyhow::Result<()> {
-    for expression in ["contains(input.a)|input.b", "contains (input.a)|input.b"] {
-        let provenance = provenance(
-            &alloc::format!("package test\nimport rego.v1\ncontains(x) := {{x}}\nallow if {{\n  some x in {expression}\n}}\n"),
-            &["data.test.allow"],
-        )?;
-        let loops: Vec<_> = provenance
-            .sites()
-            .iter()
-            .filter(|site| site.kind == ConditionKind::Iteration)
-            .map(|site| (site.text.as_str(), at(site)))
-            .collect();
-        assert_eq!(
-            loops,
-            vec![(expression, Some(("p.rego", 5, 13)))],
-            "{expression}"
-        );
-    }
+    let expression = "contains(input.a)|input.b";
+    let provenance = provenance(
+        &alloc::format!("package test\nimport rego.v1\ncontains(x) := {{x}}\nallow if {{\n  some x in {expression}\n}}\n"),
+        &["data.test.allow"],
+    )?;
+    let loops: Vec<_> = provenance
+        .sites()
+        .iter()
+        .filter(|site| site.kind == ConditionKind::Iteration)
+        .map(|site| (site.text.as_str(), at(site)))
+        .collect();
+    assert_eq!(
+        loops,
+        vec![(expression, Some(("p.rego", 5, 13)))],
+        "{expression}"
+    );
     Ok(())
 }
 
 #[test]
 fn operation_iteration_text_keeps_indirect_and_multiline_calls() -> anyhow::Result<()> {
-    for expression in ["input.a|f\n(input.b)", "input.a|data.test[\"f\"] (input.b)"] {
+    for expression in [
+        "input.a|f(\n  input.b)",
+        "input.a|data.test[\"f\"](input.b)",
+    ] {
         let provenance = provenance(
             &alloc::format!("package test\nimport rego.v1\nf(x) := {{x}}\nallow if {{\n  some x in {expression}\n}}\n"),
             &["data.test.allow"],
@@ -1782,9 +1784,9 @@ fn operation_text_does_not_end_before_a_binary_operator() -> anyhow::Result<()> 
 }
 
 #[test]
-fn empty_sets_objects_and_spaced_calls() -> anyhow::Result<()> {
+fn empty_sets_objects_and_calls() -> anyhow::Result<()> {
     let provenance = allow(
-        "  input.s == set()\n  some {\"a\": 1, \"b\": x} in input.items\n  some y in sort (input.ys)\n  y == x\n",
+        "  input.s == set()\n  some {\"a\": 1, \"b\": x} in input.items\n  some y in sort(input.ys)\n  y == x\n",
     )?;
     let sites: Vec<_> = provenance
         .sites()
@@ -1799,7 +1801,7 @@ fn empty_sets_objects_and_spaced_calls() -> anyhow::Result<()> {
             ("input.items", Some(("p.rego", 6, 28))),
             // The check of the `"a": 1` field of the pattern.
             pattern,
-            ("sort (input.ys)", Some(("p.rego", 7, 13))),
+            ("sort(input.ys)", Some(("p.rego", 7, 13))),
             ("y == x", Some(("p.rego", 8, 3))),
         ]
     );
@@ -1807,11 +1809,11 @@ fn empty_sets_objects_and_spaced_calls() -> anyhow::Result<()> {
 }
 
 #[test]
-fn spaced_calls_beside_operations_and_statements() -> anyhow::Result<()> {
-    // `some x in input.a | sort` and `(input.ys);true` have the length of
-    // the collection too.
+fn calls_beside_operations_and_statements() -> anyhow::Result<()> {
+    // `some x in input.a | object.keys` and `(input.ys);y>0` have the length
+    // of the collection too.
     let provenance =
-        allow("  some x in input.a | sort (input.a)\n  some y in sort (input.ys);true\n")?;
+        allow("  some x in input.a | object.keys(input.aa)\n  some y in sort(input.ys);y>0\n")?;
     let loops: Vec<_> = provenance
         .sites()
         .iter()
@@ -1821,8 +1823,8 @@ fn spaced_calls_beside_operations_and_statements() -> anyhow::Result<()> {
     assert_eq!(
         loops,
         vec![
-            ("input.a | sort (input.a)", Some(("p.rego", 5, 13))),
-            ("sort (input.ys)", Some(("p.rego", 6, 13))),
+            ("input.a | object.keys(input.aa)", Some(("p.rego", 5, 13))),
+            ("sort(input.ys)", Some(("p.rego", 6, 13))),
         ]
     );
     Ok(())

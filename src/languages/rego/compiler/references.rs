@@ -14,14 +14,14 @@ use crate::rvm::instructions::{
     ChainedIndexParams, LiteralOrRegister, VirtualDataDocumentLookupParams,
 };
 use crate::rvm::Instruction;
-use crate::utils::{append_path_component, format_string_path};
+use crate::utils::{append_path_component, format_string_path, get_rule_path_components};
 use crate::Value;
 use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::ast::{Expr, ExprRef};
+use crate::ast::{Expr, ExprRef, Rule, RuleHead};
 
 /// Component of a reference chain - either a literal field or a dynamic expression
 #[derive(Debug, Clone)]
@@ -199,6 +199,7 @@ impl<'a> Compiler<'a> {
             .inner
             .rules
             .keys()
+            .filter(|rule_path| self.policy.inner.rule_paths.contains(*rule_path))
             .chain(self.policy.inner.default_rules.keys())
             .filter(|rule_path| self.matches_path_pattern(rule_path, &path_pattern))
             .cloned()
@@ -287,11 +288,8 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        // Rule matches if either:
-        // 1. It's at least as long as the pattern, OR
-        // 2. It matches all available components and the remaining pattern parts are wildcards
-        rule_parts.len() >= pattern.len()
-            || (match_length > 0 && pattern[match_length..].iter().all(Option::is_none))
+        // Match when one path is a prefix of the other.
+        match_length > 0
     }
 
     /// Compile local variable access chain
@@ -351,10 +349,41 @@ impl<'a> Compiler<'a> {
             }
         }
 
+        // A prefix of ref-head rules (`a` for `a.b := 1`) is a virtual document.
+        if let Some(mut components) = self.ref_head_rule_prefix(root) {
+            components.push(AccessComponent::Field(root.to_string()));
+            components.extend(chain.components.iter().cloned());
+            let combined = ReferenceChain {
+                root: ReferenceRoot::Variable("data".to_string()),
+                components,
+            };
+            return self.compile_data_chain(&combined, span);
+        }
+
         // No rule found; fall back to module-level imports.
         let import_key =
             append_path_component(&self.current_package, root).map_err(CompilerError::from)?;
         if let Some(import_expr) = self.policy.inner.imports.get(&import_key) {
+            // `lib.p` from `import data.lib` calls only rule `p`.
+            if !chain.components.is_empty() {
+                if let Ok(imported) = parse_reference_chain(import_expr) {
+                    if let ReferenceRoot::Variable(ref import_root) = imported.root {
+                        if import_root == "data" || import_root == "input" {
+                            let mut components = imported.components.clone();
+                            components.extend(chain.components.iter().cloned());
+                            let combined = ReferenceChain {
+                                root: imported.root.clone(),
+                                components,
+                            };
+                            return if import_root == "data" {
+                                self.compile_data_chain(&combined, span)
+                            } else {
+                                self.compile_input_chain(&combined, span)
+                            };
+                        }
+                    }
+                }
+            }
             let import_reg =
                 self.compile_rego_expr_with_span(import_expr, import_expr.span(), false)?;
             if chain.components.is_empty() {
@@ -368,6 +397,51 @@ impl<'a> Compiler<'a> {
             name: root.to_string(),
         }
         .at(span))
+    }
+
+    /// Package components of the current module when a rule of that package has a
+    /// ref head below `root`.
+    fn ref_head_rule_prefix(&self, root: &str) -> Option<Vec<AccessComponent>> {
+        let modules = self.policy.get_modules();
+        let package = get_rule_path_components(
+            &modules
+                .get(self.current_module_index as usize)?
+                .package
+                .refr,
+        )
+        .ok()?;
+        let same_package = |refr: &ExprRef| {
+            get_rule_path_components(refr).is_ok_and(|parts| {
+                parts.len() == package.len()
+                    && parts
+                        .iter()
+                        .zip(&package)
+                        .all(|(a, b)| a.value() == b.value())
+            })
+        };
+        let is_prefix = modules
+            .iter()
+            .filter(|module| same_package(&module.package.refr))
+            .flat_map(|module| module.policy.iter())
+            .any(|rule| {
+                let refr = match rule.as_ref() {
+                    Rule::Spec {
+                        head: RuleHead::Compr { refr, .. } | RuleHead::Set { refr, .. },
+                        ..
+                    }
+                    | Rule::Default { refr, .. } => refr,
+                    Rule::Spec { .. } => return false,
+                };
+                get_rule_path_components(refr).is_ok_and(|parts| {
+                    parts.len() > 1 && parts.first().is_some_and(|part| part.value() == root)
+                })
+            });
+        is_prefix.then(|| {
+            package
+                .iter()
+                .map(|part| AccessComponent::Field(part.value().to_string()))
+                .collect()
+        })
     }
 
     /// Compile chain access using appropriate instructions based on chain length and complexity

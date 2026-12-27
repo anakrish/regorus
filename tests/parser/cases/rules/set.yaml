@@ -100,11 +100,10 @@ cases:
           head:
             set:
               refr:
-                refdot:
-                  refr:
-                    var: y
-                    eidx: 8
-                  field: a
+                  var: y
+                  eidx: 8
+              key:
+                string: a
                 eidx: 9
           bodies:
             - query:

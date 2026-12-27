@@ -213,8 +213,8 @@ fn value_output_and_ordering_compatibility() {
         Value::from(1),
         Value::from("a"),
         Value::new_array(),
-        Value::new_set(),
         Value::new_object(),
+        Value::new_set(),
         Value::Undefined,
     ];
     for pair in values.windows(2) {
@@ -390,10 +390,7 @@ fn value_traversal_lifecycle_1500000_byte_stack() {
                 vm.set_input(a.clone());
                 assert_eq!(vm.execute().unwrap(), Value::Bool(false));
                 vm.set_strict_builtin_errors(true);
-                let error = vm.execute().unwrap_err().to_string();
-                assert!(error.contains(
-                    "cannot compare values of different types (left=Array(len=1), right=Bool)"
-                ));
+                assert_eq!(vm.execute().unwrap(), Value::Bool(false));
                 vm.set_input(Value::Null);
             }
             drop(a);

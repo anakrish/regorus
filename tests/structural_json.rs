@@ -12,7 +12,7 @@ fn schema_engine(strict: bool) -> Engine {
     engine
         .add_policy(
             "structural-json.rego".into(),
-            "package structural_json\nverified := json.verify_schema(input)[0]\nmatched := json.match_schema(123, input)[0]".into(),
+            "package structural_json\nverified := json.verify_schema(input)[0]\nmatched := json.match_schema(\"123\", input)[0]".into(),
         )
         .unwrap();
     engine
@@ -55,9 +55,9 @@ fn schema_const_with_number_named_object_rejects_numeric_document() {
                 "structural-json-const.rego".into(),
                 r#"
 package structural_json_const
-string_schema_matches := json.match_schema(1, input)[0]
-object_schema_matches := json.match_schema(1, {"const": {"$serde_json::private::Number": "1"}})[0]
-numeric_const_matches := json.match_schema(1, "{\"const\":1}")[0]
+string_schema_matches := json.match_schema("1", input)[0]
+object_schema_matches := json.match_schema("1", {"const": {"$serde_json::private::Number": "1"}})[0]
+numeric_const_matches := json.match_schema("1", "{\"const\":1}")[0]
 "#
                 .into(),
             )
@@ -183,4 +183,50 @@ fn program_envelope_and_value_limits_remain_independent() {
             depth == 32
         );
     }
+}
+
+// Errors shadowed by a type mismatch and duplicate scans must not be quadratic.
+#[cfg(feature = "jsonschema")]
+#[test]
+fn schema_error_rendering_scales_with_many_errors() {
+    const N: usize = 20_000;
+    let mut engine = Engine::new();
+    engine
+        .add_policy(
+            "structural-json-scale.rego".into(),
+            r#"
+package structural_json_scale
+typed := count(json.match_schema(input.numbers, {"items": {"type": "string", "enum": ["a"]}})[1])
+unique := json.match_schema(input.repeated, {"uniqueItems": true})[1][0].desc
+"#
+            .into(),
+        )
+        .unwrap();
+    let numbers: Vec<String> = (0..N).map(|i| i.to_string()).collect();
+    let numbers = format!("[{}]", numbers.join(","));
+    let repeated = format!("[{},0]", &numbers[1..numbers.len() - 1]);
+    let mut input = Value::new_object();
+    let fields = input.as_object_mut().unwrap();
+    fields.insert(Value::from("numbers"), Value::from(numbers));
+    fields.insert(Value::from("repeated"), Value::from(repeated));
+    engine.set_input(input);
+
+    let start = std::time::Instant::now();
+    assert_eq!(
+        engine
+            .eval_rule("data.structural_json_scale.typed".into())
+            .unwrap(),
+        Value::from(N)
+    );
+    assert_eq!(
+        engine
+            .eval_rule("data.structural_json_scale.unique".into())
+            .unwrap(),
+        Value::from(format!("array items[0,{N}] must be unique"))
+    );
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "took {elapsed:?}"
+    );
 }

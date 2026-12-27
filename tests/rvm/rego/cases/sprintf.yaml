@@ -64,3 +64,194 @@ cases:
         result := sprintf("%t %t", [true, false])
     query: data.test.result
     want_result: "true false"
+
+  - note: sprintf_missing_arguments_render_go_style
+    data: {}
+    modules:
+      - |
+        package test
+        fires contains "msg" if {
+          _ := sprintf("%v %v", [input.x])
+        }
+        result := {
+          "one": sprintf("Value: %s %d", ["only_one"]),
+          "many": sprintf("%v %v %q", [1]),
+          "none": sprintf("%d", []),
+          "flags": sprintf("%5d|%-3s", []),
+          "percent": sprintf("x %%", []),
+          "fires": fires,
+        }
+    query: data.test.result
+    input:
+      x: 1
+    want_result:
+      one: "Value: only_one %!d(MISSING)"
+      many: "1 %!v(MISSING) %!q(MISSING)"
+      none: "%!d(MISSING)"
+      flags: "%!d(MISSING)|%!s(MISSING)"
+      percent: "x %"
+      fires:
+        set!: ["msg"]
+
+  - note: sprintf_v_and_s_render_sets_and_nested_strings_like_opa
+    data: {}
+    modules:
+      - |
+        package test
+        result := {
+          "empty_set": sprintf("%v", [set()]),
+          "s_empty_set": sprintf("%s", [set()]),
+          "set": sprintf("%v", [{1, "a", 2}]),
+          "in_array": sprintf("%v", [[set(), {1}]]),
+          "in_object": sprintf("%v", [{"a": set(), "b": {"x"}, "c": {}}]),
+          "keys": sprintf("%v", [{{1}: 2, [1]: set()}]),
+          "set_of_sets": sprintf("%v", [{set(), {1}}]),
+          "nested_strings": sprintf("%v", [["\u0001", "é", "\u2028", "\t", "a\"b"]]),
+          "top_string": sprintf("%v", ["a\"b"]),
+        }
+    query: data.test.result
+    want_result:
+      empty_set: "set()"
+      s_empty_set: "set()"
+      set: '{1, 2, "a"}'
+      in_array: "[set(), {1}]"
+      in_object: '{"a": set(), "b": {"x"}, "c": {}}'
+      keys: "{[1]: set(), {1}: 2}"
+      set_of_sets: "{set(), {1}}"
+      nested_strings: '["\x01", "é", "\u2028", "\t", "a\"b"]'
+      top_string: 'a"b'
+
+  - note: sprintf_negative_integers
+    data: {}
+    modules:
+      - |
+        package test
+
+        result := {
+          "d": sprintf("%d", [-12]),
+          "v": sprintf("%v", [-12]),
+          "x": sprintf("%x", [-255]),
+          "X": sprintf("%X", [-255]),
+          "o": sprintf("%o", [-8]),
+          "o_positive": sprintf("%o", [8]),
+          "O": sprintf("%O", [-8]),
+          "b": sprintf("%b", [-5]),
+          "min_i64": sprintf("%d", [-9223372036854775808]),
+          "big": sprintf("%d", [-123456789012345678901234567890]),
+          "big_hex": sprintf("%x", [-123456789012345678901234567890]),
+          "input": sprintf("%d %x %b", [input.n, input.n, input.n]),
+        }
+    input: {"n": -7}
+    query: data.test.result
+    want_result:
+      d: "-12"
+      v: "-12"
+      x: "-ff"
+      X: "-FF"
+      o: "-10"
+      o_positive: "10"
+      O: "-0o10"
+      b: "-101"
+      min_i64: "-9223372036854775808"
+      big: "-123456789012345678901234567890"
+      big_hex: "-18ee90ff6c373e0ee4e3f0ad2"
+      input: "-7 -7 -111"
+
+  - note: sprintf_negative_integers_width_and_precision
+    data: {}
+    modules:
+      - |
+        package test
+
+        result := {
+          "zero_pad": sprintf("%05d", [-12]),
+          "zero_pad_positive": sprintf("%05d", [12]),
+          "space_pad": sprintf("%5d", [-12]),
+          "narrow": sprintf("%3d", [-12]),
+          "hex_zero_pad": sprintf("%05x", [-255]),
+          "hex_space_pad": sprintf("%5x", [-255]),
+          "bin_zero_pad": sprintf("%08b", [-5]),
+          "oct_zero_pad": sprintf("%05o", [-8]),
+          "prefixed_oct_zero_pad": sprintf("%07O", [-8]),
+          "precision": sprintf("%.4d", [-12]),
+          "short_precision": sprintf("%.2d", [-12]),
+          "hex_precision": sprintf("%.4x", [-255]),
+          "prefixed_oct_precision": sprintf("%.3O", [-8]),
+          "zero_precision_zero": sprintf("%.0d", [0]),
+          "zero_precision_prefixed_zero": sprintf("%.0O", [0]),
+          "zero_precision_prefixed_nonzero": sprintf("%.0O", [8]),
+          "prefixed_zero": sprintf("%O", [0]),
+          "big_zero_pad": sprintf("%010d", [-123456789012345678901234567890]),
+        }
+    query: data.test.result
+    want_result:
+      zero_pad: "-0012"
+      zero_pad_positive: "00012"
+      space_pad: "  -12"
+      narrow: "-12"
+      hex_zero_pad: "-00ff"
+      hex_space_pad: "  -ff"
+      bin_zero_pad: "-0000101"
+      oct_zero_pad: "-0010"
+      prefixed_oct_zero_pad: "-0o000010"
+      precision: "-0012"
+      short_precision: "-12"
+      hex_precision: "-00ff"
+      prefixed_oct_precision: "-0o010"
+      zero_precision_zero: ""
+      zero_precision_prefixed_zero: ""
+      zero_precision_prefixed_nonzero: "0o10"
+      prefixed_zero: "0o0"
+      big_zero_pad: "-123456789012345678901234567890"
+
+  - note: sprintf_floats_with_integer_and_g_verbs
+    data: {}
+    modules:
+      - |
+        package test
+
+        result := {
+          "d": sprintf("%d", [1.5]),
+          "d_negative": sprintf("%d", [-0.5]),
+          "d_small": sprintf("%d", [0.00001]),
+          "d_large": sprintf("%d", [123456789.5]),
+          "d_zero_pad": sprintf("%05d", [-1.5]),
+          "d_space_pad": sprintf("%7d", [-1.5]),
+          "d_input": sprintf("%d", [input.x]),
+          "d_zero_precision": sprintf("%.0d", [1.5]),
+          "d_precision_no_trailing_zeros": sprintf("%.3d", [1.5]),
+          "d_precision_negative": sprintf("%.2d", [-12.75]),
+          "d_precision_small": sprintf("%.3d", [0.0000012345]),
+          "d_precision_large": sprintf("%.3d", [123456.789]),
+          "d_precision_round_to_fixed": sprintf("%.0d", [0.0000999]),
+          "d_high_precision": sprintf("%.18d", [1.05]),
+          "d_dynamic_precision": sprintf("%.*d", [2, 19.99]),
+          "g": sprintf("%g", [1.5]),
+          "g_negative": sprintf("%g", [-1.5]),
+          "g_small": sprintf("%g", [-0.000015]),
+          "g_large": sprintf("%g", [1234567.5]),
+          "G_large": sprintf("%G", [-1234567.5]),
+        }
+    input: {"x": -3.25}
+    query: data.test.result
+    want_result:
+      d: "%!d(float64=1.5)"
+      d_negative: "%!d(float64=-0.5)"
+      d_small: "%!d(float64=1e-05)"
+      d_large: "%!d(float64=1.234567895e+08)"
+      d_zero_pad: "%!d(float64=-01.5)"
+      d_space_pad: "%!d(float64=   -1.5)"
+      d_input: "%!d(float64=-3.25)"
+      d_zero_precision: "%!d(float64=2)"
+      d_precision_no_trailing_zeros: "%!d(float64=1.5)"
+      d_precision_negative: "%!d(float64=-13)"
+      d_precision_small: "%!d(float64=1.23e-06)"
+      d_precision_large: "%!d(float64=1.23e+05)"
+      d_precision_round_to_fixed: "%!d(float64=0.0001)"
+      d_high_precision: "%!d(float64=1.05000000000000004)"
+      d_dynamic_precision: "%!d(float64=20)"
+      g: "1.5"
+      g_negative: "-1.5"
+      g_small: "-1.5e-05"
+      g_large: "1.2345675e+06"
+      G_large: "-1.2345675E+06"

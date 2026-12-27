@@ -244,6 +244,84 @@ fn apply_width(w: Width, s: String) -> String {
     }
 }
 
+/// Formats an integer verb as Go does: precision is a minimum digit count, and
+/// zero padding goes between the sign (and prefix) and the digits.
+fn format_go_integer(spec: &FormatSpec, negative: bool, prefix: &str, digits: String) -> String {
+    let sign = if negative { "-" } else { "" };
+    let digits = match spec.precision {
+        Some(0) if digits == "0" => String::new(),
+        Some(precision) => zero_pad(digits, precision),
+        None if spec.flags.zero && !spec.flags.minus => match spec.width {
+            Some(width) => zero_pad(digits, width.saturating_sub(sign.len())),
+            None => digits,
+        },
+        None => digits,
+    };
+    let formatted = if digits.is_empty() {
+        digits
+    } else {
+        format!("{sign}{prefix}{digits}")
+    };
+    match spec.width {
+        Some(width) => apply_width(Width::Cell(width), formatted),
+        None => formatted,
+    }
+}
+
+fn zero_pad(digits: String, width: usize) -> String {
+    match width.checked_sub(digits.len()) {
+        Some(padding) if padding > 0 => "0".repeat(padding) + &digits,
+        _ => digits,
+    }
+}
+
+/// Go's shortest `%v` form of a float64.
+fn go_shortest_float(value: f64) -> String {
+    let scientific = format!("{value:e}");
+    let parts = scientific
+        .split_once('e')
+        .and_then(|(mantissa, exponent)| Some((mantissa, exponent.parse::<i32>().ok()?)));
+    match parts {
+        Some((mantissa, exponent)) if !(-4..6).contains(&exponent) => {
+            let sign = if exponent < 0 { '-' } else { '+' };
+            format!("{mantissa}e{sign}{:02}", exponent.unsigned_abs())
+        }
+        _ => format!("{value}"),
+    }
+}
+
+fn trim_float_fraction(text: &str) -> &str {
+    if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        text
+    }
+}
+
+fn go_float_with_precision(value: f64, precision: usize) -> String {
+    // Go's %g treats zero precision as one digit and omits trailing zeros.
+    // A binary64 has fewer than 1075 exact significant decimal digits.
+    let precision = precision.clamp(1, 1075);
+    let scientific = format!("{:.*e}", precision.saturating_sub(1), value);
+    let Some((mantissa, exponent)) = scientific
+        .split_once('e')
+        .and_then(|(m, e)| Some((m, e.parse::<i32>().ok()?)))
+    else {
+        return scientific;
+    };
+    let precision = precision as i32;
+    if exponent < -4 || exponent >= precision {
+        let sign = if exponent < 0 { '-' } else { '+' };
+        return format!(
+            "{}e{sign}{:02}",
+            trim_float_fraction(mantissa),
+            exponent.unsigned_abs()
+        );
+    }
+    let decimals = precision.saturating_sub(exponent).saturating_sub(1) as usize;
+    trim_float_fraction(&format!("{value:.decimals$}")).into()
+}
+
 const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
 
 fn reserve_sprintf(out: &mut String, additional: usize) -> Result<()> {
@@ -703,11 +781,8 @@ fn append_formatted_value(
         match value {
             Value::Null => append_sprintf(out, "null")?,
             Value::Bool(value) => append_sprintf(out, if *value { "true" } else { "false" })?,
-            Value::String(value) if unescape && quoted => {
-                append_go_quoted_body(out, value.as_ref(), false, '"')?
-            }
             Value::String(value) if unescape => {
-                append_sprintf(out, &serde_json::to_string(value.as_ref())?)?
+                append_go_quoted_body(out, value.as_ref(), false, '"')?
             }
             Value::String(value) => append_sprintf(out, value.as_ref())?,
             Value::Number(value) => append_decimal(out, value)?,
@@ -721,7 +796,7 @@ fn append_formatted_value(
                 ));
             }
             Value::Set(values) => {
-                if values.is_empty() && quoted {
+                if values.is_empty() {
                     append_sprintf(out, "set()")?;
                     continue;
                 }
@@ -805,6 +880,13 @@ fn sprintf(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) -> 
             continue;
         }
 
+        if args_idx >= args.len() {
+            append_sprintf(&mut s, "%!")?;
+            append_sprintf(&mut s, verb.encode_utf8(&mut [0; 4]))?;
+            append_sprintf(&mut s, "(MISSING)")?;
+            continue;
+        }
+
         if verb != 'q'
             && (spec.flags.alternate || spec.flags.plus || spec.flags.minus || spec.flags.space)
         {
@@ -818,10 +900,6 @@ fn sprintf(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) -> 
                 .error("sprintf combined width and precision are currently supported only for %q"));
         }
 
-        if args_idx >= args.len() {
-            bail!(args_span
-                .error(format!("no argument specified for format verb {args_idx}").as_str()));
-        }
         let arg = &args[args_idx];
         args_idx += 1;
         let width = spec.legacy_width();
@@ -830,8 +908,9 @@ fn sprintf(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) -> 
         let emit_sign = false;
         let leave_space_for_elided_sign = false;
 
+        let zero = Number::from(0u64);
         let get_sign_value = |f: &Number| match (emit_sign, f) {
-            (_, v) if v < &Number::from(0.0) => ("-", v.clone()),
+            (_, v) if v < &zero => ("-", v.abs()),
             (true, v) => ("+", v.clone()),
             (false, v) if leave_space_for_elided_sign => (" ", v.clone()),
             (false, v) => ("", v.clone()),
@@ -846,9 +925,7 @@ fn sprintf(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) -> 
             ('v', _) => s += &to_string(arg, false)?,
             ('t', Value::Bool(value)) => s += if *value { "true" } else { "false" },
             ('b', Value::Number(f)) if f.is_integer() => {
-                let (sign, v) = get_sign_value(f);
-                s += sign;
-                s += v.format_bin().as_str()
+                s += &format_go_integer(&spec, f < &zero, "", f.abs().format_bin())
             }
             ('c', Value::Number(f)) if f.is_integer() => {
                 // TODO: range error
@@ -864,29 +941,29 @@ fn sprintf(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) -> 
                 }
             }
             ('d', Value::Number(f)) if f.is_integer() => {
-                let (sign, v) = get_sign_value(f);
-                s += sign;
-                s += apply_width(width, v.format_decimal()).as_str()
+                s += &format_go_integer(&spec, f < &zero, "", f.abs().format_decimal())
+            }
+            ('d', Value::Number(f)) => {
+                let v = f.as_f64().unwrap_or(f64::NAN);
+                let formatted = match spec.precision {
+                    Some(precision) => go_float_with_precision(v, precision),
+                    None => format_go_integer(&spec, v < 0.0, "", go_shortest_float(v.abs())),
+                };
+                append_sprintf(&mut s, "%!d(float64=")?;
+                append_sprintf(&mut s, &formatted)?;
+                append_sprintf(&mut s, ")")?;
             }
             ('o', Value::Number(f)) if f.is_integer() => {
-                let (sign, v) = get_sign_value(f);
-                s += sign;
-                s += apply_width(width, "0O".to_owned() + &v.format_octal()).as_str()
+                s += &format_go_integer(&spec, f < &zero, "", f.abs().format_octal())
             }
             ('O', Value::Number(f)) if f.is_integer() => {
-                let (sign, v) = get_sign_value(f);
-                s += sign;
-                s += apply_width(width, "0o".to_owned() + &v.format_octal()).as_str()
+                s += &format_go_integer(&spec, f < &zero, "0o", f.abs().format_octal())
             }
             ('x', Value::Number(f)) if f.is_integer() => {
-                let (sign, v) = get_sign_value(f);
-                s += sign;
-                s += apply_width(width, v.format_hex()).as_str()
+                s += &format_go_integer(&spec, f < &zero, "", f.abs().format_hex())
             }
             ('X', Value::Number(f)) if f.is_integer() => {
-                let (sign, v) = get_sign_value(f);
-                s += sign;
-                s += apply_width(width, v.format_big_hex()).as_str()
+                s += &format_go_integer(&spec, f < &zero, "", f.abs().format_big_hex())
             }
             ('e', Value::Number(f)) => s += &f.format_scientific(),
             ('E', Value::Number(f)) => s += &f.format_scientific().replace('e', "E"),
@@ -903,14 +980,7 @@ fn sprintf(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) -> 
                     _ => bail!(span.error("cannot print large float using g format specified")),
                 };
                 s += sign;
-                let bits = v.to_bits();
-                let exponent = (bits >> 52) & 0x7ff;
-                // TODO: what is large exponent?
-                if exponent > 32 {
-                    s += format!("{v:e}").as_str()
-                } else {
-                    s += format!("{v}").as_str()
-                }
+                s += &go_shortest_float(v);
             }
             ('G', Value::Number(f)) => {
                 let (sign, v) = get_sign_value(f);
@@ -919,14 +989,7 @@ fn sprintf(span: &Span, params: &[Ref<Expr>], args: &[Value], _strict: bool) -> 
                     _ => bail!("cannot print large float using g format specified"),
                 };
                 s += sign;
-                let bits = v.to_bits();
-                let exponent = (bits >> 52) & 0x7ff;
-                // TODO: what is large exponent?
-                if exponent > 32 {
-                    s += format!("{v:E}").as_str()
-                } else {
-                    s += format!("{v}").as_str()
-                }
+                s += &go_shortest_float(v).replace('e', "E");
             }
             ('q', value) => append_go_quoted_value(&mut s, value, spec)?,
 

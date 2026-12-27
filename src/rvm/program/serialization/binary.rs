@@ -168,7 +168,7 @@ impl Program {
                 program.rego_v0 = Self::legacy_rego_v0(data, version).unwrap_or(false);
                 Ok(DeserializationResult::Partial(program))
             }
-            6 => {
+            6 | 7 => {
                 if data.len() < 29 {
                     return Err("Data too short for header".to_string());
                 }
@@ -216,6 +216,17 @@ impl Program {
                     Self::get_slice(data, sources_start, literals_start)?,
                     "Sources",
                 )?;
+
+                // Version 6 bytecode predates rule-conflict checks; keep only what
+                // recompilation needs so the stale instructions cannot run.
+                if version == 6 {
+                    let mut program = Program::new();
+                    program.entry_points = entry_points;
+                    program.sources = sources;
+                    program.rego_v0 = rego_v0;
+                    program.needs_recompilation = true;
+                    return Ok(DeserializationResult::Partial(program));
+                }
 
                 // Current-version decode failures are corruption, not a legacy format.
                 let literals = binaries_to_values(Self::deserialize_section::<Vec<BinaryValue>>(
@@ -271,7 +282,7 @@ impl Program {
         let version = Self::read_u32(data, 4).ok();
 
         match version {
-            Some(1..=6) => Ok(true),
+            Some(1..=7) => Ok(true),
             _ => Ok(false),
         }
     }

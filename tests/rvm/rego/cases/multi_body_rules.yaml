@@ -1,0 +1,54 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+cases:
+  - note: multi_body_rules_share_the_head_value
+    rego_v0: true
+    modules: &modules
+      - |
+        package mb
+
+        f(o) = s {
+          o.kind == "A"
+          s := o.a
+        } {
+          o.kind == "B"
+          s := o.b
+        }
+
+        p = x {
+          input.k == 1
+          x := 10
+        } {
+          input.k == 2
+          x := 20
+        }
+
+        q = 5 {
+          input.k == 1
+        } {
+          input.k == 2
+        }
+
+        same = x {
+          x := 1
+        } {
+          x := 1
+        }
+
+        result := {
+          "f_a": f({"kind": "A", "a": 1}),
+          "f_b": f({"kind": "B", "b": 2}),
+          "p": p,
+          "q": q,
+          "same": same,
+        }
+    input:
+      k: 2
+    query: data.mb.result
+    want_result:
+      f_a: 1
+      f_b: 2
+      p: 20
+      q: 5
+      same: 1

@@ -198,9 +198,9 @@ cases:
         input: {a: true, c: true}
         want_error: "conflicts"
         divergence:
-          reason: The RVM returns Undefined instead of a conflict error when definitions disagree.
+          reason: The RVM reports the conflict with OPA's message instead of the interpreter's.
           engines: [rvm]
-          actual_result: "#undefined"
+          actual_error: "produced conflicting values"
       - note: none
         input: {}
         want_result: "#undefined"
@@ -286,9 +286,9 @@ cases:
         input: {resources: [{name: a, owner: alice}, {name: a, owner: bob}]}
         want_error: "multiple outputs"
         divergence:
-          reason: The RVM keeps the last value for a conflicting partial-object key (microsoft/regorus#719).
+          reason: The RVM reports the conflict with OPA's message instead of the interpreter's.
           engines: [rvm]
-          actual_result: {a: bob}
+          actual_error: "object keys must be unique"
 
   - note: function_multiple_definitions
     description: A function with two definitions selected by its argument.
@@ -353,9 +353,9 @@ cases:
         input: {x: 10}
         want_error: "multiple outputs"
         divergence:
-          reason: The RVM returns Undefined instead of a conflict error when definitions disagree.
+          reason: The RVM reports the conflict with OPA's message instead of the interpreter's.
           engines: [rvm]
-          actual_result: "#undefined"
+          actual_error: "produced conflicting values for the same inputs"
       - note: no_definition
         input: {x: -1}
         want_result: "#undefined"

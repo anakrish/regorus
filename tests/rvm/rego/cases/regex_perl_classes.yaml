@@ -1,0 +1,139 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+cases:
+  - note: regex_perl_classes_are_ascii
+    data: {}
+    modules:
+      - |
+        package rx
+        import rego.v1
+
+        result := {
+          "w_e": regex.match(`^\w$`, "é"),
+          "w_a": regex.match(`^\w$`, "a"),
+          "W_e": regex.match(`^\W$`, "é"),
+          "d_ar": regex.match(`^\d$`, "١"),
+          "D_ar": regex.match(`^\D$`, "١"),
+          "s_nb": regex.match(`^\s$`, "\u00a0"),
+          "S_nb": regex.match(`^\S$`, "\u00a0"),
+          "s_vt": regex.match(`^\s$`, "\u000b"),
+          "b_e": regex.match(`\bé`, "aé"),
+          "b_e2": regex.match(`a\b`, "aé"),
+          "B_e": regex.match(`a\B`, "aé"),
+          "cls": regex.match(`^[\w.-]+$`, "é.a"),
+          "ncls": regex.match(`^[^\w]+$`, "é"),
+          "ncls2": regex.match(`^[\W]+$`, "é"),
+          "kata": regex.match(`^[\w.-]+:[\w.-]+:[\w.-]+$`, "system.slice:kata:abc"),
+          "kata_u": regex.match(`^[\w.-]+:[\w.-]+:[\w.-]+$`, "sé:k:a"),
+          "valid": regex.is_valid(`^[\w.-]+:[\w.-]+:[\w.-]+$`),
+          "split": regex.split(`\s`, "a\u00a0b c"),
+          "findn": regex.find_n(`\w+`, "héllo wörld", -1),
+          "repl": regex.replace("aé1١", `\w`, "x"),
+          "sub": regex.find_all_string_submatch_n(`(\d)(\D)`, "1é١x", -1),
+          "tmpl": regex.template_match("{\\w+}", "é", "{", "}"),
+          "tmpl2": regex.template_match("a{\\d}", "a1", "{", "}"),
+          "fold": regex.match(`(?i)^\w$`, "\u212a"),
+          "pk": regex.match(`^\pL$`, "é"),
+          "posix": regex.match(`^[[:word:]]$`, "é"),
+          "escaped": regex.match(`^\\w$`, "\\w"),
+        }
+    query: data.rx.result
+    want_result:
+      w_e: false
+      w_a: true
+      W_e: true
+      d_ar: false
+      D_ar: true
+      s_nb: false
+      S_nb: true
+      s_vt: false
+      b_e: true
+      b_e2: true
+      B_e: false
+      cls: false
+      ncls: true
+      ncls2: true
+      kata: true
+      kata_u: false
+      valid: true
+      split: ["a\u00a0b", "c"]
+      findn: ["h", "llo", "w", "rld"]
+      repl: "xéx١"
+      sub: [["1é", "1", "é"]]
+      tmpl: false
+      tmpl2: true
+      fold: true
+      pk: true
+      posix: false
+      escaped: true
+
+  - note: regex_perl_class_as_range_end_is_invalid
+    data: {}
+    modules:
+      - |
+        package rx
+        import rego.v1
+
+        result := {
+          "plus_d": regex.is_valid(`[+-\d]`),
+          "bang_w": regex.is_valid(`[!-\w]`),
+          "space_s": regex.is_valid(`[ -\s]`),
+          "escaped_start": regex.is_valid(`[\.-\w]`),
+          "dash_first": regex.is_valid(`[-\d]`),
+          "dash_after_caret": regex.is_valid(`[^-\d]`),
+          "class_then_dash": regex.is_valid(`[\d-\w]`),
+          "after_range": regex.is_valid(`[a-b-\d]`),
+          "dash_last": regex.is_valid(`[\d-]`),
+          "after_range_match": regex.match(`^[a-b-\d]+$`, "a-5"),
+        }
+    query: data.rx.result
+    want_result:
+      plus_d: false
+      bang_w: false
+      space_s: false
+      escaped_start: false
+      dash_first: true
+      dash_after_caret: true
+      class_then_dash: true
+      after_range: true
+      dash_last: true
+      after_range_match: true
+
+  - note: regex_perl_class_after_multichar_escape_range
+    data: {}
+    modules:
+      - |
+        package rx
+        import rego.v1
+
+        result := {
+          "hex_valid": regex.is_valid(`[\x01-\x41-\d]`),
+          "braced_valid": regex.is_valid(`[\x{41}-\x{5A}-\w]`),
+          "ascii_digit": regex.match(`^[\x01-\x41-\d]$`, "5"),
+          "arabic_digit": regex.match(`^[\x01-\x41-\d]$`, "٣"),
+          "hex_end_invalid": regex.is_valid(`[\x01-\d]`),
+        }
+    query: data.rx.result
+    want_result:
+      hex_valid: true
+      braced_valid: true
+      ascii_digit: true
+      arabic_digit: false
+      hex_end_invalid: false
+
+  # The interpreter always raises builtin errors (known divergence); OPA's
+  # default non-strict mode and the RVM make the error undefined.
+  - note: regex_perl_class_as_range_end_fails_not
+    data: {}
+    allow_interpreter_incorrect_behavior: true
+    modules:
+      - |
+        package rx
+        import rego.v1
+
+        default d := false
+
+        d if not regex.match(`^[+-\d]+$`, "A]")
+    query: data.rx.d
+    want_result: true

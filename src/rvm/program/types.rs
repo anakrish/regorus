@@ -99,11 +99,13 @@ pub struct RuleInfo {
     pub destructuring_blocks: Vec<Option<u32>>,
     /// Per-definition markers for bodies introduced by `else`. Partial rules
     /// accumulate independent bodies but must short-circuit else branches.
+    /// A marked first body makes its definition an `else` of the preceding
+    /// definitions (a `default` whose value is computed at run time).
     #[serde(default)]
     pub else_bodies: Vec<Vec<bool>>,
     /// If true, all definitions are statically known to produce the same result
-    /// value, so the VM can stop after the first successful definition without
-    /// checking consistency with remaining definitions.
+    /// value, so the VM stops at the first value a body yields, without
+    /// evaluating the rest of that body or the remaining definitions.
     #[serde(default)]
     pub early_exit_on_first_success: bool,
 }
@@ -165,6 +167,15 @@ impl RuleInfo {
             else_bodies,
             early_exit_on_first_success: false,
         }
+    }
+
+    /// Whether the definition runs only when the preceding definitions yield no value.
+    pub fn is_fallback_definition(&self, definition_index: usize) -> bool {
+        self.else_bodies
+            .get(definition_index)
+            .and_then(|bodies| bodies.first())
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Set the default literal index for this rule

@@ -803,11 +803,30 @@ impl Iterator for Order<'_> {
     }
 }
 
+fn store_flag(target: &mut Value, flag: bool) {
+    match *target {
+        Value::Bool(ref mut old) => *old = flag,
+        _ => *target = Value::Bool(flag),
+    }
+}
+
+/// The execution state after a planned entry point.
+fn planned_state(completes: bool, value: &Value) -> ExecutionState {
+    if completes {
+        ExecutionState::Completed {
+            result: value.clone(),
+        }
+    } else {
+        ExecutionState::Ready
+    }
+}
+
 impl RegoVM {
     /// Executes an entry point that only calls a rule with a decision plan. On
     /// `None` the normal execution must run. The visible state is the same
     /// either way, but rule results are not kept: nothing else uses them.
     /// `completes`: whether success is recorded in the execution state.
+    #[inline(always)]
     pub(super) fn run_planned_entry_point(&mut self, pc: usize, completes: bool) -> Option<Value> {
         let return_pc = pc.checked_add(1)?;
         let (dest, rule) = match (
@@ -843,26 +862,39 @@ impl RegoVM {
         if plan.argument_count.is_some() || plan.call_chain > self.max_native_rule_call_depth {
             return None;
         }
-        let (value, charged) = self.evaluate_plan(plan, None, &mut Vec::new())?;
+        let (value, charged) = self.evaluate_plan(plan, None, None)?;
+        // Booleans are stored in place and returned without a move: reading
+        // back a value just after its parts were written stalls.
+        let value = match *value {
+            Value::Bool(flag) => Ok(flag),
+            ref other => Err(other.clone()),
+        };
         let executed = charged.saturating_add(1);
         if executed >= self.max_instructions {
             return None;
         }
         self.executed_instructions = executed.saturating_add(1);
         self.pc = return_pc;
-        *self.registers.get_mut(dest)? = value.clone();
+        let register = self.registers.get_mut(dest)?;
         self.planned_register = Some(dest);
-        match self.execution_state {
-            ExecutionState::Completed { ref mut result } if completes => *result = value.clone(),
-            _ if completes => {
-                self.execution_state = ExecutionState::Completed {
-                    result: value.clone(),
-                };
+        match value {
+            Ok(flag) => {
+                store_flag(register, flag);
+                match self.execution_state {
+                    ExecutionState::Completed { ref mut result } if completes => {
+                        store_flag(result, flag);
+                    }
+                    ExecutionState::Ready if !completes => {}
+                    _ => self.execution_state = planned_state(completes, &Value::Bool(flag)),
+                }
+                Some(Value::Bool(flag))
             }
-            ExecutionState::Ready => {}
-            _ => self.execution_state = ExecutionState::Ready,
+            Err(value) => {
+                *register = value.clone();
+                self.execution_state = planned_state(completes, &value);
+                Some(value)
+            }
         }
-        Some(value)
     }
 
     /// Evaluates the decision plan of a rule or function, if there is one and
@@ -916,16 +948,17 @@ impl RegoVM {
         {
             return None;
         }
-        self.evaluate_plan(plan, call, commits)
+        self.evaluate_plan(plan, call, Some(commits))
+            .map(|(value, charged)| (value.clone(), charged))
     }
 
     #[inline]
-    fn evaluate_plan(
-        &self,
-        plan: &Plan,
+    fn evaluate_plan<'a>(
+        &'a self,
+        plan: &'a Plan,
         call: Option<&FunctionCallParams>,
-        commits: &mut Vec<(u16, Value)>,
-    ) -> Option<(Value, usize)> {
+        commits: Option<&mut Vec<(u16, Value)>>,
+    ) -> Option<(&'a Value, usize)> {
         // Arguments and cached results can hold strings made at run time.
         #[cfg(feature = "bench-prepared-input")]
         if self.input_is_prepared && call.is_none() && self.rule_cache.is_empty() {
@@ -935,12 +968,12 @@ impl RegoVM {
     }
 
     #[inline]
-    fn allocate_slots<const SHARED: bool>(
-        &self,
-        plan: &Plan,
+    fn allocate_slots<'a, const SHARED: bool>(
+        &'a self,
+        plan: &'a Plan,
         call: Option<&FunctionCallParams>,
-        commits: &mut Vec<(u16, Value)>,
-    ) -> Option<(Value, usize)> {
+        commits: Option<&mut Vec<(u16, Value)>>,
+    ) -> Option<(&'a Value, usize)> {
         match plan.slots {
             0..=8 => self.run_session::<SHARED>(plan, call, &mut [None; 8], commits),
             9..=32 => self.run_session::<SHARED>(plan, call, &mut [None; 32], commits),
@@ -954,8 +987,8 @@ impl RegoVM {
         plan: &'a Plan,
         call: Option<&FunctionCallParams>,
         slots: &mut [Option<&'a Value>],
-        commits: &mut Vec<(u16, Value)>,
-    ) -> Option<(Value, usize)> {
+        commits: Option<&mut Vec<(u16, Value)>>,
+    ) -> Option<(&'a Value, usize)> {
         let mut session = Session::<SHARED> {
             plan,
             input: &self.input,
@@ -979,9 +1012,8 @@ impl RegoVM {
                 *slot = self.registers.get(usize::from(register))?;
             }
         }
-        let value = session.value(plan.root).ok()?.clone();
-        // There is no rule cache when a planned entry point runs.
-        if !self.rule_cache.is_empty() {
+        let value = session.value(plan.root).ok()?;
+        if let Some(commits) = commits.filter(|_| !self.rule_cache.is_empty()) {
             for &(slot, rule) in &plan.cached_rules {
                 if let Some(&Some(result)) = at(session.slots, slot) {
                     commits.push((rule, result.clone()));

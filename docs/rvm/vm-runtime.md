@@ -80,10 +80,13 @@ fields to responsibilities.
 The opt-in `bench-entry-fast` feature recognizes an isolated complete entry
 rule when the VM loads the program. `execute()` can then bypass general rule
 call and cache setup for a default-only rule or a single straight-line body.
-The original bytecode remains unchanged. Each executed instruction still
-consumes its usual budget at its own PC. Unsupported rules, suspendable
-execution, timer or allocator limits, and instruction-observing modes use the
-ordinary execution path.
+For verified string equality or constant-set membership guards with a
+constant true result, the plan borrows the input and literal keys directly
+and fuses the result epilogue. It charges the exact executed prefix, falling
+back to individual instructions when the budget might be exhausted. The
+bytecode is unchanged. Unsupported rules, suspendable execution, timer or
+allocator limits, and instruction-observing modes do not use the entry fast
+path.
 
 ### Value comparisons and output
 

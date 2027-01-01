@@ -1,9 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use crate::rvm::instructions::Instruction;
+use crate::rvm::instructions::{GuardMode, Instruction};
 use crate::rvm::program::{Program, RuleType};
 use crate::Value;
+use alloc::vec::Vec;
 use core::mem;
 
 use super::errors::Result;
@@ -12,8 +13,14 @@ use super::rules::MAX_SUPPORTED_NATIVE_RULE_DEPTH;
 
 /// Verified against the actual program on load. The program is shared and
 /// cannot be edited while installed in the VM.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct EntryPlan {
+    call: EntryCall,
+    input_checks: Option<InputChecks>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EntryCall {
     dest: u8,
     default_literal: Option<u16>,
     body: Option<Body>,
@@ -25,6 +32,147 @@ struct Body {
     start_pc: u32,
     result: u8,
     registers: u8,
+}
+
+#[derive(Clone, Debug)]
+struct InputChecks {
+    tests: Vec<(u16, InputTest)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum InputTest {
+    EqualsString(u16),
+    InSet(u16),
+}
+
+impl InputChecks {
+    fn build(program: &Program, body: &[Instruction], result: u8, registers: u8) -> Option<Self> {
+        use Instruction::*;
+
+        let (&LoadInput { dest: input }, rest) = body.split_first()? else {
+            return None;
+        };
+        let (
+            prefix,
+            &[LoadBool {
+                dest: answer,
+                value: true,
+            }, Guard {
+                register: tail_guard,
+                mode: GuardMode::NotUndefined,
+            }, Move {
+                dest: tail_result,
+                src: tail_source,
+            }, RuleReturn {}],
+        ) = rest.split_last_chunk::<4>()?
+        else {
+            return None;
+        };
+        if input >= registers
+            || input == result
+            || answer >= registers
+            || tail_guard != answer
+            || tail_source != answer
+            || tail_result != result
+        {
+            return None;
+        }
+
+        let (groups, remainder) = prefix.as_chunks::<4>();
+        if groups.is_empty() || !remainder.is_empty() {
+            return None;
+        }
+        let mut tests = Vec::with_capacity(groups.len());
+        for group in groups {
+            let &[IndexLiteral {
+                dest: leaf,
+                container,
+                literal_idx: key,
+            }, Load {
+                dest: literal,
+                literal_idx: operand,
+            }, compare, Guard {
+                register: condition,
+                mode: GuardMode::Condition,
+            }] = group
+            else {
+                return None;
+            };
+            let operand_value = program.literals.get(usize::from(operand))?;
+            let (test_reg, test) = match compare {
+                Eq { dest, left, right }
+                    if left == leaf
+                        && right == literal
+                        && matches!(*operand_value, Value::String(_)) =>
+                {
+                    (dest, InputTest::EqualsString(operand))
+                }
+                Contains {
+                    dest,
+                    collection,
+                    value,
+                } if collection == literal
+                    && value == leaf
+                    && matches!(*operand_value, Value::Set(_)) =>
+                {
+                    (dest, InputTest::InSet(operand))
+                }
+                _ => return None,
+            };
+            // Only the input register is live across checks. A failed check
+            // must leave the rule's result Undefined.
+            if container != input
+                || literal == leaf
+                || condition != test_reg
+                || [leaf, literal, test_reg]
+                    .iter()
+                    .any(|&reg| reg >= registers || reg == input || reg == result)
+                || !matches!(
+                    program.literals.get(usize::from(key)),
+                    Some(&Value::String(_))
+                )
+            {
+                return None;
+            }
+            tests.push((key, test));
+        }
+        Some(Self { tests })
+    }
+
+    fn evaluate(&self, program: &Program, input: &Value, limit: usize) -> Option<(Value, usize)> {
+        // CallRule, RuleInit, LoadInput, Return; four instructions per comparison
+        // and four more for the true-result tail. For a tight budget use the
+        // regular dispatcher, which reports the precise failing PC.
+        let full_cost = self.tests.len().saturating_mul(4).saturating_add(8);
+        if full_cost > limit {
+            return None;
+        }
+        let mut cost = 4_usize;
+        for &(key, test) in &self.tests {
+            let key = program.literals.get(usize::from(key))?;
+            let leaf = &input[key];
+            let passed = match test {
+                InputTest::EqualsString(idx) => {
+                    let Value::String(ref expected) = *program.literals.get(usize::from(idx))?
+                    else {
+                        return None;
+                    };
+                    matches!(*leaf, Value::String(ref actual) if actual.as_ref() == expected.as_ref())
+                }
+                InputTest::InSet(idx) => {
+                    let Value::Set(ref set) = *program.literals.get(usize::from(idx))? else {
+                        return None;
+                    };
+                    !matches!(*leaf, Value::Undefined) && set.contains(leaf)
+                }
+            };
+            cost = cost.saturating_add(4);
+            if !passed {
+                return Some((Value::Undefined, cost));
+            }
+        }
+        Some((Value::Bool(true), full_cost))
+    }
 }
 
 impl EntryPlan {
@@ -45,15 +193,14 @@ impl EntryPlan {
             return None;
         }
 
-        let body = match rule.definitions.as_slice() {
-            &[] => None,
-            &[ref definition]
-                if rule
-                    .destructuring_blocks
-                    .first()
-                    .is_none_or(Option::is_none) =>
+        let (body, input_checks) = match rule.definitions.len() {
+            0 => (None, None),
+            1 if rule
+                .destructuring_blocks
+                .first()
+                .is_none_or(Option::is_none) =>
             {
-                let &[init_pc] = definition.as_slice() else {
+                let &[init_pc] = rule.definitions.first()?.as_slice() else {
                     return None;
                 };
                 if rule.result_reg >= rule.num_registers || init_pc < 2 {
@@ -69,26 +216,35 @@ impl EntryPlan {
                 let instructions = program
                     .instructions
                     .get(usize::try_from(start_pc).ok()?..)?;
-                if !instructions
-                    .iter()
-                    .find(|op| !straight_line(**op))
-                    .is_some_and(|&op| matches!(op, RuleReturn {}))
-                {
+                let end = instructions.iter().position(|&op| !straight_line(op))?;
+                if !matches!(instructions.get(end), Some(&RuleReturn {})) {
                     return None;
                 }
-                Some(Body {
-                    init_pc,
-                    start_pc,
-                    result: rule.result_reg,
-                    registers: rule.num_registers,
-                })
+                let input_checks = InputChecks::build(
+                    program,
+                    instructions.get(..=end)?,
+                    rule.result_reg,
+                    rule.num_registers,
+                );
+                (
+                    Some(Body {
+                        init_pc,
+                        start_pc,
+                        result: rule.result_reg,
+                        registers: rule.num_registers,
+                    }),
+                    input_checks,
+                )
             }
             _ => return None,
         };
         Some(Self {
-            dest,
-            default_literal: rule.default_literal_index,
-            body,
+            call: EntryCall {
+                dest,
+                default_literal: rule.default_literal_index,
+                body,
+            },
+            input_checks,
         })
     }
 }
@@ -133,8 +289,8 @@ const fn straight_line(op: Instruction) -> bool {
 }
 
 impl RegoVM {
-    pub(super) fn usable_entry_plan(&self) -> Option<EntryPlan> {
-        let plan = self.entry_plan?;
+    pub(super) fn usable_entry_plan(&self) -> Option<EntryCall> {
+        let plan = self.entry_plan.as_ref()?.call;
         if self.execution_timer.config().is_some()
             || self.step_mode
             || !self.breakpoints.is_empty()
@@ -153,32 +309,53 @@ impl RegoVM {
         Some(plan)
     }
 
-    pub(super) fn execute_fast_entry(&mut self, plan: EntryPlan) -> Result<Value> {
+    pub(super) fn execute_fast_entry(&mut self, plan: EntryCall) -> Result<Value> {
+        if let Some((value, cost)) = self
+            .entry_plan
+            .as_ref()
+            .and_then(|entry| entry.input_checks.as_ref())
+            .and_then(|checks| checks.evaluate(&self.program, &self.input, self.max_instructions))
+        {
+            self.executed_instructions = cost;
+            #[cfg(test)]
+            {
+                self.memory_check_count = self.memory_check_count.saturating_add(cost);
+            }
+            let value = self.entry_value(plan, value);
+            self.set_register(plan.dest, value.clone())?;
+            self.pc = 1;
+            return Ok(value);
+        }
         self.charge_instruction()?; // CallRule at pc 0
-        let mut value = Value::Undefined;
-        if let Some(body) = plan.body {
+        let value = if let Some(body) = plan.body {
             let mut window = self.new_register_window();
             window.resize(usize::from(body.registers), Value::Undefined);
             let caller = mem::replace(&mut self.registers, window);
             let result = self.execute_fast_entry_body(body);
-            let window = mem::replace(&mut self.registers, caller);
-            self.return_register_window(window);
-            value = result?;
-        }
-        if matches!(value, Value::Undefined) {
-            if let Some(default) = plan
-                .default_literal
-                .and_then(|idx| self.program.literals.get(usize::from(idx)))
-            {
-                value = default.clone();
-            }
-        }
+            let used_window = mem::replace(&mut self.registers, caller);
+            self.return_register_window(used_window);
+            result?
+        } else {
+            Value::Undefined
+        };
 
         self.pc = 0;
+        let value = self.entry_value(plan, value);
         self.set_register(plan.dest, value.clone())?;
         self.pc = 1;
         self.charge_instruction()?; // Return
         Ok(value)
+    }
+
+    fn entry_value(&self, plan: EntryCall, value: Value) -> Value {
+        if matches!(value, Value::Undefined) {
+            plan.default_literal
+                .and_then(|idx| self.program.literals.get(usize::from(idx)))
+                .cloned()
+                .unwrap_or(Value::Undefined)
+        } else {
+            value
+        }
     }
 
     fn execute_fast_entry_body(&mut self, body: Body) -> Result<Value> {
@@ -231,6 +408,7 @@ mod tests {
         let result = fast.execute();
         assert_eq!(format!("{result:?}"), format!("{:?}", plain.execute()));
         assert_eq!(fast.executed_instructions, plain.executed_instructions);
+        assert_eq!(fast.memory_check_count, plain.memory_check_count);
         assert_eq!(fast.get_pc(), plain.get_pc());
         assert_eq!(fast.get_registers(), plain.get_registers());
         result.ok()
@@ -240,15 +418,16 @@ mod tests {
     fn reused_entry_matches_dispatch_at_every_instruction_boundary() {
         let (mut fast, mut plain) = pair(
             compile(
-                "default allow := false\nallow if { input.action == \"read\"; input.enabled }",
+                "default allow := false\nallow if { input.action == \"read\"; input.enabled == \"yes\" }",
                 &["data.p.allow"],
             ),
             true,
         );
+        assert!(fast.entry_plan.as_ref().unwrap().input_checks.is_some());
         for (json, expected) in [
-            (r#"{"action":"read","enabled":true}"#, true),
-            (r#"{"action":"read","enabled":false}"#, false),
-            (r#"{"action":"write","enabled":true}"#, false),
+            (r#"{"action":"read","enabled":"yes"}"#, true),
+            (r#"{"action":"read","enabled":true}"#, false),
+            (r#"{"action":"write","enabled":"yes"}"#, false),
             ("null", false),
         ] {
             let input = Value::from_json_str(json).unwrap();
@@ -281,6 +460,30 @@ mod tests {
             assert_eq!(
                 compare(&mut fast, &mut plain, Value::Null),
                 (limit == 2).then_some(Value::Bool(true))
+            );
+        }
+    }
+
+    #[test]
+    fn fused_set_membership_preserves_missing_and_typed_values() {
+        let (mut fast, mut plain) = pair(
+            compile(
+                "default allow := false\nallow if input.key in {\"read\", 7}",
+                &["data.p.allow"],
+            ),
+            true,
+        );
+        assert!(fast.entry_plan.as_ref().unwrap().input_checks.is_some());
+        for (json, expected) in [
+            (r#"{"key":"read"}"#, true),
+            (r#"{"key":7}"#, true),
+            (r#"{"key":"7"}"#, false),
+            ("{}", false),
+        ] {
+            let input = Value::from_json_str(json).unwrap();
+            assert_eq!(
+                compare(&mut fast, &mut plain, input),
+                Some(Value::Bool(expected))
             );
         }
     }

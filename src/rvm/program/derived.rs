@@ -56,7 +56,7 @@ use core::mem;
 #[cfg(feature = "bench-rule-index")]
 use super::{RuleInfo, RuleType};
 #[cfg(feature = "bench-fold-inline")]
-use crate::rvm::instructions::{FunctionCallParams, SetCreateParams};
+use crate::rvm::instructions::{FunctionCallParams, LoopStartParams, SetCreateParams};
 
 /// Execution plans derived from a [`Program`]'s instructions.
 ///
@@ -106,6 +106,8 @@ struct SourceSnapshot {
     function_call_params: Vec<FunctionCallParams>,
     #[cfg(feature = "bench-fold-inline")]
     set_create_params: Vec<SetCreateParams>,
+    #[cfg(feature = "bench-fold-inline")]
+    loop_params: Vec<LoopStartParams>,
 }
 
 /// The `RuleInfo` fields that rule-index plans depend on.
@@ -234,6 +236,8 @@ impl DerivedPlans {
                 function_call_params: program.instruction_data.function_call_params.clone(),
                 #[cfg(feature = "bench-fold-inline")]
                 set_create_params: program.instruction_data.set_create_params.clone(),
+                #[cfg(feature = "bench-fold-inline")]
+                loop_params: program.instruction_data.loop_params.clone(),
             }),
             _private: (),
         }
@@ -258,6 +262,7 @@ impl DerivedPlans {
         #[cfg(feature = "bench-fold-inline")]
         if source.function_call_params != program.instruction_data.function_call_params
             || source.set_create_params != program.instruction_data.set_create_params
+            || source.loop_params != program.instruction_data.loop_params
         {
             return false;
         }

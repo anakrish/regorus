@@ -12,6 +12,9 @@
 //! - Rules and functions are inlined; each call becomes a [`Node`] that keeps
 //!   the original definition order, conflict, `else` and default semantics.
 //! - Rules with a constant value and operations on constants are folded.
+//! - The branches and `Any` loops over constants that rule grouping emits
+//!   become [`Op::Either`], [`Op::AnyKey`] or, for a few rows, one definition
+//!   per row.
 //! - A term used more than once is computed on first use and remembered for
 //!   the rest of the evaluation, including when it is undefined.
 //! - Definitions of a node that require one `input` path to be one of a few
@@ -31,7 +34,9 @@
 //! Evaluation charges one instruction per entered definition and per entered
 //! `else` body, which the original instructions always exceed.
 
-use crate::rvm::instructions::{FunctionCallParams, GuardMode, Instruction, LiteralOrRegister};
+use crate::rvm::instructions::{
+    FunctionCallParams, GuardMode, Instruction, LiteralOrRegister, LoopMode, LoopStartParams,
+};
 use crate::rvm::program::{Program, RuleInfo, RuleType};
 use crate::value::{compare_unchecked, Value};
 use crate::Rc;
@@ -47,7 +52,8 @@ type TermId = u32;
 
 /// `Term::slot` of terms that are not remembered.
 const NO_SLOT: u32 = u32::MAX;
-/// Instructions decoded for all plans of a program, counting every inlined copy.
+/// Instructions and loop rows decoded for all plans of a program, counting
+/// every inlined copy.
 const MAX_DECODED_INSTRUCTIONS: usize = 262_144;
 /// Deepest nesting of terms, which bounds the recursion of the evaluator.
 const MAX_TERM_DEPTH: usize = 96;
@@ -58,6 +64,10 @@ const MAX_CALL_CHAIN: usize = 17;
 const MAX_KEYS_PER_DEFINITION: usize = 256;
 /// Smallest number of definitions for which an index is built.
 const MIN_INDEXED_DEFINITIONS: usize = 2;
+/// Most rows of a loop that are turned into definitions.
+const MAX_UNROLLED_ROWS: usize = 32;
+/// Deepest nesting of branches and loops in one body.
+const MAX_NESTING: usize = 8;
 /// Arguments a `FunctionCall` instruction can pass.
 const MAX_ARGUMENTS: usize = 8;
 
@@ -101,6 +111,17 @@ enum Op {
         value: TermId,
     },
     Not(TermId),
+    /// Whether `first` is `true` or `second` passes as a condition.
+    Either {
+        first: TermId,
+        second: TermId,
+    },
+    /// Whether `container[key]` passes as a condition for an element `key` of
+    /// the constant set `keys`.
+    AnyKey {
+        container: TermId,
+        keys: TermId,
+    },
     /// Index into `Plan::nodes`.
     Call(u32),
 }
@@ -165,6 +186,8 @@ struct Node {
     /// Constant term for the default value.
     default: Option<TermId>,
     early_exit: bool,
+    /// Part of the calling body (a loop): an error fails that body too.
+    inline: bool,
 }
 
 /// Selects definitions by the string at an `input` path.
@@ -209,8 +232,10 @@ pub struct Plan {
 // ---------------------------------------------------------------------------
 
 enum Stop {
-    /// The enclosing body fails.
+    /// A guard failed: the enclosing body or loop row fails.
     Fail,
+    /// An error was raised: the enclosing body of a rule or function fails.
+    Error,
     /// The original instructions must run.
     Fallback,
 }
@@ -260,6 +285,20 @@ fn lookup<'a>(container: &'a Value, key: &Value) -> &'a Value {
             .map_or_else(|| entries.get(key), |text| entries.get_text(key, text))
             .unwrap_or(&Value::Undefined),
         _ => &container[key],
+    }
+}
+
+fn any_key(container: &Value, keys: &Value) -> bool {
+    let passes = |value: &Value| guard_passes(value, GuardMode::Condition);
+    match (container, keys) {
+        (&Value::Undefined, _) => false,
+        (&Value::Object(ref entries), &Value::Set(ref keys)) if entries.len() < keys.len() => {
+            entries
+                .iter()
+                .any(|(key, value)| passes(value) && keys.contains(key))
+        }
+        (_, &Value::Set(ref keys)) => keys.iter().any(|key| passes(lookup(container, key))),
+        _ => false,
     }
 }
 
@@ -327,7 +366,7 @@ impl<'a> Session<'a, '_> {
                     && comparison.is_ordering()
                     && mem::discriminant(left) != mem::discriminant(right)
                 {
-                    return Err(Stop::Fail);
+                    return Err(Stop::Error);
                 }
                 let order = compare_unchecked(left, right, !comparison.is_ordering());
                 boolean(match comparison {
@@ -351,6 +390,14 @@ impl<'a> Session<'a, '_> {
                 boolean(contains(collection, value))
             }
             Op::Not(operand) => boolean(guard_passes(self.value(operand)?, GuardMode::Not)),
+            Op::Either { first, second } => boolean(
+                matches!(*self.value(first)?, Value::Bool(true))
+                    || guard_passes(self.value(second)?, GuardMode::Condition),
+            ),
+            Op::AnyKey { container, keys } => {
+                let container = self.value(container)?;
+                boolean(any_key(container, self.value(keys)?))
+            }
             Op::Call(node) => {
                 let node = at(&self.plan.nodes, node).ok_or(Stop::Fallback)?;
                 return self.call(node);
@@ -375,7 +422,7 @@ impl<'a> Session<'a, '_> {
         let order = self.definition_order(node)?;
         for ordinal in order {
             let definition = at(&node.definitions, ordinal).ok_or(Stop::Fallback)?;
-            let Some(value) = self.definition(definition)? else {
+            let Some(value) = self.definition(definition, node.inline)? else {
                 continue;
             };
             match result {
@@ -436,11 +483,16 @@ impl<'a> Session<'a, '_> {
     }
 
     /// Returns the value of the first body that succeeds.
-    fn definition(&mut self, definition: &'a Definition) -> Result<Option<&'a Value>, Stop> {
+    fn definition(
+        &mut self,
+        definition: &'a Definition,
+        inline: bool,
+    ) -> Result<Option<&'a Value>, Stop> {
         self.charge()?;
         match self.steps(&definition.parameters) {
             Ok(()) => {}
-            Err(Stop::Fail) => return Ok(None),
+            Err(Stop::Error) if inline => return Err(Stop::Error),
+            Err(Stop::Fail | Stop::Error) => return Ok(None),
             Err(Stop::Fallback) => return Err(Stop::Fallback),
         }
         for (position, body) in definition.bodies.iter().enumerate() {
@@ -449,7 +501,8 @@ impl<'a> Session<'a, '_> {
             }
             match self.body(body) {
                 Ok(value) if !is_undefined(value) => return Ok(Some(value)),
-                Ok(_) | Err(Stop::Fail) => {}
+                Err(Stop::Error) if inline => return Err(Stop::Error),
+                Ok(_) | Err(Stop::Fail | Stop::Error) => {}
                 Err(Stop::Fallback) => return Err(Stop::Fallback),
             }
         }
@@ -619,6 +672,8 @@ struct TermInfo {
     depth: usize,
     /// Whether the term is `input` or a constant path below it.
     input_path: bool,
+    /// Whether computing the term can raise an error.
+    fallible: bool,
 }
 
 struct Builder<'p> {
@@ -726,27 +781,56 @@ impl<'p> Builder<'p> {
             return Some(term);
         }
         let info = |term: TermId| at(&self.infos, term).copied();
+        let mut fallible = false;
         let (depth, input_path) = match op {
             Op::Input => (0, true),
             Op::Constant(_) | Op::Data | Op::Argument(_) => (0, false),
             Op::Index { container, key } => {
                 let (container, key_info) = (info(container)?, info(key)?);
+                fallible = container.fallible || key_info.fallible;
                 (
                     container.depth.max(key_info.depth),
                     container.input_path && self.constant_value(key).is_some(),
                 )
             }
-            Op::Compare { left, right, .. } => (info(left)?.depth.max(info(right)?.depth), false),
-            Op::Contains { collection, value } => {
-                (info(collection)?.depth.max(info(value)?.depth), false)
+            Op::Compare {
+                left: a, right: b, ..
             }
-            Op::Not(operand) => (info(operand)?.depth, false),
+            | Op::Contains {
+                collection: a,
+                value: b,
+            }
+            | Op::Either {
+                first: a,
+                second: b,
+            }
+            | Op::AnyKey {
+                container: a,
+                keys: b,
+            } => {
+                let (a, b) = (info(a)?, info(b)?);
+                fallible = a.fallible
+                    || b.fallible
+                    || matches!(op, Op::Compare { comparison, .. } if comparison.is_ordering());
+                (a.depth.max(b.depth), false)
+            }
+            Op::Not(operand) => {
+                let operand = info(operand)?;
+                fallible = operand.fallible;
+                (operand.depth, false)
+            }
             Op::Call(node) => {
                 let node = at(&self.nodes, node)?;
                 let mut depth = 0;
-                let terms = node.definitions.iter().flat_map(Definition::terms);
-                for term in terms.chain(node.arguments.iter().copied()) {
-                    depth = info(term)?.depth.max(depth);
+                for term in node.definitions.iter().flat_map(Definition::terms) {
+                    let info = info(term)?;
+                    depth = info.depth.max(depth);
+                    fallible = fallible || (node.inline && info.fallible);
+                }
+                for &argument in &node.arguments {
+                    let info = info(argument)?;
+                    depth = info.depth.max(depth);
+                    fallible = fallible || info.fallible;
                 }
                 (depth, false)
             }
@@ -757,7 +841,11 @@ impl<'p> Builder<'p> {
         }
         let id = index_of(self.terms.len())?;
         self.terms.push(op);
-        self.infos.push(TermInfo { depth, input_path });
+        self.infos.push(TermInfo {
+            depth,
+            input_path,
+            fallible,
+        });
         self.ids.insert(op, id);
         Some(id)
     }
@@ -812,6 +900,22 @@ impl<'p> Builder<'p> {
             return Some(self.boolean(guard_passes(value, GuardMode::Not)));
         }
         self.term(Op::Not(operand))
+    }
+
+    fn either(&mut self, first: TermId, second: TermId) -> Option<TermId> {
+        if first == self.boolean(true) {
+            return Some(first);
+        }
+        self.term(Op::Either { first, second })
+    }
+
+    fn is_fallible(&self, term: TermId) -> bool {
+        at(&self.infos, term).is_none_or(|info| info.fallible)
+    }
+
+    fn count_decoded(&mut self, count: usize) -> Option<()> {
+        *self.decoded = self.decoded.checked_add(count)?;
+        (*self.decoded <= MAX_DECODED_INSTRUCTIONS).then_some(())
     }
 
     /// Inlines a call, or returns the term of an equal earlier one.
@@ -885,14 +989,18 @@ impl<'p> Builder<'p> {
             }
         }
 
-        let mut node = Node {
+        self.add_node(Node {
             rule: info.function_info.is_none().then_some(rule),
             arguments,
             definitions,
             index: None,
             default,
             early_exit: info.early_exit_on_first_success,
-        };
+            inline: false,
+        })
+    }
+
+    fn add_node(&mut self, mut node: Node) -> Option<TermId> {
         let constraints: Vec<Constraints> = node
             .definitions
             .iter()
@@ -937,10 +1045,11 @@ impl<'p> Builder<'p> {
             result: info.result_reg,
             initialized: false,
             written: false,
+            nesting: 0,
             steps: Vec::new(),
         };
         let end = match block {
-            Some(block) => self.block(&mut decoder, block, true)?,
+            Some(block) => self.block(&mut decoder, block, Region::Parameters)?,
             None => BlockEnd::Passed,
         };
         let steps = mem::take(&mut decoder.steps);
@@ -949,7 +1058,7 @@ impl<'p> Builder<'p> {
 
     /// Decodes one body. Returns `Some(None)` if it never succeeds.
     fn body(&mut self, mut decoder: Decoder, entry: u32) -> Option<Option<Body>> {
-        let end = self.block(&mut decoder, entry, false)?;
+        let end = self.block(&mut decoder, entry, Region::Body)?;
         let value = decoder.read(decoder.result);
         let body = match end {
             BlockEnd::Passed if value? != self.undefined => Some(Body {
@@ -961,20 +1070,20 @@ impl<'p> Builder<'p> {
         Some(body)
     }
 
-    fn block(
-        &mut self,
-        decoder: &mut Decoder,
-        entry: u32,
-        is_parameter_block: bool,
-    ) -> Option<BlockEnd> {
+    fn block(&mut self, decoder: &mut Decoder, entry: u32, region: Region) -> Option<BlockEnd> {
         let program = self.program;
-        let code = program.instructions.get(usize::try_from(entry).ok()?..)?;
-        for (offset, instruction) in code.iter().enumerate() {
-            *self.decoded = self.decoded.checked_add(1)?;
-            if *self.decoded > MAX_DECODED_INSTRUCTIONS {
-                return None;
+        let entry = usize::try_from(entry).ok()?;
+        let is_parameter_block = matches!(region, Region::Parameters);
+        let mut next = entry;
+        loop {
+            let pc = next;
+            next = pc.checked_add(1)?;
+            if matches!(region, Region::Nested { end } if pc == end) {
+                return Some(BlockEnd::Passed);
             }
-            if (offset == 0 && !is_parameter_block)
+            let instruction = program.instructions.get(pc)?;
+            self.count_decoded(1)?;
+            if (pc == entry && matches!(region, Region::Body))
                 != matches!(*instruction, Instruction::RuleInit { .. })
             {
                 return None;
@@ -992,7 +1101,7 @@ impl<'p> Builder<'p> {
                     return is_parameter_block.then_some(BlockEnd::Passed);
                 }
                 Instruction::RuleReturn {} => {
-                    return (!is_parameter_block).then_some(BlockEnd::Passed);
+                    return matches!(region, Region::Body).then_some(BlockEnd::Passed);
                 }
                 Instruction::Load { dest, literal_idx } => {
                     let term = self.literal(literal_idx)?;
@@ -1124,10 +1233,153 @@ impl<'p> Builder<'p> {
                     let term = self.call(params.func_rule_index, Some(arguments))?;
                     decoder.write(params.dest, term)?;
                 }
+                Instruction::AnyOfNext {
+                    check,
+                    result,
+                    end_pc,
+                } => {
+                    // Skips the block up to `end_pc` if `check` is `true`.
+                    let end = usize::from(end_pc).checked_add(1)?;
+                    if check != result || end < next {
+                        return None;
+                    }
+                    let first = decoder.read(check)?;
+                    let second = self.branch(decoder, next, end)?;
+                    let term = self.either(first, second)?;
+                    if !self.guard(decoder, term, GuardMode::Condition)? {
+                        return Some(BlockEnd::Dead);
+                    }
+                    next = end;
+                }
+                Instruction::LoopStart { params_index } => {
+                    let params = program.instruction_data.get_loop_params(params_index)?;
+                    let end = usize::from(params.loop_end);
+                    let is_simple = params.mode == LoopMode::Any
+                        && usize::from(params.body_start) == next
+                        && end > next
+                        && matches!(
+                            *program.instructions.get(end.checked_sub(1)?)?,
+                            Instruction::LoopNext { .. }
+                        );
+                    if !is_simple {
+                        return None;
+                    }
+                    self.any_loop(decoder, params)?;
+                    next = end;
+                }
                 _ => return None,
             }
         }
-        None
+    }
+
+    /// Decodes a block that only checks one condition and returns that
+    /// condition. Registers the block writes are not readable afterwards.
+    fn branch(&mut self, decoder: &mut Decoder, start: usize, end: usize) -> Option<TermId> {
+        let mut inner = decoder.nested()?;
+        let passed = self.nested_block(&mut inner, start, end)?;
+        decoder.forget_writes(&inner)?;
+        match (passed, inner.steps.as_slice()) {
+            (false, _) => Some(self.boolean(false)),
+            (true, &[]) => Some(self.boolean(true)),
+            (true, &[Step::Guard(term, GuardMode::Condition)]) => Some(term),
+            _ => None,
+        }
+    }
+
+    /// Returns whether the block can pass.
+    fn nested_block(&mut self, inner: &mut Decoder, start: usize, end: usize) -> Option<bool> {
+        let region = Region::Nested { end };
+        match self.block(inner, u32::try_from(start).ok()?, region)? {
+            BlockEnd::Passed => Some(true),
+            // An error before the failing guard would fail more than the block.
+            BlockEnd::Dead => {
+                let mut terms = inner.steps.iter().map(|step| step.term());
+                (!terms.any(|term| self.is_fallible(term))).then_some(false)
+            }
+        }
+    }
+
+    /// Decodes an `Any` loop over a constant array.
+    fn any_loop(&mut self, decoder: &mut Decoder, params: &LoopStartParams) -> Option<()> {
+        let collection = decoder.read(params.collection)?;
+        let Value::Array(ref rows) = *self.constant_value(collection)? else {
+            return None;
+        };
+        let rows = rows.clone();
+        self.count_decoded(rows.len())?;
+        let start = usize::from(params.body_start);
+        let end = usize::from(params.loop_end).checked_sub(1)?;
+
+        if let Some((container, dest)) = self.key_probe(params, start, end) {
+            let container = decoder.read(container)?;
+            let keys: BTreeSet<Value> = rows.iter().cloned().collect();
+            let keys = self.constant(Value::from(keys))?;
+            let term = self.term(Op::AnyKey { container, keys })?;
+            for register in [params.key_reg, params.value_reg, dest] {
+                decoder.forget(register)?;
+            }
+            return decoder.write(params.result_reg, term);
+        }
+
+        if rows.len() > MAX_UNROLLED_ROWS {
+            return None;
+        }
+        decoder.write(params.result_reg, self.boolean(false))?;
+        let mut definitions = Vec::with_capacity(rows.len());
+        for (position, row) in rows.iter().enumerate() {
+            let mut inner = decoder.nested()?;
+            if params.key_reg != params.value_reg {
+                let key = self.constant(Value::from(position))?;
+                inner.write(params.key_reg, key)?;
+            }
+            let value = self.constant(row.clone())?;
+            inner.write(params.value_reg, value)?;
+            if self.nested_block(&mut inner, start, end)? {
+                definitions.push(Definition {
+                    parameters: Vec::new(),
+                    bodies: vec![Body {
+                        steps: mem::take(&mut inner.steps),
+                        value: self.boolean(true),
+                    }],
+                });
+            }
+            decoder.forget_writes(&inner)?;
+        }
+        let term = self.add_node(Node {
+            rule: None,
+            arguments: Vec::new(),
+            definitions,
+            index: None,
+            default: Some(self.boolean(false)),
+            early_exit: true,
+            inline: true,
+        })?;
+        if self.is_fallible(term) {
+            decoder.step(Step::Check(term))?;
+        }
+        decoder.write(params.result_reg, term)
+    }
+
+    /// Recognizes the loop body `dest := container[value]; guard dest` and
+    /// returns the registers of the container and of `dest`.
+    fn key_probe(&self, params: &LoopStartParams, start: usize, end: usize) -> Option<(u8, u8)> {
+        let &[Instruction::Index {
+            dest,
+            container,
+            key,
+        }, Instruction::Guard {
+            register,
+            mode: GuardMode::Condition,
+        }] = self.program.instructions.get(start..end)?
+        else {
+            return None;
+        };
+        let written = [params.key_reg, params.value_reg, params.result_reg, dest];
+        let is_probe = key == params.value_reg
+            && register == dest
+            && dest != params.result_reg
+            && !written.contains(&container);
+        is_probe.then_some((container, dest))
     }
 
     fn comparison(
@@ -1272,6 +1524,13 @@ impl<'p> Builder<'p> {
 
     /// Indexes the definitions on the path that selects the most of them.
     fn index_definitions(&mut self, node: &mut Node, definitions: &[Constraints]) -> Option<()> {
+        // Skipping a row must not skip an error it raises.
+        if node.inline {
+            let mut terms = node.definitions.iter().flat_map(Definition::terms);
+            if terms.any(|term| self.is_fallible(term)) {
+                return Some(());
+            }
+        }
         let mut counts: BTreeMap<TermId, usize> = BTreeMap::new();
         for key in definitions.iter().flat_map(BTreeMap::keys) {
             let count = counts.entry(*key).or_default();
@@ -1361,6 +1620,14 @@ impl<'p> Builder<'p> {
                 | Op::Contains {
                     collection: a,
                     value: b,
+                }
+                | Op::Either {
+                    first: a,
+                    second: b,
+                }
+                | Op::AnyKey {
+                    container: a,
+                    keys: b,
                 } => pending.extend([a, b]),
                 Op::Not(operand) => pending.push(operand),
                 Op::Call(node) => {
@@ -1432,6 +1699,17 @@ enum BlockEnd {
     Dead,
 }
 
+/// Code to decode and where it ends.
+#[derive(Clone, Copy)]
+enum Region {
+    /// Ends with `DestructuringSuccess`.
+    Parameters,
+    /// Starts with `RuleInit` and ends with `RuleReturn`.
+    Body,
+    /// Part of another region, up to but excluding `end`.
+    Nested { end: usize },
+}
+
 #[derive(Clone)]
 struct Decoder {
     /// Terms held by the registers; `None` is not readable.
@@ -1442,10 +1720,39 @@ struct Decoder {
     initialized: bool,
     /// Whether the result has been written since `RuleInit`.
     written: bool,
+    /// Number of enclosing branches and loops.
+    nesting: usize,
     steps: Vec<Step>,
 }
 
 impl Decoder {
+    /// State at the start of a nested block, without the steps before it.
+    fn nested(&self) -> Option<Self> {
+        let nesting = self.nesting.checked_add(1)?;
+        (nesting <= MAX_NESTING).then(|| Self {
+            registers: self.registers.clone(),
+            nesting,
+            steps: Vec::new(),
+            ..*self
+        })
+    }
+
+    /// Makes the registers that a nested block has written unreadable. `None`
+    /// if it has written the result.
+    fn forget_writes(&mut self, inner: &Self) -> Option<()> {
+        for (register, after) in self.registers.iter_mut().zip(&inner.registers) {
+            if *register != *after {
+                *register = None;
+            }
+        }
+        (inner.written == self.written).then_some(())
+    }
+
+    fn forget(&mut self, register: u8) -> Option<()> {
+        self.write(register, 0)?;
+        *self.registers.get_mut(usize::from(register))? = None;
+        Some(())
+    }
     fn read(&self, register: u8) -> Option<TermId> {
         self.registers.get(usize::from(register)).copied().flatten()
     }
@@ -1546,22 +1853,22 @@ fn longest_call_chain(program: &Program) -> Option<usize> {
 /// Finds the rules that consist of supported instructions, transitively.
 struct Support<'p> {
     program: &'p Program,
-    known: BTreeMap<u16, bool>,
-    /// Instructions belonging to supported rules.
-    covered: Vec<bool>,
+    /// The instructions of supported rules; `None` for other rules.
+    known: BTreeMap<u16, Option<Vec<usize>>>,
 }
 
 impl Support<'_> {
     fn rule(&mut self, rule: u16) -> bool {
-        if let Some(&known) = self.known.get(&rule) {
-            return known;
+        if let Some(known) = self.known.get(&rule) {
+            return known.is_some();
         }
-        let supported = self.scan(rule).is_some();
-        self.known.insert(rule, supported);
+        let own = self.scan(rule);
+        let supported = own.is_some();
+        self.known.insert(rule, own);
         supported
     }
 
-    fn scan(&mut self, rule: u16) -> Option<()> {
+    fn scan(&mut self, rule: u16) -> Option<Vec<usize>> {
         let program = self.program;
         let info = program.rule_infos.get(usize::from(rule))?;
         if !is_plain_rule(info) {
@@ -1603,16 +1910,16 @@ impl Support<'_> {
                     | Instruction::Contains { .. }
                     | Instruction::Not { .. }
                     | Instruction::AssertEq { .. }
-                    | Instruction::Guard { .. } => {}
+                    | Instruction::Guard { .. }
+                    | Instruction::AnyOfNext { .. }
+                    | Instruction::LoopStart { .. }
+                    | Instruction::LoopNext { .. } => {}
                     _ => return None,
                 }
                 pc = pc.checked_add(1)?;
             }
         }
-        for pc in own {
-            *self.covered.get_mut(pc)? = true;
-        }
-        Some(())
+        Some(own)
     }
 }
 
@@ -1638,7 +1945,7 @@ fn plan_rule(
 }
 
 /// Builds plans for the supported rules and functions that are called from
-/// entry points or from unsupported rules.
+/// entry points or from rules without a plan.
 pub fn build_plans(program: &Program) -> Vec<Option<Rc<Plan>>> {
     let mut plans = vec![None; program.rule_infos.len()];
     let Some(call_chain) = longest_call_chain(program) else {
@@ -1647,7 +1954,6 @@ pub fn build_plans(program: &Program) -> Vec<Option<Rc<Plan>>> {
     let mut support = Support {
         program,
         known: BTreeMap::new(),
-        covered: vec![false; program.instructions.len()],
     };
     for rule in 0..program.rule_infos.len() {
         if let Ok(rule) = u16::try_from(rule) {
@@ -1655,21 +1961,34 @@ pub fn build_plans(program: &Program) -> Vec<Option<Rc<Plan>>> {
         }
     }
 
+    let covered: BTreeSet<usize> = support
+        .known
+        .values()
+        .flatten()
+        .flatten()
+        .copied()
+        .collect();
+    let callee_at = |pc: usize| callee_of(program, program.instructions.get(pc)?);
+    let mut pending: Vec<_> = (0..program.instructions.len())
+        .filter(|pc| !covered.contains(pc))
+        .filter_map(callee_at)
+        .collect();
     let mut attempted = BTreeSet::new();
     let mut decoded = 0;
-    for (instruction, &covered) in program.instructions.iter().zip(&support.covered) {
-        if covered {
-            continue;
-        }
-        let Some((rule, argument_count)) = callee_of(program, instruction) else {
+    while let Some((rule, argument_count)) = pending.pop() {
+        let Some(code) = support.known.get(&rule).and_then(Option::as_ref) else {
             continue;
         };
-        if support.known.get(&rule) != Some(&true) || !attempted.insert(rule) {
+        if !attempted.insert(rule) {
             continue;
         }
+        let plan = plan_rule(program, rule, argument_count, call_chain, &mut decoded);
+        if plan.is_none() {
+            // The original instructions run and call these.
+            pending.extend(code.iter().copied().filter_map(callee_at));
+        }
         if let Some(entry) = plans.get_mut(usize::from(rule)) {
-            *entry =
-                plan_rule(program, rule, argument_count, call_chain, &mut decoded).map(Rc::new);
+            *entry = plan.map(Rc::new);
         }
     }
     plans

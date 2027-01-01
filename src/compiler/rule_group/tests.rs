@@ -1773,6 +1773,137 @@ mod second_round_lowered {
         }
     }
 
+    /// The plans of the lowered program, after checking that it has branches
+    /// or loops and that the plan of the entry rule covers them.
+    #[cfg(feature = "bench-fold-inline")]
+    fn assert_lowered_is_planned(policy: &str, datas: &[Value], inputs: &[Value], max: usize) {
+        use crate::rvm::Instruction;
+        let on = compile(policy, true);
+        assert!(is_grouped(&on.report), "{:#?}", on.report);
+        assert!(on.program.instructions.iter().any(|instruction| matches!(
+            instruction,
+            Instruction::AnyOfNext { .. } | Instruction::LoopStart { .. }
+        )));
+        let plans = with_decision_plans(&on.program);
+        let plans = plans.derived.decision_plans.iter().flatten().count();
+        // Everything is inlined into the plan of the entry rule.
+        assert_eq!(plans, 1, "{policy}");
+        let stats = differential(policy, datas, inputs, true);
+        assert!(stats.true_results > 0 && stats.true_results < stats.checked);
+        for data in datas {
+            limit_sweep(policy, data, inputs, max);
+        }
+    }
+
+    #[cfg(feature = "bench-fold-inline")]
+    const RELATION: &str = "package t\nimport rego.v1\ndefault allow := false\nin_entity(a, b) if a == b\nin_entity(a, b) if data.ancestors[a][b]\n";
+
+    #[cfg(feature = "bench-fold-inline")]
+    #[test]
+    fn lowered_relations_have_plans() {
+        let datas: Vec<Value> = [
+            r#"{}"#,
+            r#"{"ancestors": {"u": {"t2": true, "x": 1}, "v": {"t1": false}, "w": {"a": 1, "b": 1, "c": 1, "d": 1, "e": 1, "f": 1, "g": 1, "h": 1, "i": 1, "j": 1, "k": 1, "t3": null}}}"#,
+            r#"{"ancestors": {"u": ["t2"], "v": "t1", "t1": {}}}"#,
+        ]
+        .iter()
+        .map(|text| Value::from_json_str(text).unwrap())
+        .collect();
+        let inputs = [
+            r#"{"p": "t0"}"#,
+            r#"{"p": "t3"}"#,
+            r#"{"p": "u"}"#,
+            r#"{"p": "v"}"#,
+            r#"{"p": "w"}"#,
+            r#"{"p": 1}"#,
+            "{}",
+        ]
+        .map(|text| Value::from_json_str(text).unwrap());
+        for count in [4, 10, 40] {
+            let mut policy = RELATION.to_string();
+            for index in 0..count {
+                policy.push_str(&format!("allow if in_entity(input.p, \"t{index}\")\n"));
+            }
+            assert_lowered_is_planned(&policy, &datas, &inputs, 90);
+        }
+    }
+
+    /// A row that raises an error fails the whole body in strict mode, even
+    /// when a later row matches.
+    #[cfg(feature = "bench-fold-inline")]
+    #[test]
+    fn errors_in_loop_rows_match_original() {
+        use crate::rvm::Instruction;
+        let mut policy = RELATION.to_string();
+        for (index, group) in ["m0", "m1", "m2", "m0", "m1", "m2"].iter().enumerate() {
+            policy.push_str(&format!(
+                "allow if {{\n in_entity(input.p, \"{group}\")\n in_entity(input.r, \"f{}\")\n owner := data.entities[input.r].owner\n in_entity(owner, \"g{index}\")\n}}\n",
+                index % 2
+            ));
+        }
+        let data = Value::from_json_str(
+            r#"{"ancestors": {"u": {"m2": true}, "v": {"m1": true}, "r": {"f1": true}, "o": {"g1": true, "g5": true}}, "entities": {"r": {"owner": "o"}, "f0": {"owner": "g2"}, "f1": {"owner": "a"}}}"#,
+        )
+        .unwrap();
+        let inputs = gen_inputs(
+            &[
+                (
+                    "p",
+                    &[r#""u""#, r#""v""#, r#""a""#, r#""m2""#, "3", "9", "null"],
+                ),
+                ("r", &[r#""r""#, r#""f0""#, r#""f1""#, "MISSING"]),
+            ],
+            40,
+            91,
+        );
+        assert_lowered_is_planned(&policy, core::slice::from_ref(&data), &inputs, 90);
+
+        // Lowering leaves out comparisons that can raise errors, but other
+        // programs may have them: `<`, with a number in some of the rows.
+        let mut program = (*compile(&policy, true).program).clone();
+        let mut edited = 0;
+        for instruction in &mut program.instructions {
+            if let Instruction::Eq { dest, left, right } = *instruction {
+                *instruction = Instruction::Lt { dest, left, right };
+                edited += 1;
+            }
+        }
+        assert!(edited > 0);
+        for literal in &mut program.literals {
+            if matches!(*literal, Value::Array(_)) {
+                let rows = literal.to_string().replace("\"m0\"", "3");
+                *literal = Value::from_json_str(&rows).unwrap();
+            }
+        }
+        assert!(program
+            .instructions
+            .iter()
+            .any(|instruction| matches!(instruction, Instruction::LoopStart { .. })));
+        let original = Arc::new(program);
+        let planned = with_decision_plans(&original);
+        assert!(planned.derived.decision_plans.iter().flatten().count() > 0);
+        let mut results = Vec::new();
+        for input in &inputs {
+            for strict in [false, true] {
+                let expected = run_modes(&original, &data, input, strict);
+                assert_eq!(
+                    run_modes(&planned, &data, input, strict),
+                    expected,
+                    "{input} {strict}"
+                );
+                results.push(expected);
+            }
+            for limit in 0..90 {
+                let mode = ExecutionMode::RunToCompletion;
+                assert_plans_agree(&original, &planned, &data, input, mode, limit);
+            }
+        }
+        // Strict errors make a difference.
+        assert!(results.chunks(2).any(|pair| pair[0] != pair[1]));
+        let allowed = [Ok(Value::from(true)), Ok(Value::from(true))];
+        assert!(results.contains(&allowed));
+    }
+
     /// Bug B: lowering never needs more instructions than the original.
     #[test]
     fn instruction_limit_never_exceeded_by_lowering() {

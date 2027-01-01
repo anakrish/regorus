@@ -625,6 +625,21 @@ fn plans_are_rebuilt_after_loading_and_ignored_when_stale() {
         .position(|literal| *literal == Value::from("list"))
         .expect("literal");
     edited.literals[position] = Value::from("browse");
+    let mut with_loop = (*program).clone();
+    with_loop
+        .instruction_data
+        .add_loop_params(crate::rvm::instructions::LoopStartParams {
+            mode: crate::rvm::instructions::LoopMode::Any,
+            collection: 0,
+            key_reg: 0,
+            value_reg: 0,
+            result_reg: 0,
+            body_start: 0,
+            loop_end: 0,
+        });
+    for (program, is_current) in [(&*program, true), (&edited, false), (&with_loop, false)] {
+        assert_eq!(program.derived.is_current(program), is_current);
+    }
     let edited = Arc::new(edited);
     let data = json(r#"{"ancestors": {"ann": {"admins": true}}}"#);
     for (action, expected) in [("list", FALSE), ("browse", TRUE)] {

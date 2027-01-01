@@ -8,6 +8,7 @@ use super::types::{ComprehensionMode, LiteralOrRegister, LoopMode};
 /// Loop parameters stored in program's instruction data table
 #[repr(C)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "bench-fold-inline", derive(PartialEq))]
 pub struct LoopStartParams {
     /// Loop mode (Existential/Universal/Comprehension types)
     pub mode: LoopMode,

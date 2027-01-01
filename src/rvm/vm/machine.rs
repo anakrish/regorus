@@ -16,6 +16,8 @@ use crate::utils::limits::{
 use crate::value::ResumeJsonError;
 use crate::value::Value;
 use crate::CompiledPolicy;
+#[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
+use alloc::boxed::Box;
 use alloc::collections::{btree_map::Entry, BTreeMap, VecDeque};
 use alloc::ffi::CString;
 #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
@@ -61,7 +63,7 @@ pub struct RegoVM {
     /// Registers for storing values during execution
     pub(super) registers: Vec<Value>,
     #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
-    pub(super) entry_plan: Option<super::entry::EntryPlan>,
+    pub(super) entry_plan: Option<Box<super::entry::EntryPlan>>,
 
     /// Program counter
     pub(super) pc: usize,
@@ -405,7 +407,7 @@ impl RegoVM {
         self.program = program.clone();
         #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
         {
-            self.entry_plan = super::entry::EntryPlan::build(&program);
+            self.entry_plan = super::entry::EntryPlan::build(&program).map(Box::new);
         }
         #[cfg(any(
             feature = "bench-rule-index",

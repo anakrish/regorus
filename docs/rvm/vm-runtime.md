@@ -79,14 +79,16 @@ fields to responsibilities.
 
 The opt-in `bench-entry-fast` feature recognizes an isolated complete entry
 rule when the VM loads the program. `execute()` can then bypass general rule
-call and cache setup for a default-only rule or a single straight-line body.
-For verified string equality or constant-set membership guards with a
-constant true result, the plan borrows the input and literal keys directly
-and fuses the result epilogue. It charges the exact executed prefix, falling
-back to individual instructions when the budget might be exhausted. The
-bytecode is unchanged. Unsupported rules, suspendable execution, timer or
-allocator limits, and instruction-observing modes do not use the entry fast
-path.
+call and cache setup for default-only rules and complete rules with one
+straight-line body per definition. It evaluates definitions in order,
+preserving conflict handling and the compiler's early-exit flag.
+For verified guards with a constant true result, the plan can borrow short
+input and data paths, including an input field used as an index, and fuse
+the result epilogue. It charges the exact executed prefix, falling back to
+individual instructions for tight budgets or strict comparison errors.
+The bytecode is unchanged. Indexed rule dispatch, unsupported rules,
+suspendable execution, timer or allocator limits, and instruction-observing
+modes do not use the entry fast path.
 
 ### Value comparisons and output
 

@@ -11,12 +11,23 @@ use super::errors::Result;
 use super::machine::RegoVM;
 use super::rules::MAX_SUPPORTED_NATIVE_RULE_DEPTH;
 
+mod paths;
+use paths::PathChecks;
+
 /// Verified against the actual program on load. The program is shared and
 /// cannot be edited while installed in the VM.
 #[derive(Clone, Debug)]
 pub(super) struct EntryPlan {
     call: EntryCall,
-    input_checks: Option<InputChecks>,
+    checks: Option<Checks>,
+    remaining: Vec<Definition>,
+    early_exit: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Definition {
+    body: Body,
+    checks: Option<Checks>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -24,6 +35,7 @@ pub(super) struct EntryCall {
     dest: u8,
     default_literal: Option<u16>,
     body: Option<Body>,
+    multiple: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -43,6 +55,21 @@ struct InputChecks {
 enum InputTest {
     EqualsString(u16),
     InSet(u16),
+}
+
+#[derive(Clone, Debug)]
+enum Checks {
+    Input(InputChecks),
+    Paths(PathChecks),
+}
+
+impl Checks {
+    fn evaluate(&self, vm: &RegoVM, limit: usize) -> Option<(bool, usize)> {
+        match *self {
+            Self::Input(ref checks) => checks.evaluate(&vm.program, &vm.input, limit),
+            Self::Paths(ref checks) => checks.evaluate(vm, limit),
+        }
+    }
 }
 
 impl InputChecks {
@@ -139,15 +166,15 @@ impl InputChecks {
         Some(Self { tests })
     }
 
-    fn evaluate(&self, program: &Program, input: &Value, limit: usize) -> Option<(Value, usize)> {
-        // CallRule, RuleInit, LoadInput, Return; four instructions per comparison
+    fn evaluate(&self, program: &Program, input: &Value, limit: usize) -> Option<(bool, usize)> {
+        // RuleInit and LoadInput; four instructions per comparison
         // and four more for the true-result tail. For a tight budget use the
         // regular dispatcher, which reports the precise failing PC.
-        let full_cost = self.tests.len().saturating_mul(4).saturating_add(8);
+        let full_cost = self.tests.len().saturating_mul(4).saturating_add(6);
         if full_cost > limit {
             return None;
         }
-        let mut cost = 4_usize;
+        let mut cost = 2_usize;
         for &(key, test) in &self.tests {
             let key = program.literals.get(usize::from(key))?;
             let leaf = &input[key];
@@ -168,10 +195,10 @@ impl InputChecks {
             };
             cost = cost.saturating_add(4);
             if !passed {
-                return Some((Value::Undefined, cost));
+                return Some((false, cost));
             }
         }
-        Some((Value::Bool(true), full_cost))
+        Some((true, full_cost))
     }
 }
 
@@ -193,59 +220,117 @@ impl EntryPlan {
             return None;
         }
 
-        let (body, input_checks) = match rule.definitions.len() {
-            0 => (None, None),
-            1 if rule
-                .destructuring_blocks
-                .first()
-                .is_none_or(Option::is_none) =>
-            {
-                let &[init_pc] = rule.definitions.first()?.as_slice() else {
-                    return None;
-                };
-                if rule.result_reg >= rule.num_registers || init_pc < 2 {
-                    return None;
-                }
-                let start_pc = init_pc.checked_add(1)?;
-                if !matches!(
-                    program.instructions.get(usize::try_from(init_pc).ok()?),
-                    Some(&RuleInit { result_reg, .. }) if result_reg == rule.result_reg
-                ) {
-                    return None;
-                }
-                let instructions = program
-                    .instructions
-                    .get(usize::try_from(start_pc).ok()?..)?;
-                let end = instructions.iter().position(|&op| !straight_line(op))?;
-                if !matches!(instructions.get(end), Some(&RuleReturn {})) {
-                    return None;
-                }
-                let input_checks = InputChecks::build(
-                    program,
-                    instructions.get(..=end)?,
-                    rule.result_reg,
-                    rule.num_registers,
-                );
-                (
-                    Some(Body {
-                        init_pc,
-                        start_pc,
-                        result: rule.result_reg,
-                        registers: rule.num_registers,
-                    }),
-                    input_checks,
-                )
-            }
-            _ => return None,
-        };
-        Some(Self {
+        // Indexed dispatch can skip definitions and account for them differently.
+        #[cfg(feature = "bench-rule-index")]
+        if program
+            .derived
+            .rule_index_plans
+            .get(usize::from(rule_index))
+            .is_some_and(Option::is_some)
+        {
+            return None;
+        }
+        let mut plan = Self {
             call: EntryCall {
                 dest,
                 default_literal: rule.default_literal_index,
-                body,
+                body: None,
+                multiple: rule.definitions.len() > 1,
             },
-            input_checks,
-        })
+            checks: None,
+            remaining: Vec::new(),
+            early_exit: rule.early_exit_on_first_success,
+        };
+        for (index, definition) in rule.definitions.iter().enumerate() {
+            let &[init_pc] = definition.as_slice() else {
+                return None;
+            };
+            if rule.result_reg >= rule.num_registers
+                || init_pc < 2
+                || rule
+                    .destructuring_blocks
+                    .get(index)
+                    .is_some_and(Option::is_some)
+            {
+                return None;
+            }
+            let start_pc = init_pc.checked_add(1)?;
+            if !matches!(
+                program.instructions.get(usize::try_from(init_pc).ok()?),
+                Some(&RuleInit { result_reg, .. }) if result_reg == rule.result_reg
+            ) {
+                return None;
+            }
+            let instructions = program
+                .instructions
+                .get(usize::try_from(start_pc).ok()?..)?;
+            let end = instructions.iter().position(|&op| !straight_line(op))?;
+            if !matches!(instructions.get(end), Some(&RuleReturn {})) {
+                return None;
+            }
+            let instructions = instructions.get(..=end)?;
+            let checks =
+                InputChecks::build(program, instructions, rule.result_reg, rule.num_registers)
+                    .map(Checks::Input)
+                    .or_else(|| {
+                        PathChecks::build(
+                            program,
+                            instructions,
+                            rule.result_reg,
+                            rule.num_registers,
+                        )
+                        .map(Checks::Paths)
+                    });
+            let body = Body {
+                init_pc,
+                start_pc,
+                result: rule.result_reg,
+                registers: rule.num_registers,
+            };
+            if index == 0 {
+                plan.call.body = Some(body);
+                plan.checks = checks;
+            } else {
+                plan.remaining.push(Definition { body, checks });
+            }
+        }
+        if plan
+            .remaining
+            .iter()
+            .any(|definition| definition.checks.is_none())
+        {
+            plan.checks = None;
+        }
+        Some(plan)
+    }
+
+    fn evaluate(&self, vm: &RegoVM) -> Option<(Value, usize)> {
+        // Reserve the entry CallRule and Return budget before running each body.
+        let limit = vm.max_instructions.checked_sub(2)?;
+        let (mut succeeded, mut cost) = self.checks.as_ref()?.evaluate(vm, limit)?;
+        if !(self.early_exit && succeeded) {
+            for definition in &self.remaining {
+                let (answer, charged) = definition
+                    .checks
+                    .as_ref()?
+                    .evaluate(vm, limit.checked_sub(cost)?)?;
+                cost = cost.saturating_add(charged);
+                // Fused bodies can produce only true or Undefined, so no
+                // inconsistency is possible and a failed body cannot replace true.
+                if answer {
+                    succeeded = true;
+                    if self.early_exit {
+                        break;
+                    }
+                }
+            }
+        }
+        let value = if succeeded {
+            Value::Bool(true)
+        } else {
+            Value::Undefined
+        };
+        Some((value, cost.saturating_add(2)))
     }
 }
 
@@ -313,8 +398,7 @@ impl RegoVM {
         if let Some((value, cost)) = self
             .entry_plan
             .as_ref()
-            .and_then(|entry| entry.input_checks.as_ref())
-            .and_then(|checks| checks.evaluate(&self.program, &self.input, self.max_instructions))
+            .and_then(|entry| entry.evaluate(self))
         {
             self.executed_instructions = cost;
             #[cfg(test)]
@@ -331,16 +415,21 @@ impl RegoVM {
             let mut window = self.new_register_window();
             window.resize(usize::from(body.registers), Value::Undefined);
             let caller = mem::replace(&mut self.registers, window);
-            let result = self.execute_fast_entry_body(body);
+            let result = if plan.multiple {
+                self.execute_fast_entry_definitions(body)
+            } else {
+                self.execute_fast_entry_body(body)
+                    .map(|(_, value)| Some(value))
+            };
             let used_window = mem::replace(&mut self.registers, caller);
             self.return_register_window(used_window);
             result?
         } else {
-            Value::Undefined
+            Some(Value::Undefined)
         };
 
         self.pc = 0;
-        let value = self.entry_value(plan, value);
+        let value = value.map_or(Value::Undefined, |value| self.entry_value(plan, value));
         self.set_register(plan.dest, value.clone())?;
         self.pc = 1;
         self.charge_instruction()?; // Return
@@ -358,7 +447,35 @@ impl RegoVM {
         }
     }
 
-    fn execute_fast_entry_body(&mut self, body: Body) -> Result<Value> {
+    fn execute_fast_entry_definitions(&mut self, first: Body) -> Result<Option<Value>> {
+        let mut successful = None;
+        let mut body = first;
+        let mut position = 0_usize;
+        loop {
+            let (succeeded, value) = self.execute_fast_entry_body(body)?;
+            let entry = self.entry_plan.as_ref();
+            if succeeded && !matches!(value, Value::Undefined) {
+                if let Some(ref previous) = successful {
+                    if *previous != value {
+                        // An inconsistent rule returns Undefined, not the default.
+                        return Ok(None);
+                    }
+                } else if entry.is_some_and(|plan| plan.early_exit) {
+                    return Ok(Some(value));
+                } else {
+                    successful = Some(value.clone());
+                }
+            }
+            let Some(next) = entry.and_then(|plan| plan.remaining.get(position)) else {
+                return Ok(Some(successful.unwrap_or(value)));
+            };
+            position = position.saturating_add(1);
+            body = next.body;
+            self.registers.fill(Value::Undefined);
+        }
+    }
+
+    fn execute_fast_entry_body(&mut self, body: Body) -> Result<(bool, Value)> {
         self.pc = self.convert_pc(body.init_pc, "jump target")?;
         self.charge_instruction()?; // RuleInit: the fresh window is already Undefined.
         match self.jump_to(body.start_pc) {
@@ -366,7 +483,7 @@ impl RegoVM {
             // Even a failing body can leave a result in its result register.
             // RuleReturn without a call context breaks rather than asserting
             // on Undefined; either way the caller reads this register.
-            _ => self.take_register(body.result),
+            result => Ok((result.is_ok(), self.take_register(body.result)?)),
         }
     }
 }
@@ -423,7 +540,7 @@ mod tests {
             ),
             true,
         );
-        assert!(fast.entry_plan.as_ref().unwrap().input_checks.is_some());
+        assert!(fast.entry_plan.as_ref().unwrap().checks.is_some());
         for (json, expected) in [
             (r#"{"action":"read","enabled":"yes"}"#, true),
             (r#"{"action":"read","enabled":true}"#, false),
@@ -473,7 +590,7 @@ mod tests {
             ),
             true,
         );
-        assert!(fast.entry_plan.as_ref().unwrap().input_checks.is_some());
+        assert!(fast.entry_plan.as_ref().unwrap().checks.is_some());
         for (json, expected) in [
             (r#"{"key":"read"}"#, true),
             (r#"{"key":7}"#, true),
@@ -496,10 +613,6 @@ mod tests {
                 Value::from(1),
             ),
             (
-                "default allow := true\nallow := 1 if input.x\nallow := 2 if input.y",
-                Value::Undefined,
-            ),
-            (
                 "default allow := false\nallow if split(input.x, \",\")",
                 Value::Bool(false),
             ),
@@ -509,6 +622,143 @@ mod tests {
             plain.set_strict_builtin_errors(true);
             let input = Value::from_json_str(r#"{"x":true,"y":true}"#).unwrap();
             assert_eq!(compare(&mut fast, &mut plain, input), Some(expected));
+        }
+    }
+
+    fn check_limits(fast: &mut RegoVM, plain: &mut RegoVM, input: Value, expected: Value) {
+        fast.set_max_instructions(usize::MAX);
+        plain.set_max_instructions(usize::MAX);
+        assert_eq!(compare(fast, plain, input.clone()), Some(expected.clone()));
+        let exact = plain.executed_instructions;
+        for limit in 0..=exact {
+            fast.set_max_instructions(limit);
+            plain.set_max_instructions(limit);
+            assert_eq!(
+                compare(fast, plain, input.clone()),
+                (limit == exact).then(|| expected.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn multiple_fused_definitions_preserve_order_and_early_exit() {
+        let program = compile(
+            r#"default allow := false
+allow if { input.action == "read"; input.group == "admin" }
+allow if { input.action == "read"; data.ancestors[input.group].admin }"#,
+            &["data.p.allow"],
+        );
+        assert!(
+            program
+                .rule_infos
+                .first()
+                .unwrap()
+                .early_exit_on_first_success
+        );
+        for early_exit in [true, false] {
+            let mut program = (*program).clone();
+            program
+                .rule_infos
+                .first_mut()
+                .unwrap()
+                .early_exit_on_first_success = early_exit;
+            let (mut fast, mut plain) = pair(Arc::new(program), true);
+            assert!(fast.entry_plan.as_ref().unwrap().checks.is_some());
+            assert!(fast
+                .entry_plan
+                .as_ref()
+                .unwrap()
+                .remaining
+                .first()
+                .unwrap()
+                .checks
+                .is_some());
+            let data = Value::from_json_str(
+                r#"{"ancestors":{"member":{"admin":true},"guest":{"admin":false}}}"#,
+            )
+            .unwrap();
+            for vm in [&mut fast, &mut plain] {
+                vm.set_data(data.clone()).unwrap();
+            }
+            for (json, expected) in [
+                (r#"{"action":"read","group":"admin"}"#, true),
+                (r#"{"action":"read","group":"member"}"#, true),
+                (r#"{"action":"read","group":"guest"}"#, false),
+                (r#"{"action":"write","group":"member"}"#, false),
+                (r#"{"action":"read"}"#, false),
+            ] {
+                check_limits(
+                    &mut fast,
+                    &mut plain,
+                    Value::from_json_str(json).unwrap(),
+                    Value::Bool(expected),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multiple_definitions_keep_conflicts_and_prior_successes() {
+        let (mut fast, mut plain) = pair(
+            compile(
+                "default allow := 9\nallow := 1 if input.x\nallow := 2 if input.y",
+                &["data.p.allow"],
+            ),
+            true,
+        );
+        for (json, expected) in [
+            (r#"{"x":true,"y":true}"#, Value::Undefined),
+            (r#"{"x":true}"#, Value::from(1)),
+            (r#"{"y":true}"#, Value::from(2)),
+            ("{}", Value::from(9)),
+        ] {
+            check_limits(
+                &mut fast,
+                &mut plain,
+                Value::from_json_str(json).unwrap(),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn fused_paths_preserve_typed_comparisons_and_strict_errors() {
+        let (mut fast, mut plain) = pair(
+            compile(
+                r#"default allow := false
+allow if { data.entities[input.principal].age >= 18; input.context.count < 100 }"#,
+                &["data.p.allow"],
+            ),
+            true,
+        );
+        assert!(matches!(
+            fast.entry_plan.as_ref().unwrap().checks,
+            Some(super::Checks::Paths(_))
+        ));
+        let data = Value::from_json_str(
+            r#"{"entities":{"adult":{"age":18},"minor":{"age":17},"wrong":{"age":"18"}}}"#,
+        )
+        .unwrap();
+        for strict in [false, true] {
+            for vm in [&mut fast, &mut plain] {
+                vm.set_data(data.clone()).unwrap();
+                vm.set_strict_builtin_errors(strict);
+            }
+            for (json, expected) in [
+                (r#"{"principal":"adult","context":{"count":8}}"#, true),
+                (r#"{"principal":"adult","context":{"count":100}}"#, false),
+                (r#"{"principal":"adult","context":{"count":null}}"#, !strict),
+                (r#"{"principal":"minor","context":{"count":8}}"#, false),
+                (r#"{"principal":"wrong","context":{"count":8}}"#, !strict),
+                (r#"{"principal":"missing","context":{"count":8}}"#, false),
+            ] {
+                check_limits(
+                    &mut fast,
+                    &mut plain,
+                    Value::from_json_str(json).unwrap(),
+                    Value::Bool(expected),
+                );
+            }
         }
     }
 

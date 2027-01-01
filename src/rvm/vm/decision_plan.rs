@@ -25,6 +25,11 @@
 //!   `prepared_input`).
 //! - Definitions of a node that require one `input` path to be one of a few
 //!   strings are indexed on that path. Guards the index answers are dropped.
+//! - Cheap guards of a rule body are tested first. This is not observable: an
+//!   error in the body of a rule or function only fails that body.
+//! - Definitions that all give the same constant run until the first success.
+//! - A call that is only tested and whose definitions have one guard each is
+//!   replaced by these guards.
 //!
 //! Evaluation borrows from `input`, `data` and the plan and does not touch the
 //! VM until it has a result. Whenever it cannot finish (instruction limit) or
@@ -44,7 +49,8 @@
 //! the whole program can reach the call depth limit.
 //!
 //! Evaluation charges one instruction per entered definition and per entered
-//! `else` body, which the original instructions always exceed.
+//! `else` body, which the original instructions always exceed. Calls that are
+//! only tested and reduce to their guards are not charged.
 
 use crate::rvm::instructions::{
     FunctionCallParams, GuardMode, Instruction, LiteralOrRegister, LoopMode, LoopStartParams,
@@ -59,6 +65,7 @@ use alloc::vec::Vec;
 use core::mem;
 
 use super::data_index::Table;
+use super::execution_model::ExecutionState;
 use super::machine::RegoVM;
 use super::rules::MAX_SUPPORTED_NATIVE_RULE_DEPTH;
 
@@ -84,6 +91,10 @@ const MAX_UNROLLED_ROWS: usize = 32;
 const MAX_NESTING: usize = 8;
 /// Arguments a `FunctionCall` instruction can pass.
 const MAX_ARGUMENTS: usize = 8;
+/// Estimated cost of every term that contains a call.
+const CALL_COST: u32 = 1 << 16;
+/// Deepest search for an argument in a term.
+const MAX_ARGUMENT_DEPTH: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Comparison {
@@ -122,10 +133,20 @@ enum Op {
         /// Index into `RegoVM::data_tables`.
         table: u16,
     },
+    /// `Index` of `input` with a constant key, by index into
+    /// `Plan::constants`. Only in finished plans.
+    Field(u32),
     Compare {
         comparison: Comparison,
         left: TermId,
         right: TermId,
+    },
+    /// Equality or inequality with a constant string, by index into
+    /// `Plan::constants`. Only in finished plans.
+    IsText {
+        value: TermId,
+        text: u32,
+        expected: bool,
     },
     Contains {
         collection: TermId,
@@ -259,24 +280,23 @@ pub struct Plan {
 // Evaluation
 // ---------------------------------------------------------------------------
 
-enum Stop {
-    /// A guard failed: the enclosing body or loop row fails.
-    Fail,
-    /// An error was raised: the enclosing body of a rule or function fails.
-    Error,
-    /// The original instructions must run.
-    Fallback,
-}
+/// Evaluation stopped: an error was raised or, if `Session::fallback` is set,
+/// the original instructions must run. Has no size, so that the results of the
+/// evaluator fit in a register.
+struct Stopped;
 
-struct Session<'a, 's> {
+type Evaluated<T> = Result<T, Stopped>;
+
+/// `SHARED`: equal strings are always the same allocation (see
+/// `prepared_input`). A parameter, so that other inputs do not pay for it.
+struct Session<'a, 's, const SHARED: bool> {
     plan: &'a Plan,
     input: &'a Value,
     data: &'a Value,
     data_tables: &'a [Option<Table>],
-    /// Tables by address, if equal strings are always the same allocation
-    /// (see [`super::prepared_input`]).
+    /// Tables by address. Only used if `SHARED`.
     #[cfg(feature = "bench-prepared-input")]
-    shared: Option<&'a [Option<Table>]>,
+    address_tables: &'a [Option<Table>],
     arguments: [&'a Value; MAX_ARGUMENTS],
     rule_cache: &'a [(bool, Value)],
     strict: bool,
@@ -285,6 +305,7 @@ struct Session<'a, 's> {
     symbol: Option<(u32, Option<u32>)>,
     charged: usize,
     budget: usize,
+    fallback: bool,
 }
 
 const fn boolean(value: bool) -> &'static Value {
@@ -399,44 +420,41 @@ fn at<T>(items: &[T], index: u32) -> Option<&T> {
     items.get(usize::try_from(index).ok()?)
 }
 
-impl<'a> Session<'a, '_> {
-    fn value(&mut self, id: TermId) -> Result<&'a Value, Stop> {
-        let plan = self.plan;
-        let term = at(&plan.terms, id).ok_or(Stop::Fallback)?;
-        match term.op {
-            Op::Constant(index) => return at(&plan.constants, index).ok_or(Stop::Fallback),
-            Op::Input => return Ok(self.input),
-            Op::Data => return Ok(self.data),
-            Op::Argument(index) => {
-                return self
-                    .arguments
-                    .get(usize::from(index))
-                    .copied()
-                    .ok_or(Stop::Fallback)
-            }
-            _ => {}
+impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
+    #[cold]
+    const fn fall_back(&mut self) -> Stopped {
+        self.fallback = true;
+        Stopped
+    }
+
+    fn constant(&mut self, index: u32) -> Evaluated<&'a Value> {
+        at(&self.plan.constants, index).ok_or_else(|| self.fall_back())
+    }
+
+    fn value(&mut self, id: TermId) -> Evaluated<&'a Value> {
+        let Some(&Term { op, slot }) = at(&self.plan.terms, id) else {
+            return Err(self.fall_back());
+        };
+        if slot == NO_SLOT {
+            return self.compute(op);
         }
-        if term.slot == NO_SLOT {
-            return self.compute(term.op);
-        }
-        if let Some(&Some(value)) = at(self.slots, term.slot) {
+        if let Some(&Some(value)) = at(self.slots, slot) {
             return Ok(value);
         }
-        let value = self.compute(term.op)?;
-        let slot = usize::try_from(term.slot).map_err(|_| Stop::Fallback)?;
-        *self.slots.get_mut(slot).ok_or(Stop::Fallback)? = Some(value);
+        let value = self.compute(op)?;
+        let known = usize::try_from(slot)
+            .ok()
+            .and_then(|slot| self.slots.get_mut(slot));
+        let Some(known) = known else {
+            return Err(self.fall_back());
+        };
+        *known = Some(value);
         Ok(value)
     }
 
-    #[cfg(feature = "bench-prepared-input")]
-    const fn is_shared(&self) -> bool {
-        self.shared.is_some()
-    }
-
-    #[cfg_attr(not(feature = "bench-prepared-input"), allow(clippy::unused_self))]
-    fn lookup(&self, container: &'a Value, key: &Value) -> &'a Value {
+    fn lookup(container: &'a Value, key: &Value) -> &'a Value {
         #[cfg(feature = "bench-prepared-input")]
-        if self.is_shared() {
+        if SHARED {
             return shared::lookup(container, key);
         }
         lookup(container, key)
@@ -448,36 +466,47 @@ impl<'a> Session<'a, '_> {
         };
         let table = usize::from(table);
         #[cfg(feature = "bench-prepared-input")]
-        if let Some(&Some(ref table)) = self.shared.and_then(|tables| tables.get(table)) {
-            return table.get_shared(object, text).unwrap_or(&Value::Undefined);
+        if SHARED {
+            if let Some(&Some(ref table)) = self.address_tables.get(table) {
+                return table.get_shared(object, text).unwrap_or(&Value::Undefined);
+            }
         }
         match self.data_tables.get(table) {
             Some(&Some(ref table)) => table.get(object, text).unwrap_or(&Value::Undefined),
-            _ => self.lookup(container, key),
+            _ => Self::lookup(container, key),
         }
     }
 
-    #[cfg_attr(not(feature = "bench-prepared-input"), allow(clippy::unused_self))]
-    fn contains(&self, collection: &Value, value: &Value) -> bool {
+    fn same_text(value: &Value, text: &Value) -> bool {
+        let (Some(value), Some(text)) = (as_text(value), as_text(text)) else {
+            return false;
+        };
         #[cfg(feature = "bench-prepared-input")]
-        if self.is_shared() {
+        if SHARED {
+            return Rc::ptr_eq(value, text);
+        }
+        value == text
+    }
+
+    fn contains(collection: &Value, value: &Value) -> bool {
+        #[cfg(feature = "bench-prepared-input")]
+        if SHARED {
             return shared::contains(collection, value);
         }
         contains(collection, value)
     }
 
-    #[cfg_attr(not(feature = "bench-prepared-input"), allow(clippy::unused_self))]
-    fn any_key(&self, container: &Value, keys: &Value) -> bool {
+    fn any_key(container: &Value, keys: &Value) -> bool {
         #[cfg(feature = "bench-prepared-input")]
-        if self.is_shared() {
+        if SHARED {
             return shared::any_key(container, keys);
         }
         any_key(container, keys)
     }
 
-    fn symbol_of(&self, text: &Rc<str>, table: u32) -> Result<Option<u32>, Stop> {
+    fn symbol_of(&self, text: &Rc<str>, table: u32) -> Option<u32> {
         #[cfg(feature = "bench-prepared-input")]
-        if self.is_shared() {
+        if SHARED {
             if let Some(table) = at(&self.plan.address_tables, table) {
                 let address = address_of(text);
                 let found = match table.len() {
@@ -487,26 +516,49 @@ impl<'a> Session<'a, '_> {
                         .ok()
                         .and_then(|position| table.get(position)),
                 };
-                return Ok(found.map(|entry| entry.1));
+                return found.map(|entry| entry.1);
             }
         }
-        let table = at(&self.plan.tables, table).ok_or(Stop::Fallback)?;
-        Ok(table
+        let table = at(&self.plan.tables, table)?;
+        let position = table
             .binary_search_by(|entry| table_order(&entry.0, text))
-            .ok()
-            .and_then(|position| table.get(position))
-            .map(|entry| entry.1))
+            .ok()?;
+        table.get(position).map(|entry| entry.1)
     }
 
-    fn compute(&mut self, op: Op) -> Result<&'a Value, Stop> {
+    #[inline(always)]
+    fn compute(&mut self, op: Op) -> Evaluated<&'a Value> {
         Ok(match op {
+            Op::Constant(index) => return self.constant(index),
+            Op::Input => self.input,
+            Op::Data => self.data,
+            Op::Argument(index) => match self.arguments.get(usize::from(index)) {
+                Some(&argument) => argument,
+                None => return Err(self.fall_back()),
+            },
+            Op::Field(key) => {
+                let key = self.constant(key)?;
+                Self::lookup(self.input, key)
+            }
+            Op::IsText {
+                value,
+                text,
+                expected,
+            } => {
+                let value = self.value(value)?;
+                if is_undefined(value) {
+                    return Ok(&Value::Undefined);
+                }
+                let text = self.constant(text)?;
+                boolean(Self::same_text(value, text) == expected)
+            }
             Op::Index { container, key } => {
                 let container = self.value(container)?;
                 if is_undefined(container) {
                     return Ok(&Value::Undefined);
                 }
                 let key = self.value(key)?;
-                self.lookup(container, key)
+                Self::lookup(container, key)
             }
             Op::DataIndex {
                 container,
@@ -537,10 +589,10 @@ impl<'a> Session<'a, '_> {
                     && comparison.is_ordering()
                     && mem::discriminant(left) != mem::discriminant(right)
                 {
-                    return Err(Stop::Error);
+                    return Err(Stopped);
                 }
                 #[cfg(feature = "bench-prepared-input")]
-                if self.is_shared() && !comparison.is_ordering() {
+                if SHARED && !comparison.is_ordering() {
                     if let (Some(left), Some(right)) = (as_text(left), as_text(right)) {
                         let is_equal = Rc::ptr_eq(left, right);
                         return Ok(boolean(is_equal == (comparison == Comparison::Eq)));
@@ -565,7 +617,7 @@ impl<'a> Session<'a, '_> {
                 if is_undefined(value) {
                     return Ok(&Value::Undefined);
                 }
-                boolean(self.contains(collection, value))
+                boolean(Self::contains(collection, value))
             }
             Op::Not(operand) => boolean(guard_passes(self.value(operand)?, GuardMode::Not)),
             Op::Either { first, second } => boolean(
@@ -575,17 +627,18 @@ impl<'a> Session<'a, '_> {
             Op::AnyKey { container, keys } => {
                 let container = self.value(container)?;
                 let keys = self.value(keys)?;
-                boolean(self.any_key(container, keys))
+                boolean(Self::any_key(container, keys))
             }
             Op::Call(node) => {
-                let node = at(&self.plan.nodes, node).ok_or(Stop::Fallback)?;
+                let Some(node) = at(&self.plan.nodes, node) else {
+                    return Err(self.fall_back());
+                };
                 return self.call(node);
             }
-            Op::Constant(_) | Op::Input | Op::Data | Op::Argument(_) => return Err(Stop::Fallback),
         })
     }
 
-    fn call(&mut self, node: &'a Node) -> Result<&'a Value, Stop> {
+    fn call(&mut self, node: &'a Node) -> Evaluated<&'a Value> {
         if let Some(rule) = node.rule {
             if let Some(&(true, ref value)) = self.rule_cache.get(usize::from(rule)) {
                 return Ok(value);
@@ -597,25 +650,14 @@ impl<'a> Session<'a, '_> {
             }
         }
 
-        let mut result: Option<&'a Value> = None;
-        let order = self.definition_order(node)?;
-        for ordinal in order {
-            let definition = at(&node.definitions, ordinal).ok_or(Stop::Fallback)?;
-            let Some(value) = self.definition(definition, node.inline)? else {
-                continue;
-            };
-            match result {
-                None => {
-                    if node.early_exit {
-                        return Ok(value);
-                    }
-                    result = Some(value);
-                }
-                // Conflicting values are undefined, without the default.
-                Some(first) if first != value => return Ok(&Value::Undefined),
-                Some(_) => {}
+        let result = match node.index {
+            Some(ref index) => {
+                let order = self.definition_order(index)?;
+                let definitions = &node.definitions;
+                self.definitions(node, order.filter_map(|ordinal| at(definitions, ordinal)))?
             }
-        }
+            None => self.definitions(node, node.definitions.iter())?,
+        };
         match (result, node.default) {
             (Some(value), _) => Ok(value),
             (None, Some(default)) => self.value(default),
@@ -623,16 +665,37 @@ impl<'a> Session<'a, '_> {
         }
     }
 
-    fn definition_order(&mut self, node: &'a Node) -> Result<Order<'a>, Stop> {
-        let Some(ref index) = node.index else {
-            let count = u32::try_from(node.definitions.len()).map_err(|_| Stop::Fallback)?;
-            return Ok(Order::All(0..count));
-        };
+    /// Returns the value of the definitions, or `None` if none succeeds.
+    #[inline]
+    fn definitions(
+        &mut self,
+        node: &Node,
+        definitions: impl Iterator<Item = &'a Definition>,
+    ) -> Evaluated<Option<&'a Value>> {
+        let mut result: Option<&'a Value> = None;
+        for definition in definitions {
+            let Some(value) = self.definition(definition, node.inline)? else {
+                continue;
+            };
+            if node.early_exit {
+                return Ok(Some(value));
+            }
+            match result {
+                None => result = Some(value),
+                // Conflicting values are undefined, without the default.
+                Some(first) if first != value => return Ok(Some(&Value::Undefined)),
+                Some(_) => {}
+            }
+        }
+        Ok(result)
+    }
+
+    fn definition_order(&mut self, index: &'a Index) -> Evaluated<Order<'a>> {
         let symbol = match self.symbol {
             Some((table, symbol)) if table == index.table => symbol,
             _ => {
                 let symbol = match *self.value(index.key)? {
-                    Value::String(ref text) => self.symbol_of(text, index.table)?,
+                    Value::String(ref text) => self.symbol_of(text, index.table),
                     _ => None,
                 };
                 self.symbol = Some((index.table, symbol));
@@ -648,7 +711,7 @@ impl<'a> Session<'a, '_> {
                 index.buckets.get(position)
             })
             .map_or(&[][..], |bucket| &bucket.1);
-        Ok(Order::Indexed {
+        Ok(Order {
             keyed,
             always: &index.always,
         })
@@ -659,13 +722,12 @@ impl<'a> Session<'a, '_> {
         &mut self,
         definition: &'a Definition,
         inline: bool,
-    ) -> Result<Option<&'a Value>, Stop> {
+    ) -> Evaluated<Option<&'a Value>> {
         self.charge()?;
         match self.steps(&definition.parameters) {
-            Ok(()) => {}
-            Err(Stop::Error) if inline => return Err(Stop::Error),
-            Err(Stop::Fail | Stop::Error) => return Ok(None),
-            Err(Stop::Fallback) => return Err(Stop::Fallback),
+            Ok(true) => {}
+            Err(Stopped) if inline || self.fallback => return Err(Stopped),
+            Ok(false) | Err(Stopped) => return Ok(None),
         }
         for (position, body) in definition.bodies.iter().enumerate() {
             if position > 0 {
@@ -673,33 +735,38 @@ impl<'a> Session<'a, '_> {
             }
             match self.body(body) {
                 Ok(value) if !is_undefined(value) => return Ok(Some(value)),
-                Err(Stop::Error) if inline => return Err(Stop::Error),
-                Ok(_) | Err(Stop::Fail | Stop::Error) => {}
-                Err(Stop::Fallback) => return Err(Stop::Fallback),
+                Err(Stopped) if inline || self.fallback => return Err(Stopped),
+                Ok(_) | Err(Stopped) => {}
             }
         }
         Ok(None)
     }
 
-    const fn charge(&mut self) -> Result<(), Stop> {
+    const fn charge(&mut self) -> Evaluated<()> {
         self.charged = self.charged.saturating_add(1);
         if self.charged > self.budget {
-            return Err(Stop::Fallback);
+            return Err(self.fall_back());
         }
         Ok(())
     }
 
-    fn body(&mut self, body: &'a Body) -> Result<&'a Value, Stop> {
-        self.steps(&body.steps)?;
-        self.value(body.value)
+    /// Returns undefined if the body fails.
+    fn body(&mut self, body: &'a Body) -> Evaluated<&'a Value> {
+        if self.steps(&body.steps)? {
+            self.value(body.value)
+        } else {
+            Ok(&Value::Undefined)
+        }
     }
 
-    fn steps(&mut self, steps: &[Step]) -> Result<(), Stop> {
+    /// Returns whether all guards pass.
+    #[inline]
+    fn steps(&mut self, steps: &[Step]) -> Evaluated<bool> {
         for step in steps {
             match *step {
                 Step::Guard(term, mode) => {
                     if !guard_passes(self.value(term)?, mode) {
-                        return Err(Stop::Fail);
+                        return Ok(false);
                     }
                 }
                 Step::Check(term) => {
@@ -707,35 +774,50 @@ impl<'a> Session<'a, '_> {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
-/// Definitions to run, in original order.
-enum Order<'a> {
-    All(core::ops::Range<u32>),
-    Indexed { keyed: &'a [u32], always: &'a [u32] },
+/// Definitions that an index selects, in original order.
+struct Order<'a> {
+    keyed: &'a [u32],
+    always: &'a [u32],
 }
 
 impl Iterator for Order<'_> {
     type Item = u32;
 
     fn next(&mut self) -> Option<u32> {
-        let (keyed, always) = match *self {
-            Self::All(ref mut range) => return range.next(),
-            Self::Indexed {
-                ref mut keyed,
-                ref mut always,
-            } => (keyed, always),
-        };
-        let take_keyed = match (keyed.first(), always.first()) {
+        let take_keyed = match (self.keyed.first(), self.always.first()) {
             (Some(k), Some(a)) => k < a,
             (k, _) => k.is_some(),
         };
-        let list = if take_keyed { keyed } else { always };
+        let list = if take_keyed {
+            &mut self.keyed
+        } else {
+            &mut self.always
+        };
         let (&first, rest) = list.split_first()?;
         *list = rest;
         Some(first)
+    }
+}
+
+fn store_flag(target: &mut Value, flag: bool) {
+    match *target {
+        Value::Bool(ref mut old) => *old = flag,
+        _ => *target = Value::Bool(flag),
+    }
+}
+
+/// The execution state after a planned entry point.
+fn planned_state(completes: bool, value: &Value) -> ExecutionState {
+    if completes {
+        ExecutionState::Completed {
+            result: value.clone(),
+        }
+    } else {
+        ExecutionState::Ready
     }
 }
 
@@ -746,6 +828,7 @@ pub(super) enum PlannedEntry {
 }
 
 impl RegoVM {
+    #[inline]
     fn planned_entry_dispatch(&mut self, pc: usize) -> Option<(usize, usize, usize)> {
         let return_pc = pc.checked_add(1)?;
         let (dest, rule) = match (
@@ -773,30 +856,69 @@ impl RegoVM {
     }
 
     /// Executes an entry point that only calls a rule with a decision plan.
-    /// Rule results are not kept: nothing else uses them.
-    pub(super) fn run_planned_entry_point(&mut self, pc: usize) -> PlannedEntry {
+    /// `completes` controls whether success publishes a completed state.
+    #[inline(always)]
+    pub(super) fn run_planned_entry_point(&mut self, pc: usize, completes: bool) -> PlannedEntry {
         let Some((return_pc, dest, rule)) = self.planned_entry_dispatch(pc) else {
             return PlannedEntry::Ineligible;
         };
-        // Also invalidate fused-entry reuse: this path omits setup that a
-        // subsequent fused entry would otherwise assume is complete.
-        self.release_previous_execution_state();
-        self.reset_execution_timer_state();
-        self.start_planned_execution(pc);
+        if self.planned_register != Some(dest) {
+            self.release_previous_execution_state();
+            self.reset_execution_timer_state();
+            self.start_planned_execution();
+        }
+        #[cfg(feature = "explanations")]
+        self.explain_reset_identity();
         self.executed_instructions = 1;
-        let Some(value) = self.run_decision_plan(rule, None) else {
+        let Some(plan) = self
+            .program
+            .derived
+            .decision_plans
+            .get(rule)
+            .and_then(Option::as_ref)
+        else {
             return PlannedEntry::Declined;
         };
-        if self.executed_instructions >= self.max_instructions {
+        if plan.argument_count.is_some() || plan.call_chain > self.max_native_rule_call_depth {
+            return PlannedEntry::Declined;
+        }
+        let Some((value, charged)) = self.evaluate_plan(plan, None, None) else {
+            return PlannedEntry::Declined;
+        };
+        // Booleans are stored in place and returned without a move: reading
+        // back a value just after its parts were written stalls.
+        let value = match *value {
+            Value::Bool(flag) => Ok(flag),
+            ref other => Err(other.clone()),
+        };
+        let executed = charged.saturating_add(1);
+        if executed >= self.max_instructions {
             return PlannedEntry::Declined;
         }
         let Some(register) = self.registers.get_mut(dest) else {
             return PlannedEntry::Declined;
         };
-        self.executed_instructions = self.executed_instructions.saturating_add(1);
+        self.executed_instructions = executed.saturating_add(1);
         self.pc = return_pc;
-        *register = value.clone();
-        PlannedEntry::Finished(value)
+        self.planned_register = Some(dest);
+        match value {
+            Ok(flag) => {
+                store_flag(register, flag);
+                match self.execution_state {
+                    ExecutionState::Completed { ref mut result } if completes => {
+                        store_flag(result, flag);
+                    }
+                    ExecutionState::Ready if !completes => {}
+                    _ => self.execution_state = planned_state(completes, &Value::Bool(flag)),
+                }
+                PlannedEntry::Finished(Value::Bool(flag))
+            }
+            Err(value) => {
+                *register = value.clone();
+                self.execution_state = planned_state(completes, &value);
+                PlannedEntry::Finished(value)
+            }
+        }
     }
 
     /// Evaluates the decision plan of a rule or function, if there is one and
@@ -807,6 +929,34 @@ impl RegoVM {
         rule_index: usize,
         call: Option<&FunctionCallParams>,
     ) -> Option<Value> {
+        self.program
+            .derived
+            .decision_plans
+            .get(rule_index)?
+            .as_ref()?;
+        let mut commits = mem::take(&mut self.decision_plan_results);
+        commits.clear();
+        let outcome = self.evaluate_decision_plan(rule_index, call, &mut commits);
+        if let Some((_, charged)) = outcome {
+            self.executed_instructions = self.executed_instructions.saturating_add(charged);
+            for (rule, value) in commits.drain(..) {
+                if let Some(entry) = self.rule_cache.get_mut(usize::from(rule)) {
+                    *entry = (true, value);
+                }
+            }
+        }
+        self.decision_plan_results = commits;
+        outcome.map(|(value, _)| value)
+    }
+
+    /// Returns the result and the number of instructions to charge, and
+    /// collects the results of the rules evaluated on the way.
+    fn evaluate_decision_plan(
+        &self,
+        rule_index: usize,
+        call: Option<&FunctionCallParams>,
+        commits: &mut Vec<(u16, Value)>,
+    ) -> Option<(Value, usize)> {
         let plan = self
             .program
             .derived
@@ -822,72 +972,76 @@ impl RegoVM {
         {
             return None;
         }
-        let plan = plan.clone();
+        self.evaluate_plan(plan, call, Some(commits))
+            .map(|(value, charged)| (value.clone(), charged))
+    }
 
-        let mut arguments = [&Value::Undefined; MAX_ARGUMENTS];
-        if let Some(call) = call {
-            for (slot, &register) in arguments.iter_mut().zip(call.arg_registers()) {
-                *slot = self.registers.get(usize::from(register))?;
-            }
+    #[inline]
+    fn evaluate_plan<'a>(
+        &'a self,
+        plan: &'a Plan,
+        call: Option<&FunctionCallParams>,
+        commits: Option<&mut Vec<(u16, Value)>>,
+    ) -> Option<(&'a Value, usize)> {
+        // Arguments and cached results can hold strings made at run time.
+        #[cfg(feature = "bench-prepared-input")]
+        if self.input_is_prepared && call.is_none() && self.rule_cache.is_empty() {
+            return self.allocate_slots::<true>(plan, call, commits);
         }
-        let mut commits = mem::take(&mut self.decision_plan_results);
-        commits.clear();
-        let session = Session {
-            plan: &plan,
+        self.allocate_slots::<false>(plan, call, commits)
+    }
+
+    #[inline]
+    fn allocate_slots<'a, const SHARED: bool>(
+        &'a self,
+        plan: &'a Plan,
+        call: Option<&FunctionCallParams>,
+        commits: Option<&mut Vec<(u16, Value)>>,
+    ) -> Option<(&'a Value, usize)> {
+        match plan.slots {
+            0..=8 => self.run_session::<SHARED>(plan, call, &mut [None; 8], commits),
+            9..=32 => self.run_session::<SHARED>(plan, call, &mut [None; 32], commits),
+            33..=128 => self.run_session::<SHARED>(plan, call, &mut [None; 128], commits),
+            count => self.run_session::<SHARED>(plan, call, &mut vec![None; count], commits),
+        }
+    }
+
+    fn run_session<'a, const SHARED: bool>(
+        &'a self,
+        plan: &'a Plan,
+        call: Option<&FunctionCallParams>,
+        slots: &mut [Option<&'a Value>],
+        commits: Option<&mut Vec<(u16, Value)>>,
+    ) -> Option<(&'a Value, usize)> {
+        let mut session = Session::<SHARED> {
+            plan,
             input: &self.input,
             data: &self.data,
             data_tables: &self.data_tables,
-            // Arguments and cached results can hold strings made at run time.
             #[cfg(feature = "bench-prepared-input")]
-            shared: (self.input_is_prepared && call.is_none() && self.rule_cache.is_empty())
-                .then_some(self.address_tables.as_slice()),
-            arguments,
+            address_tables: &self.address_tables,
+            arguments: [&Value::Undefined; MAX_ARGUMENTS],
             rule_cache: &self.rule_cache,
             strict: self.strict_builtin_errors,
-            slots: &mut [],
+            slots,
             symbol: None,
             charged: 0,
+            fallback: false,
             budget: self
                 .max_instructions
                 .saturating_sub(self.executed_instructions),
         };
-        let outcome = match plan.slots {
-            0..=32 => session.run(&mut [None; 32], &mut commits),
-            33..=128 => session.run(&mut [None; 128], &mut commits),
-            count => session.run(&mut vec![None; count], &mut commits),
-        };
-        if let Some((_, charged)) = outcome {
-            self.executed_instructions = self.executed_instructions.saturating_add(charged);
-            for (rule, value) in commits.drain(..) {
-                if let Some(entry) = self.rule_cache.get_mut(usize::from(rule)) {
-                    *entry = (true, value);
-                }
+        if let Some(call) = call {
+            for (slot, &register) in session.arguments.iter_mut().zip(call.arg_registers()) {
+                *slot = self.registers.get(usize::from(register))?;
             }
         }
-        self.decision_plan_results = commits;
-        outcome.map(|(value, _)| value)
-    }
-}
-
-impl<'a> Session<'a, '_> {
-    /// Returns the result and the number of instructions to charge, and
-    /// collects the results of the rules evaluated on the way.
-    fn run(
-        self,
-        slots: &mut [Option<&'a Value>],
-        commits: &mut Vec<(u16, Value)>,
-    ) -> Option<(Value, usize)> {
-        let plan = self.plan;
-        let mut session = Session { slots, ..self };
-        let value = session.value(plan.root).ok()?.clone();
-        // There is no rule cache when a planned entry point runs.
-        let cached_rules = match session.rule_cache {
-            &[] => &[][..],
-            _ => &plan.cached_rules,
-        };
-        for &(slot, rule) in cached_rules {
-            if let Some(&Some(result)) = at(session.slots, slot) {
-                commits.push((rule, result.clone()));
+        let value = session.value(plan.root).ok()?;
+        if let Some(commits) = commits.filter(|_| !self.rule_cache.is_empty()) {
+            for &(slot, rule) in &plan.cached_rules {
+                if let Some(&Some(result)) = at(session.slots, slot) {
+                    commits.push((rule, result.clone()));
+                }
             }
         }
         Some((value, session.charged))
@@ -1055,6 +1209,8 @@ impl<'p> Builder<'p> {
                     || matches!(op, Op::Compare { comparison, .. } if comparison.is_ordering());
                 (a.depth.max(b.depth), false)
             }
+            // Made by `specialize`, after which there are no new terms.
+            Op::Field(_) | Op::IsText { .. } => return None,
             Op::Not(operand) => {
                 let operand = info(operand)?;
                 fallible = operand.fallible;
@@ -1835,6 +1991,229 @@ impl<'p> Builder<'p> {
         Some(())
     }
 
+    /// Makes the finished graph cheaper to evaluate.
+    fn simplify(&mut self) {
+        // Terms only depend on earlier ones.
+        for position in 0..self.terms.len() {
+            let simplified = match self.terms.get(position).copied() {
+                Some(Op::Not(operand)) => Op::Not(self.condition(operand)),
+                Some(Op::Either { first, second }) => Op::Either {
+                    first,
+                    second: self.condition(second),
+                },
+                Some(Op::Call(node)) => {
+                    self.simplify_node(node);
+                    continue;
+                }
+                _ => continue,
+            };
+            if let Some(op) = self.terms.get_mut(position) {
+                *op = simplified;
+            }
+        }
+        self.order_guards();
+    }
+
+    fn simplify_node(&mut self, index: u32) {
+        let Ok(index) = usize::try_from(index) else {
+            return;
+        };
+        let Some(node) = self.nodes.get_mut(index) else {
+            return;
+        };
+        let mut definitions = mem::take(&mut node.definitions);
+        // The call itself has checked its arguments.
+        for definition in &mut definitions {
+            definition.parameters.retain(|step| {
+                !matches!(*step, Step::Guard(term, GuardMode::NotUndefined)
+                    if node.arguments.contains(&term))
+            });
+        }
+        for body in definitions.iter_mut().flat_map(|d| &mut d.bodies) {
+            for step in &mut body.steps {
+                if let Step::Guard(ref mut term, GuardMode::Condition | GuardMode::Not) = *step {
+                    *term = self.condition(*term);
+                }
+            }
+        }
+        // Later definitions cannot conflict, and their errors only fail them.
+        let is_settled = self.common_value(&definitions).is_some();
+        if let Some(node) = self.nodes.get_mut(index) {
+            node.early_exit |= is_settled && !node.inline;
+            node.definitions = definitions;
+        }
+    }
+
+    /// The constant that every success of the definitions returns.
+    fn common_value(&self, definitions: &[Definition]) -> Option<&Value> {
+        let mut values = definitions
+            .iter()
+            .flat_map(|definition| &definition.bodies)
+            .map(|body| self.constant_value(body.value));
+        let first = values.next()??;
+        values.all(|value| value == Some(first)).then_some(first)
+    }
+
+    /// Returns a term that passes as a condition exactly if `term` does.
+    fn condition(&mut self, term: TermId) -> TermId {
+        let depth = |this: &Self, term| at(&this.infos, term).map(|info| info.depth);
+        match self.any_guard(term) {
+            Some(guard) if depth(self, guard) <= depth(self, term) => guard,
+            _ => term,
+        }
+    }
+
+    /// For a call of a function such as `f(x) if g`, `f(x) if h`: whether `g`
+    /// or `h` passes.
+    fn any_guard(&mut self, term: TermId) -> Option<TermId> {
+        let Op::Call(node) = *at(&self.terms, term)? else {
+            return None;
+        };
+        let node = at(&self.nodes, node)?;
+        let fails = |value: &Value| guard_passes(value, GuardMode::Not);
+        let default_passes = node
+            .default
+            .is_some_and(|default| !self.constant_value(default).is_some_and(fails));
+        if node.rule.is_some()
+            || node.index.is_some()
+            || default_passes
+            || self.is_fallible(term)
+            || self.common_value(&node.definitions).is_none_or(fails)
+        {
+            return None;
+        }
+        let mut guards = Vec::with_capacity(node.definitions.len());
+        for definition in &node.definitions {
+            let [ref body] = *definition.bodies.as_slice() else {
+                return None;
+            };
+            let [Step::Guard(guard, GuardMode::Condition)] = *body.steps.as_slice() else {
+                return None;
+            };
+            // An undefined argument makes the call undefined.
+            let mut arguments = node.arguments.iter();
+            if !definition.parameters.is_empty()
+                || self.is_fallible(guard)
+                || !arguments.all(|&argument| self.fails_without(guard, argument))
+            {
+                return None;
+            }
+            guards.push(guard);
+        }
+        let (&last, others) = guards.split_last()?;
+        // `Either` tests its first operand for `true`.
+        if !others.iter().all(|&guard| self.is_boolean(guard)) {
+            return None;
+        }
+        let mut others = others.iter().copied();
+        let Some(mut any) = others.next() else {
+            return Some(last);
+        };
+        for guard in others.chain([last]) {
+            any = self.term(Op::Either {
+                first: any,
+                second: guard,
+            })?;
+        }
+        Some(any)
+    }
+
+    /// Whether the value of a term is a boolean or undefined.
+    fn is_boolean(&self, term: TermId) -> bool {
+        matches!(
+            at(&self.terms, term),
+            Some(
+                &(Op::Compare { .. }
+                    | Op::Contains { .. }
+                    | Op::Not(_)
+                    | Op::Either { .. }
+                    | Op::AnyKey { .. })
+            )
+        )
+    }
+
+    /// Whether `term` cannot pass as a condition if `argument` is undefined.
+    fn fails_without(&self, term: TermId, argument: TermId) -> bool {
+        match at(&self.terms, term) {
+            Some(&Op::Either { first, second }) => [first, second]
+                .iter()
+                .all(|&operand| self.is_undefined_without(operand, argument, 0)),
+            _ => self.is_undefined_without(term, argument, 0),
+        }
+    }
+
+    /// Whether `term` is undefined if `argument` is. No object has an undefined
+    /// key.
+    fn is_undefined_without(&self, term: TermId, argument: TermId, depth: usize) -> bool {
+        if term == argument {
+            return true;
+        }
+        match at(&self.terms, term) {
+            Some(
+                &(Op::Index {
+                    container: a,
+                    key: b,
+                }
+                | Op::Compare {
+                    left: a, right: b, ..
+                }
+                | Op::Contains {
+                    collection: a,
+                    value: b,
+                }),
+            ) if depth < MAX_ARGUMENT_DEPTH => {
+                let depth = depth.saturating_add(1);
+                self.is_undefined_without(a, argument, depth)
+                    || self.is_undefined_without(b, argument, depth)
+            }
+            _ => false,
+        }
+    }
+
+    /// Estimates the cost of a term, as if nothing were remembered.
+    fn cost(&self, term: TermId, known: &mut BTreeMap<TermId, u32>) -> u32 {
+        if let Some(&cost) = known.get(&term) {
+            return cost;
+        }
+        let (own, operands) = match at(&self.terms, term) {
+            None | Some(&Op::Call(_)) => (CALL_COST, [None, None]),
+            Some(&(Op::Constant(_) | Op::Input | Op::Data | Op::Argument(_) | Op::Field(_))) => {
+                (0, [None, None])
+            }
+            Some(&Op::Index { container, key }) => {
+                let is_constant = self.constant_value(key).is_some();
+                let own = if is_constant { 1 } else { 4 };
+                (own, [Some(container), Some(key)])
+            }
+            Some(&Op::DataIndex { container, key, .. }) => (4, [Some(container), Some(key)]),
+            Some(&(Op::IsText { value, .. } | Op::Not(value))) => (1, [Some(value), None]),
+            Some(&Op::Compare { left, right, .. }) => (1, [Some(left), Some(right)]),
+            Some(&Op::Contains { collection, value }) => (2, [Some(collection), Some(value)]),
+            Some(&Op::Either { first, second }) => (1, [Some(first), Some(second)]),
+            Some(&Op::AnyKey { container, keys }) => (8, [Some(container), Some(keys)]),
+        };
+        let cost = operands.into_iter().flatten().fold(own, |sum: u32, term| {
+            sum.saturating_add(self.cost(term, known)).min(CALL_COST)
+        });
+        known.insert(term, cost);
+        cost
+    }
+
+    /// Moves cheap guards before expensive ones where only the conjunction
+    /// matters. Guards with calls come last, in their original order, so that no
+    /// call runs that the original instructions skip.
+    fn order_guards(&mut self) {
+        let mut known = BTreeMap::new();
+        let mut nodes = mem::take(&mut self.nodes);
+        for node in nodes.iter_mut().filter(|node| !node.inline) {
+            for body in node.definitions.iter_mut().flat_map(|d| &mut d.bodies) {
+                body.steps
+                    .sort_by_cached_key(|step| self.cost(step.term(), &mut known));
+            }
+        }
+        self.nodes = nodes;
+    }
+
     /// Returns the constant path from `data` to `term`.
     fn data_path(&self, mut term: TermId) -> Option<Vec<Value>> {
         let mut path = Vec::new();
@@ -1852,13 +2231,40 @@ impl<'p> Builder<'p> {
         Some(path)
     }
 
-    /// Replaces a lookup of a computed key in `data`.
-    fn data_index(&self, op: Op, paths: &mut DataPaths) -> Op {
-        let Op::Index { container, key } = op else {
-            return op;
+    /// Returns a term's index into `Plan::constants` if it is a string.
+    fn constant_text(&self, term: TermId) -> Option<u32> {
+        match *at(&self.terms, term)? {
+            Op::Constant(index) => as_text(at(&self.constants, index)?).map(|_| index),
+            _ => None,
+        }
+    }
+
+    /// Replaces common operations with cheaper ones.
+    fn specialize(&self, op: Op, paths: &mut DataPaths) -> Op {
+        let (container, key) = match op {
+            Op::Index { container, key } => (container, key),
+            Op::Compare {
+                comparison: comparison @ (Comparison::Eq | Comparison::Ne),
+                left,
+                right,
+            } => {
+                let sides = self
+                    .constant_text(right)
+                    .map(|text| (left, text))
+                    .or_else(|| self.constant_text(left).map(|text| (right, text)));
+                return sides.map_or(op, |(value, text)| Op::IsText {
+                    value,
+                    text,
+                    expected: comparison == Comparison::Eq,
+                });
+            }
+            _ => return op,
         };
         if self.constant_value(key).is_some() {
-            return op;
+            return match (at(&self.terms, container), self.constant_text(key)) {
+                (Some(&Op::Input), Some(key)) => Op::Field(key),
+                _ => op,
+            };
         }
         let table = self.data_path(container).and_then(|path| {
             let next = u16::try_from(paths.len()).ok()?;
@@ -1888,7 +2294,8 @@ impl<'p> Builder<'p> {
                 continue;
             }
             match *at(&self.terms, term)? {
-                Op::Constant(_) | Op::Input | Op::Data | Op::Argument(_) => {}
+                Op::Constant(_) | Op::Input | Op::Data | Op::Argument(_) | Op::Field(_) => {}
+                Op::IsText { value, .. } => pending.push(value),
                 Op::Index {
                     container: a,
                     key: b,
@@ -1942,7 +2349,7 @@ impl<'p> Builder<'p> {
                 }
             }
             let op = if count > 0 {
-                self.data_index(op, paths)
+                self.specialize(op, paths)
             } else {
                 op
             };
@@ -2285,6 +2692,7 @@ fn plan_rule(
         None => None,
     };
     let root = builder.call(rule, arguments)?;
+    builder.simplify();
     builder.finish(root, paths, call_chain, argument_count)
 }
 

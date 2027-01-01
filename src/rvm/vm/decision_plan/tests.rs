@@ -318,6 +318,99 @@ else := "last" if constant(input.x) == 1
     assert_eq!(results, expected.map(Value::from));
 }
 
+/// Calls that are only tested are replaced by the guards of the function if an
+/// undefined argument fails all of them.
+#[test]
+fn tested_calls_keep_their_meaning() {
+    // Definitions of `f`, and whether the call is replaced.
+    let functions = [
+        ("f(a, b) if a == b\nf(a, b) if data.up[a][b]", true),
+        ("f(a, b) if a == b\nf(a, b) if a != 2", false),
+        ("f(a, b) if a == b\nf(a, b) if not data.up[a][b]", false),
+        ("f(a, b) if a == b\nf(a, b) := 7 if data.up[a][b]", false),
+        (
+            "f(a, b) if a == b\nf(a, b) := false if data.up[a][b]",
+            false,
+        ),
+        ("f(a, b) := false if a == b", false),
+        ("f(a, b) if a < b\nf(a, b) if a == b", false),
+        ("default f(_, _) := false\nf(a, b) if a == b", true),
+        ("default f(_, _) := 1\nf(a, b) if a == b", true),
+        ("f(a, b) if { a == b; a != 2 }", false),
+        ("f(a, b) if data.up[a][b]\nf(a, b) if a == b", false),
+        ("f(a, b) if g(a, b)\ng(a, b) if a == b", true),
+    ];
+    let inputs = [
+        "{}",
+        r#"{"x": "ann"}"#,
+        r#"{"y": "ann"}"#,
+        r#"{"x": "ann", "y": "ann"}"#,
+        r#"{"x": "ann", "y": "team"}"#,
+        r#"{"x": "ann", "y": "off"}"#,
+        r#"{"x": 1, "y": 2}"#,
+        r#"{"x": 2, "y": 2}"#,
+        r#"{"x": 2, "y": "ann"}"#,
+    ];
+    let data = r#"{"up": {"ann": {"team": true, "off": false}}}"#;
+    for (function, is_replaced) in functions {
+        for test in ["f(input.x, input.y)", "not f(input.x, input.y)"] {
+            let policy = format!(
+                "package p\nimport rego.v1\n{function}\ndefault allow := false\nallow if {test}\n"
+            );
+            let planned = compile(&policy);
+            let original = without_plans(&planned);
+            for input in inputs {
+                compare(&planned, &original, &json(data), &json(input), true);
+            }
+            // Unlike the interpreter, instructions ignore default functions.
+            if !function.starts_with("default") {
+                check(&policy, data, &inputs);
+            }
+            // Two instructions of the entry point and the definition of `allow`.
+            let input = json(inputs[2]);
+            let executed = SETUPS[0].run(&compile(&policy), &json(data), &input);
+            assert_eq!(executed.executed, 3, "{policy}");
+            let input = json(inputs[5]);
+            let executed = SETUPS[0].run(&compile(&policy), &json(data), &input);
+            assert_eq!(executed.executed == 3, is_replaced, "{policy}");
+        }
+    }
+}
+
+/// The order of guards and of definitions with equal values is not observable.
+#[test]
+fn reordered_guards_keep_the_result() {
+    let policy = r#"
+package p
+import rego.v1
+slow(x) if { x.a; x.b }
+slow(x) if { x.c < 3; x.a }
+r if { slow(input); input.c < 2; input.kind == "k" }
+r if { input.c < input.b; slow(input) }
+r if { not slow(input); input.b }
+s := 1 if { input.b < 1; input.kind == "k" }
+s := 2 if { input.c < 1; input.kind == "k" }
+allow := [1, 2][s] if { r; s }
+else := "r" if r
+else := "s" if s
+"#;
+    let mut inputs = Vec::new();
+    for a in ["", r#""a": true, "#] {
+        for b in ["", r#""b": true, "#, r#""b": 0, "#] {
+            for c in ["", r#""c": "x", "#, r#""c": 0, "#] {
+                for kind in ["k", "other"] {
+                    inputs.push(format!(r#"{{{a}{b}{c}"kind": "{kind}"}}"#));
+                }
+            }
+        }
+    }
+    let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+    let results = check(policy, "{}", &inputs);
+    for expected in [Value::from("r"), Value::from("s"), Value::Undefined] {
+        assert!(results.contains(&expected), "{expected}: {results:?}");
+    }
+}
+
 #[test]
 fn conflicts_are_undefined_without_the_default() {
     for prefix in ["", "default f(_) := 9\n", "default r := 9\n"] {
@@ -867,7 +960,7 @@ fn planned_entry_points_leave_no_state_behind() {
     let traces = [&program, &original].map(|program| {
         let mut vm = SETUPS[0].vm(program, &json("{}"));
         let mut trace = Vec::new();
-        for round in 0..24 {
+        for round in 0..420 {
             vm.set_input(inputs.get(round % 3).expect("input").clone());
             vm.set_step_mode(round % 4 == 1);
             vm.set_execution_mode(match round % 5 {
@@ -880,6 +973,9 @@ fn planned_entry_points_leave_no_state_behind() {
                 check_interval: NonZeroU32::MIN,
             });
             vm.set_execution_timer_config(timer);
+            if round % 11 == 4 {
+                vm.set_base_register_count(8 + round % 3);
+            }
             let result = match round % 2 {
                 0 => vm.execute(),
                 _ => vm.execute_entry_point_by_name(ENTRY),
@@ -889,6 +985,45 @@ fn planned_entry_points_leave_no_state_behind() {
                 Err(VmError::InstructionLimitExceeded { .. }) => "limit".to_string(),
                 _ => format!("{result:?} {}", visible_state(&vm)),
             });
+        }
+        trace
+    });
+    assert_eq!(traces[0], traces[1]);
+}
+
+/// Entry points that leave their result in different registers.
+#[test]
+fn planned_entry_points_clear_the_previous_result() {
+    use crate::rvm::Instruction;
+    const OTHER: &str = "data.p.other";
+    let mut engine = Engine::new();
+    let policy = "package p\nallow := input.a\nother := input.a if input.a\n".to_string();
+    engine
+        .add_policy("p.rego".to_string(), policy)
+        .expect("policy");
+    let compiled = engine
+        .compile_with_entrypoint(&ENTRY.into())
+        .expect("compile");
+    let program = Compiler::compile_from_policy(&compiled, &[ENTRY, OTHER]).expect("rvm compile");
+    let mut program = (*program).clone();
+    let pc = program.get_entry_point(OTHER).expect("entry point");
+    let Some(
+        &mut [Instruction::CallRule { ref mut dest, .. }, Instruction::Return { ref mut value }],
+    ) = program.instructions.get_mut(pc..pc + 2)
+    else {
+        panic!("expected a call");
+    };
+    (*dest, *value) = (*dest + 1, *value + 1);
+    program.initialize_derived_plans();
+    assert_eq!(plan_count(&program), 2);
+    let program = Arc::new(program);
+    let traces = [program.clone(), without_plans(&program)].map(|program| {
+        let mut vm = SETUPS[0].vm(&program, &json("{}"));
+        let mut trace = Vec::new();
+        for (round, name) in [ENTRY, OTHER, OTHER, ENTRY, ENTRY].iter().enumerate() {
+            vm.set_input(json(&format!("{{\"a\": {round}}}")));
+            let result = vm.execute_entry_point_by_name(name);
+            trace.push(format!("{result:?} {}", visible_state(&vm)));
         }
         trace
     });

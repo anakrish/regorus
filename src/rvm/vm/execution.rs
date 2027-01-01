@@ -232,7 +232,8 @@ impl RegoVM {
         match self.execution_mode {
             ExecutionMode::RunToCompletion => {
                 #[cfg(feature = "bench-fold-inline")]
-                if let PlannedEntry::Finished(value) = self.run_planned_entry_point(entry_point_pc)
+                if let PlannedEntry::Finished(value) =
+                    self.run_planned_entry_point(entry_point_pc, false)
                 {
                     return Ok(value);
                 }
@@ -378,14 +379,11 @@ impl RegoVM {
             if prefer_fused {
                 PlannedEntry::Ineligible
             } else {
-                self.run_planned_entry_point(0)
+                self.run_planned_entry_point(0, true)
             }
         };
         #[cfg(feature = "bench-fold-inline")]
         if let PlannedEntry::Finished(value) = planned_entry {
-            self.execution_state = ExecutionState::Completed {
-                result: value.clone(),
-            };
             return Ok(value);
         }
         #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]

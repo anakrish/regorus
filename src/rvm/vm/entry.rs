@@ -675,6 +675,21 @@ mod tests {
         assert_eq!(vm.execute().unwrap(), Value::Bool(true));
         assert!(vm.repeat_fused_entry);
 
+        #[cfg(feature = "bench-fixed-cost")]
+        {
+            // Named execution uses the decision plan, even for a fused main
+            // entry. Its reduced state cannot be reused by the fused path.
+            assert_eq!(
+                vm.execute_entry_point_by_name("data.p.allow").unwrap(),
+                Value::Bool(true)
+            );
+            assert!(!vm.repeat_fused_entry);
+            assert!(vm.planned_register.is_some());
+            assert_eq!(vm.execute().unwrap(), Value::Bool(true));
+            assert!(vm.repeat_fused_entry);
+            assert!(vm.planned_register.is_none());
+        }
+
         let shifted = vm.prepare_input(from_json(r#"{"a":"member","who":"guest"}"#));
         vm.set_prepared_input(&shifted);
         assert_eq!(vm.execute().unwrap(), Value::Bool(false));

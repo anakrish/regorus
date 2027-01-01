@@ -32,6 +32,10 @@ impl RegoVM {
         }
         #[cfg(feature = "explanations")]
         self.explain_abort_calls();
+        #[cfg(feature = "bench-fold-inline")]
+        {
+            self.planned_register = None;
+        }
         self.evaluated = Value::Undefined;
         self.execution_state = ExecutionState::Ready;
         self.execution_stack.clear();
@@ -197,12 +201,8 @@ impl RegoVM {
     /// Like `initialize_execution_state`, without the state that only
     /// instructions use. The caller has released the previous execution.
     #[cfg(feature = "bench-fold-inline")]
-    pub(super) fn start_planned_execution(&mut self, pc: usize) {
-        #[cfg(feature = "explanations")]
-        self.explain_reset_identity();
+    pub(super) fn start_planned_execution(&mut self) {
         self.builtin_limit_exceeded = false;
-        self.executed_instructions = 0;
-        self.pc = pc;
         self.cache_hits = 0;
         self.input_slots_clear();
         self.registers

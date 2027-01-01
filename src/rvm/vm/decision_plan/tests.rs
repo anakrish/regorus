@@ -372,6 +372,116 @@ fn tested_calls_keep_their_meaning() {
     }
 }
 
+/// Objects made by the host can have an undefined key. A function does not run
+/// for an undefined argument, but other lookups find the entry.
+#[test]
+fn undefined_keys_are_found_only_by_lookups_outside_calls() {
+    let table: crate::value::Object = [(Value::Undefined, TRUE), ("a".into(), FALSE)]
+        .into_iter()
+        .collect();
+    let large = (0..40).map(|index| (format!("k{index}").into(), TRUE));
+    let large: crate::value::Object = large.chain([(Value::Undefined, TRUE)]).collect();
+    let with_tables = |extra: Option<(&str, &str)>| {
+        let tables = [
+            ("table".into(), table.clone().into_value()),
+            ("large".into(), large.clone().into_value()),
+        ];
+        let extra = extra.map(|(key, value)| (key.into(), value.into()));
+        let object: crate::value::Object = tables.into_iter().chain(extra).collect();
+        object.into_value()
+    };
+    let inputs = [None, Some(("key", "a")), Some(("key", "k1"))].map(with_tables);
+    for test in [
+        "f(input.key)",
+        "not f(input.key)",
+        "input.table[input.key]",
+        "not data.large[input.key]",
+    ] {
+        for table in ["input.table", "data.table", "data.large"] {
+            let policy = format!(
+                "package p\nimport rego.v1\nf(x) if {table}[x]\ndefault allow := \"missing\"\nallow := \"matched\" if {test}\n"
+            );
+            let planned = compile(&policy);
+            assert!(plan_count(&planned) > 0);
+            let original = without_plans(&planned);
+            let results = inputs
+                .each_ref()
+                .map(|input| compare(&planned, &original, &with_tables(None), input, true));
+            match test {
+                "f(input.key)" => assert_eq!(results[0], "missing".into()),
+                "not f(input.key)" => assert_eq!(results[0], "matched".into()),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Definitions with the same constant value need not all run, also if a later
+/// one would fail, exceed the limit or be an `else` body.
+#[test]
+fn definitions_after_a_settled_result_are_not_observable() {
+    let functions = [
+        "f(x) := true if x == 1\nf(x) := true if x < \"a\"",
+        "f(x) := true if x < \"a\"\nf(x) := true if x == 1",
+        "f(x) := 7 if x == 1\nf(x) := 7 if x < \"a\"\nelse := 7 if x > 0",
+        "f(x) := 7 if x == 1\nf(x) := 7 if { x != 2; x < \"a\" }\nf(x) := 8 if x == 3",
+        "f(x) := 7 if x == 1\nf(x) := 8 if x < 3",
+    ];
+    let inputs = [
+        "{}",
+        r#"{"x": 1}"#,
+        r#"{"x": 2}"#,
+        r#"{"x": 3}"#,
+        r#"{"x": "a"}"#,
+        r#"{"x": "A"}"#,
+    ];
+    for function in functions {
+        // As a function, which has no early exit in the bytecode, and as rules.
+        let rules = function.replace("f(x)", "f").replace("x ", "input.x ");
+        for (definitions, call) in [(function, "f(input.x)"), (&rules, "f")] {
+            let policy = format!(
+                "package p\nimport rego.v1\n{definitions}\nallow := [{call}] if {call}\nelse := \"none\" if not {call}\n"
+            );
+            let planned = compile(&policy);
+            let original = without_plans(&planned);
+            for input in inputs {
+                compare(&planned, &original, &json("{}"), &json(input), true);
+            }
+            let policy = format!(
+                "package p\nimport rego.v1\n{definitions}\ndefault allow := false\nallow if {call}\n"
+            );
+            check(&policy, "{}", &inputs);
+        }
+    }
+}
+
+/// The guard that replaces a call is searched once, not for every use.
+#[test]
+fn plan_building_examines_called_definitions_once() {
+    const COUNT: usize = 300;
+    let mut policy = "package p\nimport rego.v1\ndefault allow := false\n".to_string();
+    for index in 0..COUNT {
+        policy += &format!("f(x) if data.t{index}[x]\n");
+        policy += &format!("allow if {{ f(input.x); input.k{index} == {index} }}\n");
+    }
+    let program = compile(&policy);
+    let rule = program
+        .rule_infos
+        .iter()
+        .position(|info| info.name == ENTRY)
+        .expect("rule");
+    let mut decoded = 0;
+    let mut builder = super::Builder::new(&program, &mut decoded).expect("builder");
+    builder
+        .call(u16::try_from(rule).expect("rule"), None)
+        .expect("term");
+    builder.simplify();
+    let uses = builder.nodes.last().expect("node").definitions.len();
+    assert_eq!(uses, COUNT);
+    // The function and the rule itself.
+    assert!(builder.guard_searches <= 2, "{}", builder.guard_searches);
+}
+
 /// The order of guards and of definitions with equal values is not observable.
 #[test]
 fn reordered_guards_keep_the_result() {
@@ -984,6 +1094,78 @@ fn planned_entry_points_leave_no_state_behind() {
         trace
     });
     assert_eq!(traces[0], traces[1]);
+}
+
+/// What a planned execution depends on can change before every execution.
+#[test]
+fn planned_entry_points_follow_data_inputs_and_strictness() {
+    let policy = r#"
+package p
+import rego.v1
+f(x) if data.t[x] < 3
+f(x) if data.t[x] == "on"
+g(x) := data.t[x]
+allow := ["low", g(input.k)] if f(input.k)
+else := "none" if not g(input.k)
+else := g(input.k)
+"#;
+    let program = compile(policy);
+    let original = without_plans(&program);
+    assert!(plan_count(&program) > 0);
+    let inputs = [r#"{"k": "a"}"#, r#"{"k": "b"}"#, r#"{"k": "c"}"#, "{}"].map(json);
+    let data = [
+        r#"{"t": {"a": 1, "b": "on"}}"#,
+        r#"{"t": {"a": null, "c": 2}}"#,
+        r#"{"t": {"b": [], "c": "on"}}"#,
+        "{}",
+    ]
+    .map(json);
+    let traces = [&program, &original].map(|program| {
+        let mut vm = SETUPS[0].vm(program, &json("{}"));
+        let mut trace = Vec::new();
+        let mut rng = Lcg(7);
+        for _ in 0..600 {
+            if rng.below(3) == 0 {
+                let data = data.get(rng.below(4)).expect("data").clone();
+                vm.set_data(data).expect("data");
+            }
+            if rng.below(3) == 0 {
+                vm.set_strict_builtin_errors(rng.below(2) == 0);
+            }
+            let input = inputs.get(rng.below(4)).expect("input");
+            match rng.below(3) {
+                // Keeps the input, which can be one prepared for other data.
+                0 => {}
+                #[cfg(feature = "bench-prepared-input")]
+                1 => {
+                    let prepared = vm.prepare_input(input.clone());
+                    vm.set_prepared_input(&prepared);
+                }
+                _ => vm.set_input(input.clone()),
+            }
+            let result = vm.execute();
+            trace.push(format!("{result:?} {}", visible_state(&vm)));
+        }
+        trace
+    });
+    assert_eq!(traces[0], traces[1]);
+    let trace: Vec<&str> = traces[0].iter().map(String::as_str).collect();
+    // Comparing null with a number makes the definition fail only if errors are
+    // strict, which the last two results show.
+    for result in [
+        "[\"low\",1]",
+        "[\"low\",2]",
+        "[\"low\",\"on\"]",
+        "\"none\"",
+        "[\"low\",null]",
+        "null",
+    ] {
+        let result = format!("{:?} ", Ok::<_, VmError>(json(result)));
+        assert!(
+            trace.iter().any(|entry| entry.starts_with(&result)),
+            "{result}"
+        );
+    }
 }
 
 /// Entry points that leave their result in different registers.

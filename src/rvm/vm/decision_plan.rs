@@ -477,6 +477,18 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
         }
     }
 
+    /// Looks up an undefined key. Plans assume that there is nothing under it;
+    /// only objects made by the host can have one.
+    #[cold]
+    #[inline(never)]
+    fn lookup_undefined(&mut self, container: &Value) -> Evaluated<&'a Value> {
+        if is_undefined(lookup(container, &Value::Undefined)) {
+            Ok(&Value::Undefined)
+        } else {
+            Err(self.fall_back())
+        }
+    }
+
     fn same_text(value: &Value, text: &Value) -> bool {
         let (Some(value), Some(text)) = (as_text(value), as_text(text)) else {
             return false;
@@ -558,6 +570,9 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
                     return Ok(&Value::Undefined);
                 }
                 let key = self.value(key)?;
+                if is_undefined(key) {
+                    return self.lookup_undefined(container);
+                }
                 Self::lookup(container, key)
             }
             Op::DataIndex {
@@ -570,6 +585,9 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
                     return Ok(&Value::Undefined);
                 }
                 let key = self.value(key)?;
+                if is_undefined(key) {
+                    return self.lookup_undefined(container);
+                }
                 self.lookup_data(container, key, table)
             }
             Op::Compare {
@@ -1058,6 +1076,10 @@ struct Builder<'p> {
     nodes: Vec<Node>,
     /// What a node being truthy requires.
     summaries: Vec<Constraints>,
+    /// Results of `any_guard`, which looks at all definitions of a function.
+    guards: BTreeMap<TermId, Option<TermId>>,
+    #[cfg(test)]
+    guard_searches: usize,
     calls: BTreeMap<(u16, Option<Vec<TermId>>), TermId>,
     symbols: BTreeMap<TermId, (u32, BTreeMap<Rc<str>, u32>)>,
     undefined: TermId,
@@ -1091,6 +1113,9 @@ impl<'p> Builder<'p> {
             literals: BTreeMap::new(),
             nodes: Vec::new(),
             summaries: Vec::new(),
+            guards: BTreeMap::new(),
+            #[cfg(test)]
+            guard_searches: 0,
             calls: BTreeMap::new(),
             symbols: BTreeMap::new(),
             undefined: 0,
@@ -2033,7 +2058,18 @@ impl<'p> Builder<'p> {
     /// Returns a term that passes as a condition exactly if `term` does.
     fn condition(&mut self, term: TermId) -> TermId {
         let depth = |this: &Self, term| at(&this.infos, term).map(|info| info.depth);
-        match self.any_guard(term) {
+        if !matches!(at(&self.terms, term), Some(&Op::Call(_))) {
+            return term;
+        }
+        let guard = match self.guards.get(&term) {
+            Some(&known) => known,
+            None => {
+                let guard = self.any_guard(term);
+                self.guards.insert(term, guard);
+                guard
+            }
+        };
+        match guard {
             Some(guard) if depth(self, guard) <= depth(self, term) => guard,
             _ => term,
         }
@@ -2045,6 +2081,10 @@ impl<'p> Builder<'p> {
         let Op::Call(node) = *at(&self.terms, term)? else {
             return None;
         };
+        #[cfg(test)]
+        {
+            self.guard_searches = self.guard_searches.saturating_add(1);
+        }
         let node = at(&self.nodes, node)?;
         let fails = |value: &Value| guard_passes(value, GuardMode::Not);
         let default_passes = node
@@ -2118,8 +2158,9 @@ impl<'p> Builder<'p> {
         }
     }
 
-    /// Whether `term` is undefined if `argument` is. No object has an undefined
-    /// key.
+    /// Whether `term` is undefined if `argument` is. Lookups of undefined keys
+    /// find nothing (see
+    /// `Session::lookup_undefined`).
     fn is_undefined_without(&self, term: TermId, argument: TermId, depth: usize) -> bool {
         if term == argument {
             return true;

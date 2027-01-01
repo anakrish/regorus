@@ -1137,35 +1137,68 @@ package p
 import rego.v1
 f(x) if data.t[x] < 3
 f(x) if data.t[x] == "on"
+f(x) if data.t[x] == input.word
 g(x) := data.t[x]
-allow := ["low", g(input.k)] if f(input.k)
+allow := g(input.k) if f(input.k)
+else := "owner" if input.k == data.owner
 else := "none" if not g(input.k)
-else := g(input.k)
+else := "rest"
 "#;
     let program = compile(policy);
     let original = without_plans(&program);
-    assert!(plan_count(&program) > 0);
-    let inputs = [r#"{"k": "a"}"#, r#"{"k": "b"}"#, r#"{"k": "c"}"#, "{}"].map(json);
-    let data = [
-        r#"{"t": {"a": 1, "b": "on"}}"#,
-        r#"{"t": {"a": null, "c": 2}}"#,
-        r#"{"t": {"b": [], "c": "on"}}"#,
+    let entry = program.get_entry_point(ENTRY).expect("entry point");
+    let Some(&crate::rvm::Instruction::CallRule { rule_index, .. }) =
+        program.instructions.get(entry)
+    else {
+        panic!("expected a call");
+    };
+    let plan = program.derived.decision_plans.get(usize::from(rule_index));
+    assert!(
+        plan.is_some_and(Option::is_some),
+        "the entry rule is planned"
+    );
+
+    let inputs = [
+        r#"{"k": "a", "word": "red"}"#,
+        r#"{"k": "b", "word": "blue"}"#,
+        r#"{"k": "c", "word": "red"}"#,
+        r#"{"k": "b"}"#,
         "{}",
     ]
     .map(json);
+    // Large enough for tables, in which the same keys have other positions.
+    let large = |fillers: usize, entries: &str| {
+        let fillers: String = (0..fillers)
+            .map(|index| format!("\"a{index}\": {index}, "))
+            .collect();
+        json(&format!(
+            "{{\"t\": {{{fillers}{entries}}}, \"owner\": \"b\"}}"
+        ))
+    };
+    let data = [
+        large(20, r#""a": 1, "b": "on""#),
+        large(25, r#""a": null, "c": 2"#),
+        large(30, r#""b": [], "c": "red""#),
+        json(r#"{"t": {"a": "red", "b": "blue", "c": "blue"}, "owner": "c"}"#),
+        json("{}"),
+    ];
     let traces = [&program, &original].map(|program| {
-        let mut vm = SETUPS[0].vm(program, &json("{}"));
+        let is_planned = plan_count(program) > 0;
+        let mut vm = SETUPS[0].vm(program, &data[0]);
+        assert!(vm.data_tables.iter().any(Option::is_some));
+        #[cfg(feature = "bench-prepared-input")]
+        assert_eq!(vm.address_tables.iter().any(Option::is_some), is_planned);
         let mut trace = Vec::new();
         let mut rng = Lcg(7);
-        for _ in 0..600 {
+        for _ in 0..1000 {
             if rng.below(3) == 0 {
-                let data = data.get(rng.below(4)).expect("data").clone();
+                let data = data.get(rng.below(data.len())).expect("data").clone();
                 vm.set_data(data).expect("data");
             }
             if rng.below(3) == 0 {
                 vm.set_strict_builtin_errors(rng.below(2) == 0);
             }
-            let input = inputs.get(rng.below(4)).expect("input");
+            let input = inputs.get(rng.below(inputs.len())).expect("input");
             match rng.below(3) {
                 // Keeps the input, which can be one prepared for other data.
                 0 => {}
@@ -1173,29 +1206,36 @@ else := g(input.k)
                 1 => {
                     let prepared = vm.prepare_input(input.clone());
                     vm.set_prepared_input(&prepared);
+                    assert_eq!(vm.input_is_prepared, is_planned);
                 }
                 _ => vm.set_input(input.clone()),
             }
             let result = vm.execute();
+            // The original instructions reset this.
+            assert_eq!(vm.planned_register.is_some(), is_planned);
             trace.push(format!("{result:?} {}", visible_state(&vm)));
         }
         trace
     });
-    assert_eq!(traces[0], traces[1]);
-    let trace: Vec<&str> = traces[0].iter().map(String::as_str).collect();
+    for (round, (planned, original)) in traces[0].iter().zip(&traces[1]).enumerate() {
+        assert_eq!(planned, original, "round {round}");
+    }
     // Comparing null with a number makes the definition fail only if errors are
-    // strict, which the last two results show.
+    // strict: "a" then gives "rest" instead of null.
     for result in [
-        "[\"low\",1]",
-        "[\"low\",2]",
-        "[\"low\",\"on\"]",
-        "\"none\"",
-        "[\"low\",null]",
+        "1",
+        "2",
         "null",
+        "\"on\"",
+        "\"red\"",
+        "\"blue\"",
+        "\"owner\"",
+        "\"none\"",
+        "\"rest\"",
     ] {
         let result = format!("{:?} ", Ok::<_, VmError>(json(result)));
         assert!(
-            trace.iter().any(|entry| entry.starts_with(&result)),
+            traces[0].iter().any(|entry| entry.starts_with(&result)),
             "{result}"
         );
     }

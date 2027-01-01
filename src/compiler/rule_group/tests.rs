@@ -198,8 +198,9 @@ fn run_limited(
 }
 
 /// For one instruction limit: decision plans give the same result when the
-/// original instructions succeed, and otherwise succeed (they need fewer
-/// instructions) or fail with the same kind of error.
+/// original instructions succeed, and otherwise fail with the same kind of
+/// error. Where the original exceeds the limit, they can also get further (they
+/// need fewer instructions), to the outcome it has with a higher limit.
 #[cfg(feature = "bench-rule-group-lower")]
 fn assert_plans_agree(
     original: &Arc<Program>,
@@ -215,7 +216,9 @@ fn assert_plans_agree(
     let agree = match (&a, &b) {
         (Ok(x), Ok(y)) => x == y,
         (Err(x), Err(y)) => core::mem::discriminant(x) == core::mem::discriminant(y),
-        (Err(VmError::InstructionLimitExceeded { .. }), Ok(_)) => true,
+        (Err(VmError::InstructionLimitExceeded { .. }), later) => {
+            *later == run_limited(original, data, input, mode, 1_000_000)
+        }
         _ => false,
     };
     assert!(

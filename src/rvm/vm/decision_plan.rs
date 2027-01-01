@@ -26,6 +26,12 @@
 //! original instructions from an unchanged state, so errors are always raised
 //! by the original instructions.
 //!
+//! Results are the same as without plans, and errors are of the same kind,
+//! except near the instruction limit: plans charge fewer instructions, so an
+//! execution that would exceed the limit can get further. It then succeeds,
+//! exceeds the limit at a later instruction, or fails with a later error. That
+//! outcome is the one the original instructions have with a higher limit.
+//!
 //! A plan may skip calls whose result does not matter. The original would have
 //! cached those results, and a later call at a greater depth would not have
 //! run the rule again. Plans are therefore used only if no chain of calls in
@@ -1850,26 +1856,59 @@ fn longest_call_chain(program: &Program) -> Option<usize> {
     (longest <= MAX_CALL_CHAIN).then_some(longest)
 }
 
-/// Finds the rules that consist of supported instructions, transitively.
-struct Support<'p> {
-    program: &'p Program,
-    /// The instructions of supported rules; `None` for other rules.
-    known: BTreeMap<u16, Option<Vec<usize>>>,
+/// A rule that consists of supported instructions, transitively.
+struct Supported {
+    instructions: Vec<usize>,
+    /// Length of the longest chain of calls that starts with this rule.
+    call_chain: usize,
 }
 
-impl Support<'_> {
-    fn rule(&mut self, rule: u16) -> bool {
-        if let Some(known) = self.known.get(&rule) {
-            return known.is_some();
+/// Finds the supported rules.
+///
+/// Loaded programs need not look like compiled ones. Rules can share code,
+/// which [`longest_call_chain`] counts only for one of them, so recursion and
+/// total work are bounded here as well.
+struct Support<'p> {
+    program: &'p Program,
+    /// `None` for unsupported rules and while a rule is being scanned.
+    known: BTreeMap<u16, Option<Supported>>,
+    /// Number of calls being scanned.
+    active: usize,
+    /// Instructions that can still be scanned.
+    budget: usize,
+}
+
+impl<'p> Support<'p> {
+    fn new(program: &'p Program) -> Self {
+        Self {
+            program,
+            known: BTreeMap::new(),
+            active: 0,
+            // Enough if no instruction belongs to more than one rule.
+            budget: program.instructions.len(),
         }
-        let own = self.scan(rule);
-        let supported = own.is_some();
-        self.known.insert(rule, own);
-        supported
     }
 
-    fn scan(&mut self, rule: u16) -> Option<Vec<usize>> {
+    /// Returns the length of the longest chain of calls from a supported rule.
+    fn rule(&mut self, rule: u16) -> Option<usize> {
+        if !self.known.contains_key(&rule) {
+            let active = self.active;
+            if active >= MAX_CALL_CHAIN {
+                return None;
+            }
+            self.known.insert(rule, None);
+            self.active = active.checked_add(1)?;
+            let supported = self.scan(rule);
+            self.active = active;
+            self.known.insert(rule, supported);
+        }
+        let supported = self.known.get(&rule)?.as_ref()?;
+        Some(supported.call_chain)
+    }
+
+    fn scan(&mut self, rule: u16) -> Option<Supported> {
         let program = self.program;
+        let mut call_chain = 1_usize;
         let info = program.rule_infos.get(usize::from(rule))?;
         if !is_plain_rule(info) {
             return None;
@@ -1880,11 +1919,14 @@ impl Support<'_> {
             let mut pc = usize::try_from(entry).ok()?;
             loop {
                 let instruction = program.instructions.get(pc)?;
+                self.budget = self.budget.checked_sub(1)?;
                 own.push(pc);
                 match *instruction {
                     Instruction::RuleReturn {} | Instruction::DestructuringSuccess {} => break,
                     Instruction::CallRule { .. } | Instruction::FunctionCall { .. } => {
-                        if !self.rule(callee_of(program, instruction)?.0) {
+                        let callee = self.rule(callee_of(program, instruction)?.0)?;
+                        call_chain = call_chain.max(callee.checked_add(1)?);
+                        if call_chain > MAX_CALL_CHAIN {
                             return None;
                         }
                     }
@@ -1919,7 +1961,10 @@ impl Support<'_> {
                 pc = pc.checked_add(1)?;
             }
         }
-        Some(own)
+        Some(Supported {
+            instructions: own,
+            call_chain,
+        })
     }
 }
 
@@ -1951,10 +1996,7 @@ pub fn build_plans(program: &Program) -> Vec<Option<Rc<Plan>>> {
     let Some(call_chain) = longest_call_chain(program) else {
         return plans;
     };
-    let mut support = Support {
-        program,
-        known: BTreeMap::new(),
-    };
+    let mut support = Support::new(program);
     for rule in 0..program.rule_infos.len() {
         if let Ok(rule) = u16::try_from(rule) {
             support.rule(rule);
@@ -1965,8 +2007,7 @@ pub fn build_plans(program: &Program) -> Vec<Option<Rc<Plan>>> {
         .known
         .values()
         .flatten()
-        .flatten()
-        .copied()
+        .flat_map(|supported| supported.instructions.iter().copied())
         .collect();
     let callee_at = |pc: usize| callee_of(program, program.instructions.get(pc)?);
     let mut pending: Vec<_> = (0..program.instructions.len())
@@ -1976,7 +2017,7 @@ pub fn build_plans(program: &Program) -> Vec<Option<Rc<Plan>>> {
     let mut attempted = BTreeSet::new();
     let mut decoded = 0;
     while let Some((rule, argument_count)) = pending.pop() {
-        let Some(code) = support.known.get(&rule).and_then(Option::as_ref) else {
+        let Some(supported) = support.known.get(&rule).and_then(Option::as_ref) else {
             continue;
         };
         if !attempted.insert(rule) {
@@ -1985,7 +2026,8 @@ pub fn build_plans(program: &Program) -> Vec<Option<Rc<Plan>>> {
         let plan = plan_rule(program, rule, argument_count, call_chain, &mut decoded);
         if plan.is_none() {
             // The original instructions run and call these.
-            pending.extend(code.iter().copied().filter_map(callee_at));
+            let code = supported.instructions.iter().copied();
+            pending.extend(code.filter_map(callee_at));
         }
         if let Some(entry) = plans.get_mut(usize::from(rule)) {
             *entry = plan.map(Rc::new);

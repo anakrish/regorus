@@ -105,7 +105,9 @@ const SETUPS: [Setup; 4] = [
 ];
 
 /// Asserts that plans change nothing but the instruction count, which must not
-/// grow, for every instruction limit in `limits`.
+/// grow. With `limits`, also runs every smaller instruction limit: an execution
+/// that would exceed it can get further with plans, to an outcome that the
+/// original instructions have with a higher limit.
 fn compare(
     planned: &Arc<Program>,
     original: &Arc<Program>,
@@ -131,6 +133,15 @@ fn compare(
         for limit in 0..=expected.executed {
             let limited = Setup { limit, ..setup };
             let original_result = limited.run(original, data, input).result;
+            let is_limit =
+                |error: &VmError| matches!(*error, VmError::InstructionLimitExceeded { .. });
+            if original_result.as_ref().err().is_some_and(is_limit) {
+                let result = limited.run(planned, data, input).result;
+                if !result.as_ref().err().is_some_and(is_limit) {
+                    assert_eq!(result, expected.result, "limit {limit}");
+                }
+                continue;
+            }
             match limited.run(planned, data, input).result {
                 Ok(result) => {
                     assert_eq!(Ok(&result), expected.result.as_ref(), "limit {limit}");
@@ -499,9 +510,129 @@ allow if { every g in input.groups { member(input.user, g) }; trusted }
     assert_eq!(results[0], TRUE);
 }
 
+/// The code of two rules overlaps, so a call belongs to both of them.
 #[test]
-fn host_await_sequence_is_unchanged() {
-    let policy = r#"
+fn overlapping_recursive_rules_have_no_plans() {
+    use crate::rvm::program::{RuleInfo, RuleType};
+    use crate::rvm::Instruction;
+    let rule = |name: &str, entry: u32| {
+        let definitions = crate::Rc::new(Vec::from([Vec::from([entry])]));
+        RuleInfo::new(name.to_string(), RuleType::Complete, definitions, 0, 2)
+    };
+    let init = Instruction::RuleInit {
+        result_reg: 0,
+        rule_index: 0,
+    };
+    let call = |rule_index| Instruction::CallRule {
+        dest: 1,
+        rule_index,
+    };
+
+    // Rule 0 calls itself; rule 1 starts at that call.
+    let mut program = (*compile("package p\nallow := 1\n")).clone();
+    program.instructions = Vec::from([init.clone(), call(0), Instruction::RuleReturn {}]);
+    program.rule_infos = Vec::from([rule("data.p.a", 0), rule("data.p.b", 1)]);
+    program.initialize_derived_plans();
+    assert_eq!(plan_count(&program), 0);
+
+    // Each rule calls the next one. Another rule starts at every call, which
+    // hides the chain from a search that assigns each instruction to one rule.
+    let count = 2_000_u16;
+    let mut program = (*compile("package p\nallow := 1\n")).clone();
+    program.instructions.clear();
+    program.rule_infos.clear();
+    for index in 0..count {
+        let start = u32::from(index) * 3;
+        program
+            .rule_infos
+            .push(rule(&format!("data.p.a{index}"), start));
+        program.instructions.extend([
+            init.clone(),
+            call((index + 1).min(count - 1)),
+            Instruction::RuleReturn {},
+        ]);
+    }
+    for index in 0..count {
+        let start = u32::from(index) * 3 + 1;
+        program
+            .rule_infos
+            .push(rule(&format!("data.p.b{index}"), start));
+    }
+    program.initialize_derived_plans();
+    assert_eq!(plan_count(&program), 0);
+}
+
+/// Plans only run in the run-to-completion mode, where responses are queued.
+#[test]
+fn queued_host_await_responses_are_used_in_the_same_order() {
+    let program = compile(HOST_AWAIT);
+    assert!(plan_count(&program) > 0);
+    let original = without_plans(&program);
+    let run = |program: &Arc<Program>, setup: Setup, input: &str, queue: &[(&str, &[&str])]| {
+        let mut vm = setup.vm(program, &Value::new_object());
+        let responses = queue.iter().map(|&(name, values)| {
+            let values: Vec<Value> = values.iter().map(|value| json(value)).collect();
+            (Value::from(name), values)
+        });
+        vm.set_host_await_responses(responses);
+        vm.set_input(json(input));
+        let result = vm.execute();
+        (result, vm.executed_instructions, vm.host_await_responses)
+    };
+    let queues: [&[(&str, &[&str])]; 6] = [
+        &[],
+        &[("first", &[r#"{"status": "ok"}"#])],
+        &[("second", &[r#"{"status": "ok"}"#])],
+        &[
+            ("first", &[r#"{"status": "ok"}"#, "1"]),
+            ("second", &[r#"{"status": "fine"}"#, "2"]),
+        ],
+        &[
+            ("first", &[r#"{"status": "bad"}"#]),
+            ("second", &[r#"{"status": "fine"}"#]),
+        ],
+        &[("first", &[r#"{"status": "ok"}"#]), ("second", &["{}"])],
+    ];
+    let (mut fewer, mut later_errors, mut allowed) = (0, 0, 0);
+    for setup in [SETUPS[0], SETUPS[1]] {
+        for input in [r#"{"ready": 1, "kind": "a"}"#, r#"{"ready": 1}"#, "{}"] {
+            for queue in queues {
+                let expected = run(&original, setup, input, queue);
+                let actual = run(&program, setup, input, queue);
+                assert_eq!(actual.0, expected.0, "{input} {queue:?}");
+                assert_eq!(actual.2, expected.2, "{input} {queue:?}");
+                assert!(actual.1 <= expected.1);
+                fewer += usize::from(actual.1 < expected.1);
+                allowed += usize::from(expected.0 == Ok(TRUE));
+                for limit in 0..=expected.1 {
+                    let setup = Setup { limit, ..setup };
+                    let original = run(&original, setup, input, queue);
+                    let planned = run(&program, setup, input, queue);
+                    match (&planned.0, &original.0) {
+                        (
+                            Err(VmError::InstructionLimitExceeded { .. }),
+                            Err(VmError::InstructionLimitExceeded { .. }),
+                        ) => {}
+                        // Further than the original, to the outcome it has
+                        // without the limit.
+                        (_, Err(VmError::InstructionLimitExceeded { .. })) => {
+                            later_errors += usize::from(planned.0.is_err());
+                            assert_eq!(planned.0, expected.0, "limit {limit}");
+                            assert_eq!(planned.2, expected.2, "limit {limit}");
+                        }
+                        _ => {
+                            assert_eq!(planned.0, original.0, "limit {limit}");
+                            assert_eq!(planned.2, original.2, "limit {limit}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(fewer > 0 && later_errors > 0 && allowed > 0);
+}
+
+const HOST_AWAIT: &str = r#"
 package p
 import rego.v1
 kind := "account" if input.kind == "a"
@@ -515,7 +646,11 @@ allow if {
     known(second.status)
 }
 "#;
-    let program = compile(policy);
+
+/// Plans never run in the suspendable mode; having them must not matter.
+#[test]
+fn suspended_host_await_sequence_is_unchanged() {
+    let program = compile(HOST_AWAIT);
     assert!(plan_count(&program) > 0);
     let original = without_plans(&program);
     let trace = |program: &Arc<Program>, input: &str, replies: [&str; 2]| {

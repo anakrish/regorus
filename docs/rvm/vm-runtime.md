@@ -86,6 +86,11 @@ For verified guards with a constant true result, the plan can borrow short
 input and data paths, including an input field used as an index, and fuse
 the result epilogue. It charges the exact executed prefix, falling back to
 individual instructions for tight budgets or strict comparison errors.
+After a fused run, the next eligible execution can reuse the clean registers,
+stacks, and caches. It still checks the current timer configuration before
+skipping setup. Literal data prefixes are rebound after `set_data` succeeds
+or a program is loaded. For frozen objects, a learned field position is
+used only if the key at that position matches the requested key.
 The bytecode is unchanged. Indexed rule dispatch, unsupported rules,
 suspendable execution, timer or allocator limits, and instruction-observing
 modes do not use the entry fast path.

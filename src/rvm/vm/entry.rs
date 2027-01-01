@@ -10,10 +10,13 @@ use alloc::vec::Vec;
 use core::mem;
 
 use super::errors::Result;
+use super::execution_model::ExecutionState;
 use super::machine::RegoVM;
 use super::rules::MAX_SUPPORTED_NATIVE_RULE_DEPTH;
 
+mod fields;
 mod paths;
+use fields::Field;
 use paths::PathChecks;
 
 /// Verified against the actual program on load. The program is shared and
@@ -56,7 +59,7 @@ struct Body {
 
 #[derive(Clone, Debug)]
 struct InputChecks {
-    tests: Vec<(Value, InputTest)>,
+    tests: Vec<(Field, InputTest)>,
 }
 
 #[derive(Clone, Debug)]
@@ -72,6 +75,12 @@ enum Checks {
 }
 
 impl Checks {
+    fn bind_data(&mut self, data: &Value) {
+        if let Self::Paths(ref mut checks) = *self {
+            checks.bind_data(data);
+        }
+    }
+
     fn evaluate(&self, vm: &RegoVM, limit: usize) -> Option<(bool, usize)> {
         match *self {
             Self::Input(ref checks) => checks.evaluate::<0>(&vm.input, limit),
@@ -166,7 +175,7 @@ impl InputChecks {
             {
                 return None;
             }
-            tests.push((key_value.clone(), test));
+            tests.push((Field::new(key_value.clone()), test));
         }
         Some(Self { tests })
     }
@@ -191,7 +200,7 @@ impl InputChecks {
         }
         let mut cost = start_cost;
         for test in &self.tests {
-            let leaf = &input[&test.0];
+            let leaf = test.0.read(input);
             let passed = match test.1 {
                 InputTest::EqualsString(ref expected) => {
                     matches!(*leaf, Value::String(ref actual) if actual.as_ref() == expected.as_ref())
@@ -210,6 +219,19 @@ impl InputChecks {
 }
 
 impl EntryPlan {
+    pub(super) fn bind_data(&mut self, data: &Value) {
+        if let Some(ref mut extended) = self.extended {
+            if let Some(ref mut checks) = extended.checks {
+                checks.bind_data(data);
+            }
+            for definition in &mut extended.remaining {
+                if let Some(ref mut checks) = definition.checks {
+                    checks.bind_data(data);
+                }
+            }
+        }
+    }
+
     pub(super) fn build(program: &Program) -> Option<Self> {
         use Instruction::*;
 
@@ -410,27 +432,63 @@ impl RegoVM {
         Some(plan)
     }
 
-    pub(super) fn execute_fast_entry(&mut self, plan: EntryCall) -> Result<Value> {
-        if let Some((succeeded, cost)) = self.entry_plan.as_ref().and_then(|entry| {
+    fn fused_entry_result(&self) -> Option<(bool, usize)> {
+        self.entry_plan.as_ref().and_then(|entry| {
             if let Some(ref checks) = entry.input_checks {
                 checks.evaluate::<2>(&self.input, self.max_instructions)
             } else {
                 entry.extended.as_deref()?.evaluate(self)
             }
-        }) {
-            self.executed_instructions = cost;
-            #[cfg(test)]
-            {
-                self.memory_check_count = self.memory_check_count.saturating_add(cost);
-            }
-            let value = if succeeded {
-                Value::Bool(true)
-            } else {
-                self.entry_value(plan, Value::Undefined)
-            };
-            self.set_register(plan.dest, value.clone())?;
-            self.pc = 1;
-            return Ok(value);
+        })
+    }
+
+    pub(super) fn try_repeat_fused_entry(&mut self) -> Option<Result<Value>> {
+        let plan = self.usable_entry_plan()?;
+        if self.effective_execution_timer_config().is_some() {
+            return None;
+        }
+        let (succeeded, cost) = self.fused_entry_result()?;
+
+        // A fused run only writes its dispatch result; its stacks and caches
+        // are still clean. Other execution paths invalidate this state.
+        #[cfg(feature = "explanations")]
+        self.explain_reset_identity();
+        Some(
+            self.finish_fused_entry(plan, succeeded, cost)
+                .inspect(|value| {
+                    self.execution_state = ExecutionState::Completed {
+                        result: value.clone(),
+                    };
+                })
+                .map_err(|error| self.fail_run_to_completion(error)),
+        )
+    }
+
+    fn finish_fused_entry(
+        &mut self,
+        plan: EntryCall,
+        succeeded: bool,
+        cost: usize,
+    ) -> Result<Value> {
+        self.executed_instructions = cost;
+        #[cfg(test)]
+        {
+            self.memory_check_count = self.memory_check_count.saturating_add(cost);
+        }
+        let value = if succeeded {
+            Value::Bool(true)
+        } else {
+            self.entry_value(plan, Value::Undefined)
+        };
+        self.set_register(plan.dest, value.clone())?;
+        self.pc = 1;
+        self.repeat_fused_entry = true;
+        Ok(value)
+    }
+
+    pub(super) fn execute_fast_entry(&mut self, plan: EntryCall) -> Result<Value> {
+        if let Some((succeeded, cost)) = self.fused_entry_result() {
+            return self.finish_fused_entry(plan, succeeded, cost);
         }
         self.charge_instruction()?; // CallRule at pc 0
         let value = if let Some(body) = plan.body {
@@ -607,6 +665,68 @@ mod tests {
     }
 
     #[test]
+    fn repeat_entry_does_not_reuse_state_after_timed_or_named_execution() {
+        use crate::utils::limits::{
+            acquire_limits_test_lock, fallback_execution_timer_config,
+            set_fallback_execution_timer_config, ExecutionTimerConfig,
+        };
+        use core::{num::NonZeroU32, time::Duration};
+
+        let _lock = acquire_limits_test_lock();
+        let (mut fast, mut plain) = pair(
+            compile(
+                "default allow := false\nallow if input.action == \"read\"",
+                &["data.p.allow"],
+            ),
+            true,
+        );
+        let input = Value::from_json_str(r#"{"action":"read"}"#).unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                compare(&mut fast, &mut plain, input.clone()),
+                Some(Value::Bool(true))
+            );
+            assert!(fast.repeat_fused_entry);
+        }
+
+        let timer = ExecutionTimerConfig {
+            limit: Duration::from_secs(60),
+            check_interval: NonZeroU32::MIN,
+        };
+        let original = fallback_execution_timer_config();
+        set_fallback_execution_timer_config(Some(timer));
+        let timed = (fast.execute(), plain.execute());
+        set_fallback_execution_timer_config(original);
+        assert_eq!(timed.0.unwrap(), timed.1.unwrap());
+        assert!(!fast.repeat_fused_entry);
+        for vm in [&mut fast, &mut plain] {
+            vm.set_execution_timer_config(Some(timer));
+        }
+        assert_eq!(
+            compare(&mut fast, &mut plain, input.clone()),
+            Some(Value::Bool(true))
+        );
+        assert!(!fast.repeat_fused_entry);
+        for vm in [&mut fast, &mut plain] {
+            vm.set_execution_timer_config(None);
+        }
+        assert_eq!(
+            compare(&mut fast, &mut plain, input),
+            Some(Value::Bool(true))
+        );
+        assert!(fast.repeat_fused_entry);
+        assert_eq!(
+            fast.execute_entry_point_by_name("data.p.allow").unwrap(),
+            plain.execute_entry_point_by_name("data.p.allow").unwrap()
+        );
+        assert!(!fast.repeat_fused_entry);
+        assert_eq!(
+            compare(&mut fast, &mut plain, Value::Null),
+            Some(Value::Bool(false))
+        );
+    }
+
+    #[test]
     fn fused_set_membership_preserves_missing_and_typed_values() {
         let (mut fast, mut plain) = pair(
             compile(
@@ -628,6 +748,36 @@ mod tests {
                 Some(Value::Bool(expected))
             );
         }
+    }
+
+    #[test]
+    fn frozen_field_hint_checks_the_current_key_and_value() {
+        let (mut fast, mut plain) = pair(
+            compile(
+                "default allow := false\nallow if input.action == \"read\"",
+                &["data.p.allow"],
+            ),
+            true,
+        );
+        for (json, expected) in [
+            (r#"{"action":"read","z":1}"#, true),
+            (r#"{"a":"read","action":"write"}"#, false),
+            (r#"{"a":1,"action":"read"}"#, true),
+            (r#"{"b":"read","c":"read"}"#, false),
+            (r#"{"a":1,"action":"write"}"#, false),
+            (r#"{"action":"read","z":1}"#, true),
+        ] {
+            assert_eq!(
+                compare(&mut fast, &mut plain, Value::from_json_str(json).unwrap()),
+                Some(Value::Bool(expected))
+            );
+        }
+        let mut input = Value::new_object();
+        input
+            .as_object_mut()
+            .unwrap()
+            .insert(Value::from("action"), Value::from("read"));
+        check_limits(&mut fast, &mut plain, input, Value::Bool(true));
     }
 
     #[test]
@@ -784,6 +934,43 @@ allow if { data.entities[input.principal].age >= 18; input.context.count < 100 }
                 );
             }
         }
+    }
+
+    #[test]
+    fn fused_data_prefix_tracks_the_successful_data_and_program_updates() {
+        let ancestors = compile(
+            "default allow := false\nallow if data.ancestors[input.who].admin",
+            &["data.p.allow"],
+        );
+        let other = compile(
+            "default allow := false\nallow if data.others[input.who].admin",
+            &["data.p.allow"],
+        );
+        let (mut fast, mut plain) = pair(ancestors, true);
+        let input = Value::from_json_str(r#"{"who":"member"}"#).unwrap();
+        for (json, expected) in [
+            (r#"{"ancestors":{"member":{"admin":true}}}"#, true),
+            (r#"{"ancestors":{"member":{"admin":false}}}"#, false),
+            (r#"{"others":{"member":{"admin":true}}}"#, false),
+        ] {
+            let data = Value::from_json_str(json).unwrap();
+            for vm in [&mut fast, &mut plain] {
+                vm.set_data(data.clone()).unwrap();
+            }
+            check_limits(&mut fast, &mut plain, input.clone(), Value::Bool(expected));
+            let conflicting = Value::from_json_str(r#"{"p":{"allow":true}}"#).unwrap();
+            for vm in [&mut fast, &mut plain] {
+                assert!(vm.set_data(conflicting.clone()).is_err());
+            }
+            assert_eq!(
+                compare(&mut fast, &mut plain, input.clone()),
+                Some(Value::Bool(expected))
+            );
+        }
+        fast.load_program(other.clone());
+        plain.load_program(other);
+        plain.entry_plan = None;
+        check_limits(&mut fast, &mut plain, input, Value::Bool(true));
     }
 
     #[test]

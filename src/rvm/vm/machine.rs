@@ -62,6 +62,8 @@ pub struct RegoVM {
     pub(super) registers: Vec<Value>,
     #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
     pub(super) entry_plan: Option<super::entry::EntryPlan>,
+    #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
+    pub(super) repeat_fused_entry: bool,
 
     /// Program counter
     pub(super) pc: usize,
@@ -302,6 +304,8 @@ impl RegoVM {
             registers: Vec::new(), // Start with no registers - will be resized when program is loaded
             #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
             entry_plan: None,
+            #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
+            repeat_fused_entry: false,
             pc: 0,
             program: Arc::new(Program::default()),
             program_tree_error: None,
@@ -406,6 +410,9 @@ impl RegoVM {
         #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
         {
             self.entry_plan = super::entry::EntryPlan::build(&program);
+            if let Some(ref mut plan) = self.entry_plan {
+                plan.bind_data(&self.data);
+            }
         }
         #[cfg(any(
             feature = "bench-rule-index",
@@ -504,6 +511,10 @@ impl RegoVM {
         self.program.check_rule_data_conflicts(&data)?;
 
         self.data = data;
+        #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
+        if let Some(ref mut plan) = self.entry_plan {
+            plan.bind_data(&self.data);
+        }
         Ok(())
     }
 
@@ -1052,7 +1063,7 @@ impl RegoVM {
     }
 
     #[cfg(not(feature = "bench-fixed-cost"))]
-    fn effective_execution_timer_config(&self) -> Option<ExecutionTimerConfig> {
+    pub(super) fn effective_execution_timer_config(&self) -> Option<ExecutionTimerConfig> {
         self.execution_timer_config
             .or_else(fallback_execution_timer_config)
     }
@@ -1060,7 +1071,7 @@ impl RegoVM {
     /// The VM override wins; otherwise the fallback, re-read only when its
     /// generation advanced (a plain atomic load instead of a lock).
     #[cfg(feature = "bench-fixed-cost")]
-    fn effective_execution_timer_config(&mut self) -> Option<ExecutionTimerConfig> {
+    pub(super) fn effective_execution_timer_config(&mut self) -> Option<ExecutionTimerConfig> {
         if let Some(config) = self.execution_timer_config {
             return Some(config);
         }

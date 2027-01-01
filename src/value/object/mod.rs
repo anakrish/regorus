@@ -112,6 +112,15 @@ impl Object {
         }
     }
 
+    #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
+    #[inline]
+    pub(crate) fn frozen_entries(&self) -> Option<&[(Value, Value)]> {
+        match self.repr {
+            Repr::Frozen(ref entries) => Some(entries),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn contains_key(&self, key: &Value) -> bool {
         self.get(key).is_some()

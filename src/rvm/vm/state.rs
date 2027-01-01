@@ -26,6 +26,10 @@ impl RegoVM {
     }
 
     pub(super) fn release_previous_execution_state(&mut self) {
+        #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
+        {
+            self.repeat_fused_entry = false;
+        }
         #[cfg(feature = "explanations")]
         self.explain_abort_calls();
         self.evaluated = Value::Undefined;

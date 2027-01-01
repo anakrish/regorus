@@ -10,7 +10,7 @@ use crate::rvm::program::Program;
 use crate::value::compare_unchecked;
 use crate::Value;
 
-use super::RegoVM;
+use super::{Field, RegoVM};
 
 const MAX_PATH_KEYS: usize = 8;
 
@@ -24,12 +24,13 @@ pub(super) struct PathChecks {
 struct Path {
     from_data: bool,
     keys: Vec<Key>,
+    bound_data: Option<(usize, Value)>,
 }
 
 #[derive(Clone, Debug)]
 enum Key {
-    Literal(Value),
-    Input(Value),
+    Literal(Field),
+    Input(Field),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -55,14 +56,35 @@ enum Register {
 }
 
 impl Path {
-    fn read<'vm>(&self, vm: &'vm RegoVM) -> &'vm Value {
-        let mut value = if self.from_data { &vm.data } else { &vm.input };
+    fn bind_data(&mut self, data: &Value) {
+        if !self.from_data {
+            return;
+        }
+        let mut prefix = 0_usize;
+        let mut value = data;
         for key in &self.keys {
-            let key = match *key {
-                Key::Literal(ref key) => key,
-                Key::Input(ref key) => &vm.input[key],
+            let Key::Literal(ref field) = *key else {
+                break;
             };
-            value = &value[key];
+            value = &value[&field.key];
+            prefix = prefix.saturating_add(1);
+        }
+        self.bound_data = (prefix != 0).then(|| (prefix, value.clone()));
+    }
+
+    fn read<'vm>(&'vm self, vm: &'vm RegoVM) -> &'vm Value {
+        let (mut value, keys) = if let Some((prefix, ref bound)) = self.bound_data {
+            (bound, self.keys.get(prefix..).unwrap_or_default())
+        } else if self.from_data {
+            (&vm.data, self.keys.as_slice())
+        } else {
+            (&vm.input, self.keys.as_slice())
+        };
+        for key in keys {
+            value = match *key {
+                Key::Literal(ref field) => field.read(value),
+                Key::Input(ref field) => &value[field.read(&vm.input)],
+            };
             if matches!(value, Value::Undefined) {
                 break;
             }
@@ -164,6 +186,7 @@ impl PathChecks {
                     Register::Path(Path {
                         from_data: matches!(instruction, LoadData { .. }),
                         keys: Vec::new(),
+                        bound_data: None,
                     }),
                 ),
                 IndexLiteral {
@@ -175,7 +198,8 @@ impl PathChecks {
                     if base.keys.len() >= MAX_PATH_KEYS {
                         return None;
                     }
-                    base.keys.push(Key::Literal(literal(literal_idx)?));
+                    base.keys
+                        .push(Key::Literal(Field::new(literal(literal_idx)?)));
                     (dest, Register::Path(base))
                 }
                 ChainedIndex { params_index } => {
@@ -189,7 +213,9 @@ impl PathChecks {
                     }
                     for component in &params.path_components {
                         let key = match *component {
-                            LiteralOrRegister::Literal(idx) => Key::Literal(literal(idx)?),
+                            LiteralOrRegister::Literal(idx) => {
+                                Key::Literal(Field::new(literal(idx)?))
+                            }
                             LiteralOrRegister::Register(reg) => {
                                 let Register::Path(ref key) = *read(reg)? else {
                                     return None;
@@ -265,5 +291,15 @@ impl PathChecks {
             }
         }
         Some((true, self.full_cost))
+    }
+
+    pub(super) fn bind_data(&mut self, data: &Value) {
+        for guard in &mut self.guards {
+            match guard.1 {
+                Predicate::Truth(ref mut path) | Predicate::Compare(ref mut path, _, _) => {
+                    path.bind_data(data);
+                }
+            }
+        }
     }
 }

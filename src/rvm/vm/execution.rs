@@ -343,6 +343,12 @@ impl RegoVM {
     }
 
     fn execute_run_to_completion(&mut self) -> Result<Value> {
+        #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
+        if self.repeat_fused_entry {
+            if let Some(result) = self.try_repeat_fused_entry() {
+                return result;
+            }
+        }
         let result = (|| {
             self.reset_run_to_completion_state()?;
             self.reset_execution_timer_state();

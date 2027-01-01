@@ -119,6 +119,7 @@ impl Compiler {
         self.program
             .validate_limits()
             .map_err(|message| anyhow!(message))?;
+        self.program.initialize_derived_plans();
 
         self.populate_compiled_annotations();
 

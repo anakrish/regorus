@@ -172,6 +172,29 @@ pub struct RegoVM {
     /// Optional override for the execution timer configuration
     pub(super) execution_timer_config: Option<ExecutionTimerConfig>,
 
+    /// Fallback timer config generation observed when `fallback_timer_cache`
+    /// was filled; while the global generation matches, the cache is current.
+    #[cfg(feature = "bench-fixed-cost")]
+    fallback_timer_generation: usize,
+
+    /// Cached process-wide fallback timer config.
+    #[cfg(feature = "bench-fixed-cost")]
+    fallback_timer_cache: Option<ExecutionTimerConfig>,
+
+    /// Per-execution input-path slots (see fused.rs). `None` = not yet
+    /// computed; `Some(Undefined)` = computed and undefined.
+    #[cfg(feature = "bench-input-slots")]
+    pub(super) input_slots: Vec<Option<Value>>,
+
+    /// Whether `program.derived` was verified against the loaded program in
+    /// `load_program`. Stale plans are never used.
+    #[cfg(any(
+        feature = "bench-rule-index",
+        feature = "bench-input-slots",
+        feature = "bench-rule-group-lower"
+    ))]
+    pub(super) derived_plans_current: bool,
+
     /// Cooperative execution timer used to enforce wall-clock limits
     pub(super) execution_timer: ExecutionTimer,
 
@@ -266,6 +289,11 @@ impl Default for RegoVM {
 impl RegoVM {
     /// Create a new virtual machine
     pub fn new() -> Self {
+        // Generation first: a setter racing with this constructor leaves the
+        // pair stale, which the next generation check repairs.
+        #[cfg(feature = "bench-fixed-cost")]
+        let fallback_timer_generation =
+            crate::utils::limits::fallback_execution_timer_config_generation();
         let fallback_timer = fallback_execution_timer_config();
 
         RegoVM {
@@ -307,6 +335,18 @@ impl RegoVM {
             strict_builtin_errors: false,
             builtins_cache: BTreeMap::new(),
             execution_timer_config: None,
+            #[cfg(feature = "bench-fixed-cost")]
+            fallback_timer_generation,
+            #[cfg(feature = "bench-fixed-cost")]
+            fallback_timer_cache: fallback_timer,
+            #[cfg(feature = "bench-input-slots")]
+            input_slots: Vec::new(),
+            #[cfg(any(
+                feature = "bench-rule-index",
+                feature = "bench-input-slots",
+                feature = "bench-rule-group-lower"
+            ))]
+            derived_plans_current: false,
             execution_timer: ExecutionTimer::new(fallback_timer),
             execution_timer_elapsed_at_suspend: None,
             #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
@@ -359,6 +399,14 @@ impl RegoVM {
         }
 
         self.program = program.clone();
+        #[cfg(any(
+            feature = "bench-rule-index",
+            feature = "bench-input-slots",
+            feature = "bench-rule-group-lower"
+        ))]
+        {
+            self.derived_plans_current = program.derived.is_current(&program);
+        }
         self.program_tree_error =
             crate::utils::depth::check_value(&program.rule_tree, Program::MAX_PATH_DEPTH).err();
 
@@ -381,8 +429,26 @@ impl RegoVM {
         // (instead of vacuously succeeding over an empty collection).
         self.virtual_element_on_non_collection = program.metadata.language == "azure_policy";
 
-        // Cache the metadata as a Value for LoadMetadata instructions
-        self.metadata_value = program.metadata.to_value();
+        // Cache the metadata as a Value for LoadMetadata instructions.
+        // With `bench-fixed-cost` and no allocator limits compiled in, it is
+        // materialized on the first `LoadMetadata` instead (`Undefined` is
+        // the not-yet-computed sentinel; `to_value` always yields an object).
+        // With allocator limits it stays eager so the conversion is never
+        // charged to a global limit or an execution's memory budget.
+        #[cfg(any(
+            not(feature = "bench-fixed-cost"),
+            all(feature = "allocator-memory-limits", not(miri))
+        ))]
+        {
+            self.metadata_value = program.metadata.to_value();
+        }
+        #[cfg(all(
+            feature = "bench-fixed-cost",
+            not(all(feature = "allocator-memory-limits", not(miri)))
+        ))]
+        {
+            self.metadata_value = Value::Undefined;
+        }
     }
 
     /// Set the compiled policy for default rule evaluation
@@ -436,6 +502,9 @@ impl RegoVM {
     /// Set the global input object
     pub fn set_input(&mut self, input: Value) {
         self.input = input;
+        // Slots are keyed by the identity of the input they were computed from.
+        #[cfg(feature = "bench-input-slots")]
+        self.input_slots.iter_mut().for_each(|slot| *slot = None);
     }
 
     /// Set the evaluation context (host-supplied ambient data)
@@ -974,9 +1043,25 @@ impl RegoVM {
         }
     }
 
+    #[cfg(not(feature = "bench-fixed-cost"))]
     fn effective_execution_timer_config(&self) -> Option<ExecutionTimerConfig> {
         self.execution_timer_config
             .or_else(fallback_execution_timer_config)
+    }
+
+    /// The VM override wins; otherwise the fallback, re-read only when its
+    /// generation advanced (a plain atomic load instead of a lock).
+    #[cfg(feature = "bench-fixed-cost")]
+    fn effective_execution_timer_config(&mut self) -> Option<ExecutionTimerConfig> {
+        if let Some(config) = self.execution_timer_config {
+            return Some(config);
+        }
+        let generation = crate::utils::limits::fallback_execution_timer_config_generation();
+        if generation != self.fallback_timer_generation {
+            self.fallback_timer_cache = fallback_execution_timer_config();
+            self.fallback_timer_generation = generation;
+        }
+        self.fallback_timer_cache
     }
 
     pub(super) fn execution_timer_tick(&mut self, work_units: u32) -> Result<()> {
@@ -1226,6 +1311,28 @@ impl RegoVM {
                 }));
         }
         Ok(())
+    }
+}
+
+#[cfg(any(feature = "bench-rule-index", feature = "bench-rule-group-lower"))]
+impl RegoVM {
+    /// Whether derived plans may skip instructions that have no effect. Skipped
+    /// work is charged to the instruction counter but not otherwise observed,
+    /// so such plans are off whenever anything could observe individual
+    /// instructions.
+    #[allow(clippy::missing_const_for_fn)]
+    pub(super) fn skipped_work_unobservable(&self) -> bool {
+        if cfg!(feature = "bench-opcode-profile") {
+            return false;
+        }
+        #[cfg(feature = "explanations")]
+        if self.explain_enabled() || self.pe.is_some() {
+            return false;
+        }
+        self.derived_plans_current
+            && !self.step_mode
+            && self.breakpoints.is_empty()
+            && !self.needs_checked_comparison()
     }
 }
 

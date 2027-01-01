@@ -54,6 +54,8 @@ struct TestCase {
     pub host_await_responses_run_to_completion: Option<Vec<HostAwaitResponseSpec>>,
     pub host_await_responses_suspendable: Option<Vec<HostAwaitResponseSpec>>,
     pub host_await_builtins: Option<Vec<HostAwaitBuiltinSpec>>,
+    /// Number of rule groups the `bench-rule-group*` features must combine.
+    pub want_rule_groups: Option<usize>,
 }
 
 fn default_strict() -> bool {
@@ -66,6 +68,32 @@ where
     D: serde::Deserializer<'de>,
 {
     ValueOrVec::deserialize(deserializer).map(Some)
+}
+
+/// Checks that grouping happened in the plan that was actually compiled.
+#[cfg(feature = "bench-rule-group")]
+fn check_rule_groups(
+    note: &str,
+    want: usize,
+    engine: &Engine,
+    compiled: &regorus::CompiledPolicy,
+    query: &str,
+) {
+    #[cfg(not(feature = "bench-rule-group-lower"))]
+    let (report, marker) = {
+        let _ = (compiled, query);
+        (engine.rule_grouping_report().to_vec(), ": grouped ")
+    };
+    #[cfg(feature = "bench-rule-group-lower")]
+    let (report, marker) = {
+        let _ = engine;
+        let (program, report) =
+            Compiler::compile_from_policy_with_rule_group_report(compiled, &[query], &[]);
+        assert!(program.is_ok(), "case {note}: {program:?}");
+        (report, ": lowered ")
+    };
+    let groups = report.iter().filter(|line| line.contains(marker)).count();
+    assert_eq!(groups, want, "case {note}: {report:#?}");
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
@@ -562,6 +590,9 @@ fn yaml_test_impl(file: &str) -> Result<()> {
 
         let mut engine = Engine::new();
         engine.set_rego_v0(case.rego_v0 == Some(true));
+        // Exercise the opt-in rule-grouping rewrite on every RVM fixture.
+        #[cfg(feature = "bench-rule-group")]
+        engine.set_rule_grouping(true);
         for (idx, module) in case.modules.iter().enumerate() {
             engine.add_policy(format!("rego_{idx}"), module.clone())?;
         }
@@ -585,6 +616,10 @@ fn yaml_test_impl(file: &str) -> Result<()> {
 
         let entrypoint_ref = Rc::from(case.query.as_str());
         let compilation_result = engine.compile_with_entrypoint(&entrypoint_ref);
+        #[cfg(feature = "bench-rule-group")]
+        if let (Some(want), Ok(compiled)) = (case.want_rule_groups, &compilation_result) {
+            check_rule_groups(&case.note, want, &engine, compiled, &case.query);
+        }
         let data = engine.get_data();
         let interpreter_result = if case.skip_interpreter == Some(true) {
             None

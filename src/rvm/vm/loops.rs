@@ -38,7 +38,47 @@ fn compute_body_resume_pc(loop_start_pc: usize, body_start: u16) -> usize {
     }
 }
 
-#[derive(Clone, Copy)]
+/// Pull the current entry from `state` (advancing Object/Set cursors) as
+/// `(key, value)`, where `key` is `Some` only when `want_key`. Yields exactly
+/// the values `setup_next_iteration` writes to the key and value registers.
+#[cfg(feature = "bench-fast-loop")]
+fn next_iteration_entry(
+    state: &mut IterationState,
+    want_key: bool,
+) -> Option<(Option<Value>, Value)> {
+    match *state {
+        IterationState::Array {
+            ref items,
+            ref index,
+        } => {
+            let value = items.get(*index)?.clone();
+            Some((want_key.then(|| Value::from(*index)), value))
+        }
+        IterationState::Object {
+            ref obj,
+            ref mut cursor,
+        } => {
+            let (key, value) = obj.next(cursor)?;
+            Some((want_key.then(|| key.clone()), value.clone()))
+        }
+        IterationState::Set {
+            ref items,
+            ref mut cursor,
+        } => {
+            let item = items.next(cursor)?;
+            Some((want_key.then(|| item.clone()), item.clone()))
+        }
+        IterationState::Single { consumed } => {
+            if consumed {
+                None
+            } else {
+                Some((want_key.then(|| Value::from(0)), Value::Null))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LoopParams {
     pub(super) collection: u8,
     pub(super) key_reg: u8,
@@ -68,6 +108,8 @@ impl RegoVM {
     pub(super) fn execute_loop_next(&mut self, body_start: u16, loop_end: u16) -> Result<()> {
         match self.execution_mode {
             ExecutionMode::RunToCompletion => {
+                #[cfg(feature = "bench-rule-group-lower")]
+                self.skip_join_rows()?;
                 self.execute_loop_next_run_to_completion(body_start, loop_end)
             }
             ExecutionMode::Suspendable => self.execute_loop_next_suspendable(body_start, loop_end),
@@ -90,7 +132,12 @@ impl RegoVM {
     ) -> Result<()> {
         self.set_register(params.result_reg, Value::Bool(false))?;
 
-        let mut iteration_state = match self.resolve_iteration_state(mode, &params)? {
+        #[cfg(not(feature = "bench-fast-loop"))]
+        let resolved = self.resolve_iteration_state(mode, &params)?;
+        #[cfg(feature = "bench-fast-loop")]
+        let resolved = self.resolve_iteration_state_borrowed(mode, &params)?;
+
+        let mut iteration_state = match resolved {
             Some(state) => state,
             None => return Ok(()),
         };
@@ -105,6 +152,9 @@ impl RegoVM {
         let loop_next_pc = params.loop_end.saturating_sub(1);
         let body_resume_pc = compute_body_resume_pc(self.pc, params.body_start);
 
+        #[cfg(feature = "bench-rule-group-lower")]
+        let join = self.join_state(&params, &iteration_state);
+
         let loop_context = LoopContext {
             mode: *mode,
             iteration_state,
@@ -118,6 +168,8 @@ impl RegoVM {
             success_count: 0,
             total_iterations: 0,
             current_iteration_failed: false,
+            #[cfg(feature = "bench-rule-group-lower")]
+            join,
         };
 
         self.loop_stack.push(loop_context);
@@ -127,6 +179,7 @@ impl RegoVM {
         Ok(())
     }
 
+    #[cfg(not(feature = "bench-fast-loop"))]
     fn execute_loop_next_run_to_completion(
         &mut self,
         _body_start: u16,
@@ -189,6 +242,90 @@ impl RegoVM {
         }
     }
 
+    /// In-place variant of the pop/advance/push `LoopNext`: the innermost
+    /// `LoopContext` is updated through `last_mut`. Counters, register writes
+    /// (and their order), result values and pc targets match the pop/push
+    /// variant exactly; the context is popped on every path where that
+    /// variant would not push it back (including register-write errors).
+    #[cfg(feature = "bench-fast-loop")]
+    fn execute_loop_next_run_to_completion(
+        &mut self,
+        _body_start: u16,
+        loop_end: u16,
+    ) -> Result<()> {
+        let Some(loop_ctx) = self.loop_stack.last_mut() else {
+            self.pc = usize::from(loop_end);
+            return Ok(());
+        };
+
+        loop_ctx.total_iterations = loop_ctx.total_iterations.saturating_add(1);
+        let iteration_succeeded = !loop_ctx.current_iteration_failed;
+        if iteration_succeeded {
+            loop_ctx.success_count = loop_ctx.success_count.saturating_add(1);
+        }
+        let mode = loop_ctx.mode;
+        let result_reg = loop_ctx.result_reg;
+        let loop_end_local = loop_ctx.loop_end;
+
+        match Self::determine_loop_action(&mode, iteration_succeeded) {
+            LoopAction::ExitWithSuccess => {
+                self.loop_stack.pop();
+                self.set_register(result_reg, Value::Bool(true))?;
+                self.pc = usize::from(loop_end_local.saturating_sub(1));
+                return Ok(());
+            }
+            LoopAction::ExitWithFailure => {
+                self.loop_stack.pop();
+                self.set_register(result_reg, Value::Bool(false))?;
+                self.pc = usize::from(loop_end_local.saturating_sub(1));
+                return Ok(());
+            }
+            LoopAction::Continue => {}
+        }
+
+        loop_ctx.iteration_state.advance();
+        let key_reg = loop_ctx.key_reg;
+        let value_reg = loop_ctx.value_reg;
+        match next_iteration_entry(&mut loop_ctx.iteration_state, key_reg != value_reg) {
+            Some((key, value)) => {
+                loop_ctx.current_iteration_failed = false;
+                let body_start = loop_ctx.body_start;
+                if let Err(err) = self.write_iteration_entry(key_reg, value_reg, key, value) {
+                    self.loop_stack.pop();
+                    return Err(err);
+                }
+                self.pc = usize::from(body_start.saturating_sub(1));
+            }
+            None => {
+                let final_result = match mode {
+                    LoopMode::Any | LoopMode::ForEach => Value::Bool(loop_ctx.success_count > 0),
+                    LoopMode::Every => {
+                        Value::Bool(loop_ctx.success_count == loop_ctx.total_iterations)
+                    }
+                };
+                self.loop_stack.pop();
+                self.set_register(result_reg, final_result)?;
+                self.pc = usize::from(loop_end_local.saturating_sub(1));
+            }
+        }
+
+        Ok(())
+    }
+
+    #[cfg(feature = "bench-fast-loop")]
+    fn write_iteration_entry(
+        &mut self,
+        key_reg: u8,
+        value_reg: u8,
+        key: Option<Value>,
+        value: Value,
+    ) -> Result<()> {
+        if let Some(key) = key {
+            self.set_register(key_reg, key)?;
+        }
+        self.set_register(value_reg, value)
+    }
+
     fn execute_loop_start_suspendable(
         &mut self,
         mode: &LoopMode,
@@ -224,6 +361,8 @@ impl RegoVM {
             success_count: 0,
             total_iterations: 0,
             current_iteration_failed: false,
+            #[cfg(feature = "bench-rule-group-lower")]
+            join: None,
         };
 
         let frame = ExecutionFrame::new(
@@ -495,6 +634,102 @@ impl RegoVM {
         }
     }
 
+    /// Same outcomes as [`Self::resolve_iteration_state`], but inspects the
+    /// collection register by reference instead of cloning it first.
+    #[cfg(feature = "bench-fast-loop")]
+    fn resolve_iteration_state_borrowed(
+        &mut self,
+        mode: &LoopMode,
+        params: &LoopParams,
+    ) -> Result<Option<IterationState>> {
+        enum Resolved {
+            Iterate(IterationState),
+            Empty,
+            NonCollection { result: Value, undefined: bool },
+        }
+
+        let virtual_element = self.virtual_element_on_non_collection;
+        let resolved = match *self.get_register(params.collection)? {
+            Value::Array(ref items) => {
+                if items.is_empty() {
+                    Resolved::Empty
+                } else {
+                    Resolved::Iterate(IterationState::Array {
+                        items: Rc::clone(items),
+                        index: 0,
+                    })
+                }
+            }
+            Value::Object(ref obj) => {
+                if virtual_element {
+                    if *mode == LoopMode::Every {
+                        Resolved::Iterate(IterationState::Single { consumed: false })
+                    } else {
+                        Resolved::NonCollection {
+                            result: non_collection_result(mode),
+                            undefined: false,
+                        }
+                    }
+                } else if obj.is_empty() {
+                    Resolved::Empty
+                } else {
+                    Resolved::Iterate(IterationState::Object {
+                        obj: Rc::clone(obj),
+                        // The loop holds its own `Rc` to this object for its
+                        // whole lifetime and never mutates through it.
+                        cursor: obj.pinned_cursor(),
+                    })
+                }
+            }
+            Value::Set(ref set) => {
+                if set.is_empty() {
+                    Resolved::Empty
+                } else {
+                    Resolved::Iterate(IterationState::Set {
+                        items: Rc::clone(set),
+                        cursor: set.cursor(),
+                    })
+                }
+            }
+            ref other => {
+                if virtual_element && *mode == LoopMode::Every {
+                    Resolved::Iterate(IterationState::Single { consumed: false })
+                } else {
+                    Resolved::NonCollection {
+                        result: match *mode {
+                            LoopMode::Every => Value::Undefined,
+                            LoopMode::Any | LoopMode::ForEach => Value::Bool(false),
+                        },
+                        undefined: *other == Value::Undefined,
+                    }
+                }
+            }
+        };
+
+        match resolved {
+            Resolved::Iterate(state) => Ok(Some(state)),
+            Resolved::Empty => {
+                self.handle_empty_collection(mode, params.result_reg, params.loop_end)?;
+                Ok(None)
+            }
+            Resolved::NonCollection { result, undefined } => {
+                #[cfg(feature = "explanations")]
+                if undefined
+                    && self.explain_enabled()
+                    && *mode != LoopMode::Every
+                    && !virtual_element
+                {
+                    self.explain_undefined_collection();
+                }
+                #[cfg(not(feature = "explanations"))]
+                let _ = undefined;
+                self.set_register(params.result_reg, result)?;
+                self.pc = usize::from(params.loop_end).saturating_sub(1);
+                Ok(None)
+            }
+        }
+    }
+
     fn handle_empty_collection(
         &mut self,
         mode: &LoopMode,
@@ -588,6 +823,7 @@ impl RegoVM {
         }
     }
 
+    #[cfg(not(feature = "bench-fast-loop"))]
     const fn check_iteration_success(loop_ctx: &LoopContext) -> Result<bool> {
         Ok(!loop_ctx.current_iteration_failed)
     }
@@ -601,6 +837,49 @@ impl RegoVM {
         }
     }
 
+    /// Same semantics as the default variant, with a single `last_mut` probe
+    /// of the innermost loop: `Any`/`ForEach` mark the iteration failed and
+    /// jump to the loop's recorded `LoopNext`; `Every` exits with `false`.
+    #[cfg(feature = "bench-fast-loop")]
+    #[inline]
+    fn handle_condition_run_to_completion(&mut self, condition_passed: bool) -> Result<()> {
+        if condition_passed {
+            return Ok(());
+        }
+
+        let loop_depth = self.loop_stack.len();
+        let comprehension_is_innermost = self
+            .comprehension_stack
+            .last()
+            .is_some_and(|context| context.loop_depth >= loop_depth);
+
+        if !comprehension_is_innermost {
+            if let Some(loop_ctx) = self.loop_stack.last_mut() {
+                match loop_ctx.mode {
+                    LoopMode::Any | LoopMode::ForEach => {
+                        loop_ctx.current_iteration_failed = true;
+                        self.pc = usize::from(loop_ctx.loop_next_pc.saturating_sub(1));
+                    }
+                    LoopMode::Every => {
+                        let loop_end = loop_ctx.loop_end;
+                        let result_reg = loop_ctx.result_reg;
+                        self.loop_stack.pop();
+                        self.pc = usize::from(loop_end.saturating_sub(1));
+                        self.set_register(result_reg, Value::Bool(false))?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+
+        if self.handle_comprehension_condition_failure_run_to_completion()? {
+            Ok(())
+        } else {
+            Err(VmError::AssertionFailed { pc: self.pc })
+        }
+    }
+
+    #[cfg(not(feature = "bench-fast-loop"))]
     fn handle_condition_run_to_completion(&mut self, condition_passed: bool) -> Result<()> {
         if condition_passed {
             return Ok(());

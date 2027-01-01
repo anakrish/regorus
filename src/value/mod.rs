@@ -180,7 +180,42 @@ enum CompareFrame<'a> {
     Object(Iter<'a>, Iter<'a>),
 }
 
+/// Inline answer for every pair that the frame loop below resolves without pushing a
+/// frame. Must return exactly what `compare_frames` returns for those pairs.
+#[cfg(feature = "bench-fast-compare")]
+#[inline(always)]
+fn compare_leaf(a: &Value, b: &Value, equality: Option<bool>) -> Option<core::cmp::Ordering> {
+    use core::cmp::Ordering;
+    Some(match (a, b) {
+        (Value::Null, Value::Null) | (Value::Undefined, Value::Undefined) => Ordering::Equal,
+        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+        (Value::Number(a), Value::Number(b)) => a.cmp(b),
+        (Value::String(a), Value::String(b)) => {
+            if equality.is_none() {
+                a.cmp(b)
+            } else if Rc::ptr_eq(a, b) {
+                Ordering::Equal
+            } else if equality == Some(true) && a.len() != b.len() {
+                Ordering::Less
+            } else {
+                a.as_bytes().cmp(b.as_bytes())
+            }
+        }
+        (Value::Array(_), Value::Array(_))
+        | (Value::Set(_), Value::Set(_))
+        | (Value::Object(_), Value::Object(_)) => return None,
+        _ => value_rank(a).cmp(&value_rank(b)),
+    })
+}
+
+#[cfg_attr(feature = "bench-fast-compare", inline)]
 fn compare_values(first: CompareFrame<'_>, equality: Option<bool>) -> core::cmp::Ordering {
+    #[cfg(feature = "bench-fast-compare")]
+    if let CompareFrame::Value(a, b) = &first {
+        if let Some(order) = compare_leaf(a, b, equality) {
+            return order;
+        }
+    }
     match compare_frames(first, equality, &mut || {
         Ok::<(), core::convert::Infallible>(())
     }) {
@@ -2804,5 +2839,49 @@ where
     /// # }
     fn index(&self, key: T) -> &Self::Output {
         &self[&Value::from(key)]
+    }
+}
+
+#[cfg(all(test, feature = "bench-fast-compare"))]
+mod fast_compare_tests {
+    use super::*;
+
+    #[test]
+    fn leaf_fast_path_matches_frame_loop() {
+        let values = [
+            Value::Null,
+            Value::Undefined,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::from(-1),
+            Value::from(0),
+            Value::from(2.5),
+            Value::from(u64::MAX),
+            Value::from(""),
+            Value::from("a"),
+            Value::from("ab"),
+            Value::from("b"),
+            Value::from("User::\"alice\""),
+            Value::new_array(),
+            Value::new_set(),
+            Value::new_object(),
+        ];
+        for a in &values {
+            for b in &values {
+                for equality in [None, Some(true)] {
+                    let slow =
+                        match compare_frames(CompareFrame::Value(a, b), equality, &mut || {
+                            Ok::<(), core::convert::Infallible>(())
+                        }) {
+                            Ok(order) => order,
+                            Err(never) => match never {},
+                        };
+                    if let Some(fast) = compare_leaf(a, b, equality) {
+                        assert_eq!(fast, slow, "{a:?} vs {b:?} with {equality:?}");
+                    }
+                    assert_eq!(compare_values(CompareFrame::Value(a, b), equality), slow);
+                }
+            }
+        }
     }
 }

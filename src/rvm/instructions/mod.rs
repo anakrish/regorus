@@ -18,6 +18,14 @@ use serde::{Deserialize, Serialize};
 
 /// RVM Instructions - simplified enum-based design
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[cfg_attr(
+    any(
+        feature = "bench-rule-index",
+        feature = "bench-input-slots",
+        feature = "bench-rule-group-lower"
+    ),
+    derive(PartialEq)
+)]
 pub enum Instruction {
     /// Load literal value from literal table into register
     Load {

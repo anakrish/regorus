@@ -6,6 +6,14 @@ use serde::{Deserialize, Serialize};
 /// Represents either a literal index or a register number for path components
 #[repr(C)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(
+    any(
+        feature = "bench-rule-index",
+        feature = "bench-input-slots",
+        feature = "bench-rule-group-lower"
+    ),
+    derive(PartialEq)
+)]
 pub enum LiteralOrRegister {
     /// Index into the program's literal table
     Literal(u16),

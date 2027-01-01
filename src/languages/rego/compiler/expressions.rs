@@ -53,6 +53,8 @@ impl<'a> Compiler<'a> {
         expr.check_depth()
             .map_err(|error| CompilerError::from(error).at(span))?;
         if let Some(reg) = self.loop_expr_register_map.get(expr).cloned() {
+            #[cfg(feature = "bench-rule-group-lower")]
+            self.rg_pending.remove(expr);
             let result_reg = reg;
             if assert_condition {
                 self.emit_instruction(

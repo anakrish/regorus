@@ -92,7 +92,11 @@ layout is deliberately split:
 Binary and JSON program formats support 32 nested containers in literals,
 rule trees, and metadata annotations. Readers validate nesting during child
 decoding; writers check native-authored values before encoding. The supported
-wire representation and variant identifiers are unchanged. Loading a native
+wire representation and variant identifiers are unchanged. JSON has no sets and
+only string object keys: if a literal needs either, the program has the field
+`"literal_encoding": "tagged"`, and its literals are written as `["$set", item...]`,
+`["$obj", key, value, ...]` and (for arrays that start with one of these tags)
+`["$array", item...]`. Other programs are written without the field. Loading a native
 program retains it; execution and rule/data conflict checks validate its rule
 tree before traversal.
 

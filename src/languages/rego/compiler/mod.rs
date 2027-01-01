@@ -16,6 +16,8 @@ mod loops;
 mod program;
 mod queries;
 mod references;
+#[cfg(feature = "bench-rule-group-lower")]
+mod rule_group_lower;
 mod rules;
 
 pub use error::{CompilerError, Result, SpannedCompilerError};
@@ -152,6 +154,15 @@ pub struct Compiler<'a> {
     /// When the compiler encounters a call to one of these names, it emits a
     /// `HostAwait` instruction instead of a regular function or builtin call.
     host_await_builtins: BTreeMap<String, usize>,
+    /// Rule groups lowered in place (see `rule_group_lower`).
+    #[cfg(feature = "bench-rule-group-lower")]
+    rg_plans: rule_group_lower::Plans<'a>,
+    /// Hole overrides not yet consumed by the statement being compiled.
+    #[cfg(feature = "bench-rule-group-lower")]
+    rg_pending: BTreeSet<ExprRef>,
+    /// Plans whose lowering failed.
+    #[cfg(feature = "bench-rule-group-lower")]
+    rg_failed: rule_group_lower::FailedPlans,
 }
 
 impl<'a> Compiler<'a> {
@@ -201,6 +212,12 @@ impl<'a> Compiler<'a> {
             entry_points: IndexMap::new(),
             soft_assert_mode: false,
             host_await_builtins: BTreeMap::new(),
+            #[cfg(feature = "bench-rule-group-lower")]
+            rg_plans: Default::default(),
+            #[cfg(feature = "bench-rule-group-lower")]
+            rg_pending: BTreeSet::new(),
+            #[cfg(feature = "bench-rule-group-lower")]
+            rg_failed: Default::default(),
         }
     }
 

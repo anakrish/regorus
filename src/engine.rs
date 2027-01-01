@@ -205,6 +205,10 @@ pub struct Engine {
     rego_v1: bool,
     execution_timer_config: Option<ExecutionTimerConfig>,
     policy_length_config: PolicyLengthConfig,
+    #[cfg(feature = "bench-rule-group")]
+    rule_grouping: bool,
+    #[cfg(feature = "bench-rule-group")]
+    rule_grouping_report: Vec<String>,
 }
 
 /// A loaded module's source label and lossless, decoded package components.
@@ -319,6 +323,10 @@ impl Engine {
             rego_v1: true,
             execution_timer_config: None,
             policy_length_config: PolicyLengthConfig::default(),
+            #[cfg(feature = "bench-rule-group")]
+            rule_grouping: false,
+            #[cfg(feature = "bench-rule-group")]
+            rule_grouping_report: Vec::new(),
         };
         engine.apply_effective_execution_timer_config();
         engine
@@ -1191,12 +1199,192 @@ impl Engine {
     /// - [`Engine::compile_for_target`] for target-aware compilation
     /// - [`crate::compile_policy_with_entrypoint`] for a higher-level convenience function
     pub fn compile_with_entrypoint(&mut self, rule: &Rc<str>) -> Result<CompiledPolicy> {
+        #[cfg(feature = "bench-rule-group-lower")]
+        if self.rule_grouping {
+            let mut policy = self.compile_with_entrypoint_plain(rule)?;
+            Rc::make_mut(&mut policy.inner).rule_group_lower = true;
+            // Groups are planned (and reported) by the RVM compiler, which
+            // knows the registered host-await builtins.
+            self.rule_grouping_report.clear();
+            return Ok(policy);
+        }
+        #[cfg(feature = "bench-rule-group")]
+        if self.rule_grouping {
+            let original = self.compile_with_entrypoint_plain(rule)?;
+            if let Some(mut policy) = self.compile_rule_grouped(rule) {
+                Rc::make_mut(&mut policy.inner).rule_group_original = Some(original);
+                return Ok(policy);
+            }
+            return Ok(original);
+        }
+        self.compile_with_entrypoint_plain(rule)
+    }
+
+    fn compile_with_entrypoint_plain(&mut self, rule: &Rc<str>) -> Result<CompiledPolicy> {
         self.prepare_for_eval(false, false)?;
         self.apply_effective_execution_timer_config();
         self.interpreter.clean_internal_evaluation_state();
         self.interpreter
             .compile(Some(rule.clone()))
             .map(CompiledPolicy::new)
+    }
+
+    /// Enable or disable rule grouping for [`Engine::compile_with_entrypoint`]
+    /// (benchmark feature `bench-rule-group`, off by default).
+    ///
+    /// With feature `bench-rule-group-lower` the groups are lowered directly
+    /// to bytecode by the RVM compiler (no Rego rewrite, no helper rules or
+    /// functions): the returned policy is the unmodified policy marked for
+    /// lowering, so interpreter evaluation of it is unchanged. Groups whose
+    /// lowering fails are compiled normally. `some v in <constant>` bodies are
+    /// also expanded and grouped.
+    ///
+    /// When enabled, groups of consecutive definitions of one complete rule
+    /// that differ only in constants are rewritten into table lookups, or
+    /// helper functions for relation joins, before analysis (see
+    /// `compiler::rule_group`). The rewrite is
+    /// applied to a clone: this engine's modules are unchanged, and the
+    /// returned policy runs the rewritten rules when compiled for the RVM.
+    /// It also carries the policy compiled from the original modules, which
+    /// is used instead when the rewrite does not parse or compile (also at
+    /// RVM compilation), when host-await builtins are registered at RVM
+    /// compilation (they take precedence over user functions, which the
+    /// rewrite may have inlined), and by [`CompiledPolicy::eval_with_input`]
+    /// (the interpreter aborts on errors the RVM absorbs per definition, so
+    /// moved conjuncts could change its errors).
+    ///
+    /// Results and errors do not change: groups for which that is not certain
+    /// (for example because an arithmetic overflow could be skipped) are left
+    /// alone. Only resource use does. With feature
+    /// `bench-rule-group-lower` a lowered body never needs more instructions
+    /// than the original rule, so an instruction limit the original fits in is
+    /// not exceeded; since it usually needs fewer, and fewer nested calls, it
+    /// can also succeed under a limit that the original exceeds. (Where the
+    /// original raises an arithmetic overflow just below the limit, exceeding
+    /// the limit may be reported instead.) The text
+    /// rewrite never nests calls deeper, but may need more instructions on
+    /// some paths.
+    ///
+    /// Rego v0 modules are grouped too (the text rewrite adds
+    /// `import future.keywords.if`/`in` to them, and skips a v0 module that
+    /// uses either word as an identifier). If the environment variable
+    /// `REGORUS_RULE_GROUP_REPORT` is set, the report is printed to stderr
+    /// (value `rego` also prints the generated modules).
+    #[cfg(feature = "bench-rule-group")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "bench-rule-group")))]
+    pub const fn set_rule_grouping(&mut self, enable: bool) {
+        self.rule_grouping = enable;
+    }
+
+    /// Report of the last [`Engine::compile_with_entrypoint`] with rule
+    /// grouping enabled: one line per grouped or skipped rule. Empty with
+    /// feature `bench-rule-group-lower`, where groups are planned when the
+    /// policy is compiled for the RVM (see
+    /// `Compiler::compile_from_policy_with_rule_group_report`).
+    #[cfg(feature = "bench-rule-group")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "bench-rule-group")))]
+    pub fn rule_grouping_report(&self) -> &[String] {
+        &self.rule_grouping_report
+    }
+
+    #[cfg(feature = "bench-rule-group")]
+    fn compile_rule_grouped(&mut self, rule: &Rc<str>) -> Option<CompiledPolicy> {
+        let mut report = Vec::new();
+        let mut sources = Vec::new();
+        let result = self.try_compile_rule_grouped(rule, &mut report, &mut sources);
+        #[cfg(feature = "std")]
+        #[allow(clippy::print_stderr)]
+        if let Ok(mode) = std::env::var("REGORUS_RULE_GROUP_REPORT") {
+            for line in &report {
+                std::eprintln!("{line}");
+            }
+            if mode == "rego" {
+                for pair in &sources {
+                    std::eprintln!(
+                        "--- rule-group generated: {} ---\n{}\n--- end rule-group generated ---",
+                        pair.0,
+                        pair.1
+                    );
+                }
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        let _ = &sources;
+        self.rule_grouping_report = report;
+        result
+    }
+
+    #[cfg(feature = "bench-rule-group")]
+    fn try_compile_rule_grouped(
+        &self,
+        rule: &Rc<str>,
+        report: &mut Vec<String>,
+        sources: &mut Vec<(String, String)>,
+    ) -> Option<CompiledPolicy> {
+        use crate::compiler::rule_group::rewrite;
+
+        #[cfg(feature = "coverage")]
+        if self.interpreter.coverage_enabled() {
+            report.push("rule-group: skipped: coverage is enabled".into());
+            return None;
+        }
+        let out = rewrite(&self.modules);
+        report.extend(out.report);
+        if out.modules.is_empty() {
+            return None;
+        }
+        let mut clone = self.clone();
+        for (midx, text) in out.modules {
+            let path = format!(
+                "{}#rule-group",
+                self.modules.get(midx)?.package.span.source.file()
+            );
+            let parsed = Source::from_contents_with_limits(
+                path.clone(),
+                text.clone(),
+                self.policy_length_config.max_file_bytes,
+                self.policy_length_config.max_lines,
+            )
+            .and_then(|source| {
+                let mut parser = clone.make_parser(&source)?;
+                let module = parser.parse()?;
+                Ok((
+                    Ref::new(module),
+                    parser.snapshot_context(clone.policy_length_config),
+                ))
+            });
+            match parsed {
+                Ok((module, context)) => {
+                    *Rc::make_mut(&mut clone.modules).get_mut(midx)? = module;
+                    *Rc::make_mut(&mut clone.parser_contexts).get_mut(midx)? = context;
+                }
+                Err(e) => {
+                    report.push(format!(
+                        "rule-group: fallback to original modules: generated Rego for {path} did not parse: {e}"
+                    ));
+                    return None;
+                }
+            }
+            sources.push((path, text));
+        }
+        clone.prepared = false;
+        let compiled = clone.prepare_for_eval(false, false).and_then(|()| {
+            clone.apply_effective_execution_timer_config();
+            clone.interpreter.clean_internal_evaluation_state();
+            clone
+                .interpreter
+                .compile(Some(rule.clone()))
+                .map(CompiledPolicy::new)
+        });
+        match compiled {
+            Ok(policy) => Some(policy),
+            Err(e) => {
+                report.push(format!(
+                    "rule-group: fallback to original modules: rewritten policy did not compile: {e}"
+                ));
+                None
+            }
+        }
     }
 
     /// Evaluate specified rule(s).
@@ -1980,6 +2168,10 @@ impl Engine {
             prepared: true,
             execution_timer_config: None,
             policy_length_config: PolicyLengthConfig::default(), // Compiled policies are already parsed, so these length limits are not used
+            #[cfg(feature = "bench-rule-group")]
+            rule_grouping: false,
+            #[cfg(feature = "bench-rule-group")]
+            rule_grouping_report: Vec::new(),
         };
         if let Some(limit) = max_native_evaluation_depth {
             engine.set_max_native_evaluation_depth(limit);

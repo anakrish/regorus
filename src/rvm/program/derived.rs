@@ -1,0 +1,211 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Load-time derived execution plans (`bench-rule-index`, `bench-input-slots`,
+//! `bench-rule-group-lower`).
+//!
+//! The plans are built once per program (after compilation and after
+//! deserialization, see [`Program::initialize_derived_plans`]) so that VM
+//! instantiation does not pay the build cost. They are never serialized.
+//!
+//! Because every `Program` field is public, a program can be edited after its
+//! plans were built. The plans therefore carry a snapshot of exactly the
+//! program parts they were derived from, and `RegoVM::load_program` verifies
+//! that snapshot against the loaded program ([`DerivedPlans::is_current`]).
+//! Verification is a linear comparison without allocation, much cheaper than
+//! rebuilding. If it fails the VM ignores the plans and executes the plain
+//! instructions, which is always correct.
+
+#[cfg(any(
+    feature = "bench-rule-index",
+    feature = "bench-input-slots",
+    feature = "bench-rule-group-lower"
+))]
+use super::Program;
+#[cfg(any(
+    feature = "bench-rule-index",
+    feature = "bench-input-slots",
+    feature = "bench-rule-group-lower"
+))]
+use crate::rvm::instructions::{ChainedIndexParams, Instruction};
+#[cfg(any(
+    feature = "bench-rule-index",
+    feature = "bench-input-slots",
+    feature = "bench-rule-group-lower"
+))]
+use crate::value::Value;
+#[cfg(any(
+    feature = "bench-rule-index",
+    feature = "bench-input-slots",
+    feature = "bench-rule-group-lower"
+))]
+use alloc::vec::Vec;
+
+#[cfg(feature = "bench-rule-index")]
+use super::{RuleInfo, RuleType};
+
+/// Execution plans derived from a [`Program`]'s instructions.
+///
+/// Opaque and not serialized; [`Default`] is an empty set of plans that the VM
+/// never uses. Rebuild with [`Program::initialize_derived_plans`] after
+/// editing a program. Always empty without the features above and in builds
+/// with enforced allocator limits.
+#[derive(Clone, Debug, Default)]
+pub struct DerivedPlans {
+    /// Definition index per rule.
+    #[cfg(feature = "bench-rule-index")]
+    pub(crate) rule_index_plans: Vec<Option<crate::Rc<crate::rvm::vm::rule_index::RulePlan>>>,
+    /// Load-time superinstructions and input-path slot assignments.
+    #[cfg(feature = "bench-input-slots")]
+    pub(crate) fused_ops: crate::rvm::vm::fused::FusedOps,
+    /// Row indexes of lowered relation joins.
+    #[cfg(feature = "bench-rule-group-lower")]
+    pub(crate) join_plans:
+        alloc::collections::BTreeMap<usize, crate::Rc<crate::rvm::vm::join_rows::JoinPlan>>,
+    #[cfg(any(
+        feature = "bench-rule-index",
+        feature = "bench-input-slots",
+        feature = "bench-rule-group-lower"
+    ))]
+    source: Option<SourceSnapshot>,
+    _private: (),
+}
+
+/// The program parts the plans depend on.
+#[cfg(any(
+    feature = "bench-rule-index",
+    feature = "bench-input-slots",
+    feature = "bench-rule-group-lower"
+))]
+#[derive(Clone, Debug)]
+struct SourceSnapshot {
+    instructions: Vec<Instruction>,
+    chained_index_params: Vec<ChainedIndexParams>,
+    /// Shares the program's `Rc`s, so unchanged literals compare by pointer.
+    literals: Vec<Value>,
+    #[cfg(feature = "bench-rule-index")]
+    rules: Vec<RuleShape>,
+}
+
+/// The `RuleInfo` fields that rule-index plans depend on.
+#[cfg(feature = "bench-rule-index")]
+#[derive(Clone, Debug)]
+struct RuleShape {
+    rule_type: RuleType,
+    is_function: bool,
+    definitions: crate::Rc<Vec<Vec<u32>>>,
+    default_literal_index: Option<u16>,
+    result_reg: u8,
+    num_registers: u8,
+    destructuring_blocks: Vec<Option<u32>>,
+    else_bodies: Vec<Vec<bool>>,
+    early_exit_on_first_success: bool,
+}
+
+#[cfg(feature = "bench-rule-index")]
+impl RuleShape {
+    fn of(info: &RuleInfo) -> Self {
+        Self {
+            rule_type: info.rule_type.clone(),
+            is_function: info.function_info.is_some(),
+            definitions: info.definitions.clone(),
+            default_literal_index: info.default_literal_index,
+            result_reg: info.result_reg,
+            num_registers: info.num_registers,
+            destructuring_blocks: info.destructuring_blocks.clone(),
+            else_bodies: info.else_bodies.clone(),
+            early_exit_on_first_success: info.early_exit_on_first_success,
+        }
+    }
+
+    fn matches(&self, info: &RuleInfo) -> bool {
+        self.rule_type == info.rule_type
+            && self.is_function == info.function_info.is_some()
+            && (crate::Rc::ptr_eq(&self.definitions, &info.definitions)
+                || self.definitions == info.definitions)
+            && self.default_literal_index == info.default_literal_index
+            && self.result_reg == info.result_reg
+            && self.num_registers == info.num_registers
+            && self.destructuring_blocks == info.destructuring_blocks
+            && self.else_bodies == info.else_bodies
+            && self.early_exit_on_first_success == info.early_exit_on_first_success
+    }
+}
+
+#[cfg(any(
+    feature = "bench-rule-index",
+    feature = "bench-input-slots",
+    feature = "bench-rule-group-lower"
+))]
+fn shared_ptr(v: &Value) -> Option<*const u8> {
+    match *v {
+        Value::String(ref x) => Some(crate::Rc::as_ptr(x).cast::<u8>()),
+        Value::Array(ref x) => Some(crate::Rc::as_ptr(x).cast::<u8>()),
+        Value::Set(ref x) => Some(crate::Rc::as_ptr(x).cast::<u8>()),
+        Value::Object(ref x) => Some(crate::Rc::as_ptr(x).cast::<u8>()),
+        _ => None,
+    }
+}
+
+#[cfg(any(
+    feature = "bench-rule-index",
+    feature = "bench-input-slots",
+    feature = "bench-rule-group-lower"
+))]
+fn same_literal(a: &Value, b: &Value) -> bool {
+    let shared = matches!((shared_ptr(a), shared_ptr(b)), (Some(x), Some(y)) if x == y);
+    shared || a == b
+}
+
+#[cfg(any(
+    feature = "bench-rule-index",
+    feature = "bench-input-slots",
+    feature = "bench-rule-group-lower"
+))]
+impl DerivedPlans {
+    /// Builds all plans for `program` together with the snapshot they depend on.
+    pub(crate) fn build(program: &Program) -> Self {
+        Self {
+            #[cfg(feature = "bench-rule-index")]
+            rule_index_plans: crate::rvm::vm::rule_index::build_plans(program),
+            #[cfg(feature = "bench-input-slots")]
+            fused_ops: crate::rvm::vm::fused::build(program),
+            #[cfg(feature = "bench-rule-group-lower")]
+            join_plans: crate::rvm::vm::join_rows::build_plans(program),
+            source: Some(SourceSnapshot {
+                instructions: program.instructions.clone(),
+                chained_index_params: program.instruction_data.chained_index_params.clone(),
+                literals: program.literals.clone(),
+                #[cfg(feature = "bench-rule-index")]
+                rules: program.rule_infos.iter().map(RuleShape::of).collect(),
+            }),
+            _private: (),
+        }
+    }
+
+    /// Returns whether the plans were built from exactly `program`'s current
+    /// instructions, chained-index parameters, literals and rule shapes.
+    pub(crate) fn is_current(&self, program: &Program) -> bool {
+        let Some(source) = self.source.as_ref() else {
+            return false;
+        };
+        #[cfg(feature = "bench-rule-index")]
+        if source.rules.len() != program.rule_infos.len()
+            || !source
+                .rules
+                .iter()
+                .zip(&program.rule_infos)
+                .all(|(shape, info)| shape.matches(info))
+        {
+            return false;
+        }
+        source.instructions == program.instructions
+            && source.chained_index_params == program.instruction_data.chained_index_params
+            && source.literals.len() == program.literals.len()
+            && source
+                .literals
+                .iter()
+                .zip(&program.literals)
+                .all(|(a, b)| same_literal(a, b))
+    }
+}

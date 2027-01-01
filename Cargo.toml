@@ -51,6 +51,35 @@ opa-runtime = []
 regex = ["dep:regex"]
 cache = ["dep:lru"]
 rvm = ["dep:postcard", "dep:indexmap"]
+# Opt-in RVM variants for paired benchmarks.
+bench-borrow-path = ["rvm"]
+# Cache reuse is disabled when allocator-memory-limits is enabled.
+bench-reuse-rule-cache = ["rvm"]
+# Per-pc cycle accounting in the dispatch loop; for profiling only.
+bench-opcode-profile = ["rvm", "std"]
+# Borrow RuleInfo through the program Arc instead of cloning it per call.
+bench-call-borrow = ["rvm"]
+# Inline scalar/string fast path for Value comparison (same ordering).
+bench-fast-compare = []
+# Create the per-execute virtual-data memo on first write instead of every execute.
+# No effect with allocator-memory-limits, so that memory budgets do not change.
+bench-lazy-memo = ["rvm"]
+# Index complete-rule definitions on a leading `input.path == "string"` guard.
+# No effect with allocator-memory-limits (the index would count against the limit).
+bench-rule-index = ["rvm"]
+# Opt-in Rego-to-Rego grouping of constant-varying rule definitions (Engine::set_rule_grouping).
+bench-rule-group = ["rvm"]
+# Lower the groups in the RVM compiler instead of rewriting the policy, and index the
+# rows of their relation joins at load time (the index has no effect with
+# allocator-memory-limits, where it would count against the limit).
+bench-rule-group-lower = ["bench-rule-group"]
+# Remove avoidable per-execute work: cached fallback timer config, lazy metadata,
+# disabled memory-check fast path, cached entry-point PC execution.
+bench-fixed-cost = ["rvm"]
+# Load-time superinstructions and a per-execution input-path slot table.
+# No effect with allocator-memory-limits (the plans would count against the limit).
+bench-input-slots = ["rvm"]
+bench-fast-loop = ["rvm"]
 semver = ["dep:semver"]
 allocator-memory-limits = ["std", "mimalloc", "mimalloc/allocator-memory-limits"]
 std = ["rand/std", "rand/std_rng", "serde_json/std", "indexmap?/std", "msvc_spectre_libs", "dep:parking_lot", "vstd/std" ]

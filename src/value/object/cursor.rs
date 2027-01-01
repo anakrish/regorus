@@ -18,6 +18,22 @@ impl Object {
         }
     }
 
+    /// Like [`Object::cursor`], but resumes `Frozen` storage by position
+    /// (O(1), no key clone) instead of by last-yielded key.
+    ///
+    /// The caller must not mutate the object between `next` calls (e.g. the
+    /// RVM iterates a shared `Rc<Object>`; mutation goes through
+    /// `Rc::make_mut`, which copies). If that is violated the cursor still
+    /// never panics and terminates, but may skip or repeat entries.
+    #[cfg(feature = "bench-fast-loop")]
+    #[inline]
+    #[allow(clippy::unused_self)] // Mirrors `cursor()`; ties the cursor to an object at call sites.
+    pub(crate) const fn pinned_cursor(&self) -> ObjectCursor {
+        ObjectCursor {
+            inner: ObjectCursorInner::PinnedStart,
+        }
+    }
+
     /// Advance `cursor` and yield the next entry.
     pub fn next<'a>(&'a self, cursor: &mut ObjectCursor) -> Option<(&'a Value, &'a Value)> {
         match (&self.repr, &mut cursor.inner) {
@@ -29,6 +45,34 @@ impl Object {
                 } else {
                     None
                 }
+            }
+            #[cfg(feature = "bench-fast-loop")]
+            (Repr::Frozen(v), ObjectCursorInner::PinnedStart) => {
+                let (k, val) = v.first()?;
+                cursor.inner = ObjectCursorInner::Pos(0);
+                Some((k, val))
+            }
+            #[cfg(feature = "bench-fast-loop")]
+            (Repr::Frozen(v), ObjectCursorInner::Pos(prev)) => {
+                let i = prev.checked_add(1)?;
+                let (k, val) = v.get(i)?;
+                *prev = i;
+                Some((k, val))
+            }
+            // Pinned-cursor contract violated (the object was thawed through
+            // `&mut`): fall back to positional resume over sorted entries.
+            #[cfg(feature = "bench-fast-loop")]
+            (Repr::BTree(m), ObjectCursorInner::Pos(prev)) => {
+                let i = prev.checked_add(1)?;
+                let (k, val) = m.iter().nth(i)?;
+                cursor.inner = ObjectCursorInner::Key(k.clone());
+                Some((k, val))
+            }
+            #[cfg(feature = "bench-fast-loop")]
+            (Repr::BTree(m), ObjectCursorInner::PinnedStart) => {
+                let (k, val) = m.iter().next()?;
+                cursor.inner = ObjectCursorInner::Key(k.clone());
+                Some((k, val))
             }
             (Repr::Frozen(v), ObjectCursorInner::Key(prev)) => {
                 let i = match v.binary_search_by(|(k, _)| k.cmp(prev)) {
@@ -47,11 +91,21 @@ impl Object {
                 cursor.inner = ObjectCursorInner::Key(k.clone());
                 Some((k, val))
             }
+            #[cfg(not(feature = "bench-fast-loop"))]
             (Repr::BTree(m), ObjectCursorInner::Key(prev)) => {
                 let (k, val) = m
                     .range((Bound::Excluded(prev.clone()), Bound::Unbounded))
                     .next()?;
                 cursor.inner = ObjectCursorInner::Key(k.clone());
+                Some((k, val))
+            }
+            #[cfg(feature = "bench-fast-loop")]
+            (Repr::BTree(m), ObjectCursorInner::Key(prev)) => {
+                // Borrowed resume bound: no clone to build the range.
+                let (k, val) = m
+                    .range::<Value, _>((Bound::Excluded(&*prev), Bound::Unbounded))
+                    .next()?;
+                *prev = k.clone();
                 Some((k, val))
             }
         }
@@ -72,4 +126,11 @@ pub struct ObjectCursor {
 enum ObjectCursorInner {
     Start,
     Key(Value),
+    /// Start state of [`Object::pinned_cursor`].
+    #[cfg(feature = "bench-fast-loop")]
+    PinnedStart,
+    /// Index of the last entry yielded from `Repr::Frozen` storage by a
+    /// pinned cursor.
+    #[cfg(feature = "bench-fast-loop")]
+    Pos(usize),
 }

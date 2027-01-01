@@ -10,6 +10,8 @@
     clippy::pattern_type_mismatch
 )]
 
+#[cfg(feature = "bench-rule-group-lower")]
+use super::rule_group_lower::Emit;
 use super::{CompilationContext, Compiler, CompilerError, ContextType, Result, WorklistEntry};
 use crate::ast::{Expr, ExprRef, Rule, RuleHead};
 use crate::compiler::destructuring_planner::plans::BindingPlan;
@@ -214,7 +216,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<u32> {
         let rule = rule_ref.as_ref();
 
-        for (module_idx, module) in self.policy.get_modules().iter().enumerate() {
+        for (module_idx, module) in self.policy.inner.modules.iter().enumerate() {
             for policy_rule in &module.policy {
                 if core::ptr::eq(policy_rule.as_ref(), rule) {
                     return Ok(module_idx as u32);
@@ -228,7 +230,8 @@ impl<'a> Compiler<'a> {
     pub(super) fn module_package(&self, module_index: u32) -> Result<String> {
         let module = self
             .policy
-            .get_modules()
+            .inner
+            .modules
             .get(module_index as usize)
             .ok_or_else(|| CompilerError::General {
                 message: format!("module {module_index} not found"),
@@ -245,7 +248,7 @@ impl<'a> Compiler<'a> {
             if let Some(first_rule_ref) = rule_definitions.first() {
                 let rule = first_rule_ref.as_ref();
 
-                for (module_index, module) in self.policy.get_modules().iter().enumerate() {
+                for (module_index, module) in self.policy.inner.modules.iter().enumerate() {
                     for policy_rule in &module.policy {
                         if core::ptr::eq(policy_rule.as_ref(), rule) {
                             let package_path =
@@ -308,12 +311,42 @@ impl<'a> Compiler<'a> {
         entry_points: &[&str],
         host_await_builtins: &[(&str, usize)],
     ) -> Result<Arc<Program>> {
-        let mut compiler = Compiler::with_policy(policy);
+        #[cfg(feature = "bench-rule-group-lower")]
+        if policy.inner.rule_group_lower {
+            return Compiler::compile_rule_group_lowered(policy, entry_points, host_await_builtins);
+        }
+        // Rule-grouped (rewritten) policy: compile the original modules if
+        // host-await builtins are registered or the rewrite does not compile.
+        #[cfg(feature = "bench-rule-group")]
+        if let Some(original) = policy.inner.rule_group_original.as_ref() {
+            if host_await_builtins.is_empty() {
+                if let Ok(program) =
+                    Compiler::with_policy(policy).compile_entry_points(entry_points, &[])
+                {
+                    return Ok(program);
+                }
+            }
+            return Self::compile_from_policy_with_host_await(
+                original,
+                entry_points,
+                host_await_builtins,
+            );
+        }
+        Compiler::with_policy(policy).compile_entry_points(entry_points, host_await_builtins)
+    }
+
+    pub(super) fn compile_entry_points(
+        self,
+        entry_points: &[&str],
+        host_await_builtins: &[(&str, usize)],
+    ) -> Result<Arc<Program>> {
+        let mut compiler = self;
+        let policy = compiler.policy;
         for &(name, arg_count) in host_await_builtins {
             compiler.register_host_await_builtin(name, arg_count)?;
         }
         compiler.current_rule_path = "".to_string();
-        let rules = policy.get_rules();
+        let rules = &policy.inner.rules;
         let max_components = policy
             .inner
             .rule_path_components
@@ -491,6 +524,24 @@ impl<'a> Compiler<'a> {
 
             for (def_idx, rule_ref) in rule_definitions.iter().enumerate() {
                 ::core::convert::identity(def_idx);
+                // A lowered group is emitted at its first member, and the
+                // member it falls back to (if any) at the second; the other
+                // members are folded into it.
+                #[cfg(feature = "bench-rule-group-lower")]
+                let (rule_ref, rg_plan) = match self.rg_plan_for(rule_ref) {
+                    None => (rule_ref, None),
+                    Some((plan_idx, Emit::Group)) => (rule_ref, Some(plan_idx)),
+                    Some((plan_idx, Emit::Rule(rule))) => {
+                        let member = rule_definitions
+                            .iter()
+                            .find(|r| core::ptr::eq(r.as_ref(), rule))
+                            .ok_or_else(|| CompilerError::General {
+                                message: format!("missing member of lowered group {plan_idx}"),
+                            })?;
+                        (member, None)
+                    }
+                    Some((_, Emit::Nothing)) => continue,
+                };
                 if let Rule::Spec { head, bodies, span } = rule_ref.as_ref() {
                     self.push_scope();
                     self.register_counter = 0;
@@ -716,7 +767,19 @@ impl<'a> Compiler<'a> {
                                 &body.span,
                             );
 
-                            if !body.query.stmts.is_empty() {
+                            #[cfg(feature = "bench-rule-group-lower")]
+                            let lowered = match rg_plan {
+                                Some(plan_idx) => {
+                                    self.compile_lowered_body(plan_idx, &body.span)?;
+                                    true
+                                }
+                                None => false,
+                            };
+                            #[cfg(not(feature = "bench-rule-group-lower"))]
+                            let lowered = false;
+
+                            if lowered {
+                            } else if !body.query.stmts.is_empty() {
                                 self.compile_query(&body.query)?;
                             } else if let Some(value_expr) = body_value_expr.clone() {
                                 let value_reg = self.compile_rego_expr(&value_expr)?;

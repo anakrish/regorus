@@ -27,6 +27,7 @@ impl RegoVM {
         })
     }
 
+    #[cfg(not(feature = "bench-fixed-cost"))]
     pub fn execute_entry_point_by_index(&mut self, index: usize) -> Result<Value> {
         crate::utils::limits::without_memory_budget_scope(|| {
             Self::ensure_memory_budget_execution_mode()?;
@@ -88,6 +89,7 @@ impl RegoVM {
         })
     }
 
+    #[cfg(not(feature = "bench-fixed-cost"))]
     pub fn execute_entry_point_by_name(&mut self, name: &str) -> Result<Value> {
         crate::utils::limits::without_memory_budget_scope(|| {
             Self::ensure_memory_budget_execution_mode()?;
@@ -147,35 +149,178 @@ impl RegoVM {
         })
     }
 
+    /// Same as the default `execute_entry_point_by_index`, but the entry
+    /// point name is only cloned on the error path.
+    #[cfg(feature = "bench-fixed-cost")]
+    pub fn execute_entry_point_by_index(&mut self, index: usize) -> Result<Value> {
+        crate::utils::limits::without_memory_budget_scope(|| {
+            Self::ensure_memory_budget_execution_mode()?;
+            let entry_point_pc = self
+                .program
+                .entry_points
+                .get_index(index)
+                .map(|(_, &pc)| pc)
+                .ok_or(VmError::InvalidEntryPointIndex {
+                    index,
+                    max_index: self.program.entry_points.len().saturating_sub(1),
+                    pc: self.pc,
+                })?;
+            self.execute_resolved_entry_point(entry_point_pc, |program| {
+                program
+                    .entry_points
+                    .get_index(index)
+                    .map(|(name, _)| name.clone())
+                    .unwrap_or_default()
+            })
+        })
+    }
+
+    #[cfg(feature = "bench-fixed-cost")]
+    pub fn execute_entry_point_by_name(&mut self, name: &str) -> Result<Value> {
+        crate::utils::limits::without_memory_budget_scope(|| {
+            Self::ensure_memory_budget_execution_mode()?;
+            let entry_point_pc =
+                self.program
+                    .get_entry_point(name)
+                    .ok_or_else(|| VmError::EntryPointNotFound {
+                        name: String::from(name),
+                        available: self.program.entry_points.keys().cloned().collect(),
+                        pc: self.pc,
+                    })?;
+            self.execute_resolved_entry_point(entry_point_pc, |_| String::from(name))
+        })
+    }
+
+    /// Executes from an entry-point PC resolved once by the caller (for
+    /// example via `Program::get_entry_point`), skipping the per-call name
+    /// lookup. Behaves like `execute_entry_point_by_name` for the entry point
+    /// at `pc`; a PC that is not a registered entry point is still accepted.
+    #[cfg(feature = "bench-fixed-cost")]
+    pub fn execute_entry_point_at(&mut self, pc: usize) -> Result<Value> {
+        crate::utils::limits::without_memory_budget_scope(|| {
+            Self::ensure_memory_budget_execution_mode()?;
+            self.execute_resolved_entry_point(pc, |program| {
+                program
+                    .entry_points
+                    .iter()
+                    .find(|&(_, &entry_pc)| entry_pc == pc)
+                    .map(|(name, _)| name.clone())
+                    .unwrap_or_else(|| alloc::format!("<pc {pc}>"))
+            })
+        })
+    }
+
+    /// Shared body of the entry-point executors. `entry_point_name` only runs
+    /// on error paths.
+    #[cfg(feature = "bench-fixed-cost")]
+    fn execute_resolved_entry_point(
+        &mut self,
+        entry_point_pc: usize,
+        entry_point_name: impl Fn(&Program) -> String,
+    ) -> Result<Value> {
+        if entry_point_pc >= self.program.instructions.len() {
+            return Err(VmError::EntryPointPcOutOfBounds {
+                pc: entry_point_pc,
+                instruction_count: self.program.instructions.len(),
+                entry_point: entry_point_name(&self.program),
+            });
+        }
+
+        self.execution_mode = self.next_execution_mode;
+        match self.execution_mode {
+            ExecutionMode::RunToCompletion => {
+                let result = (|| {
+                    self.reset_run_to_completion_state()?;
+                    self.reset_execution_timer_state();
+                    #[cfg(feature = "explanations")]
+                    if self.explain_enabled() {
+                        self.explain_reset();
+                    }
+                    self.validate_vm_state()?;
+                    let entry_point_pc_u32 = u32::try_from(entry_point_pc).map_err(|_| {
+                        VmError::EntryPointPcOutOfBounds {
+                            pc: entry_point_pc,
+                            instruction_count: self.program.instructions.len(),
+                            entry_point: entry_point_name(&self.program),
+                        }
+                    })?;
+
+                    self.check_initial_memory_limit()?;
+                    let result = self
+                        .jump_to(entry_point_pc_u32)
+                        .map_err(|err| self.apply_memory_budget_precedence(err))?;
+                    self.check_memory_budget()?;
+                    Ok(result)
+                })();
+                match result {
+                    Ok(value) => {
+                        self.finish_implicit_memory_budget_execution();
+                        Ok(value)
+                    }
+                    Err(err) => Err(self.fail_run_to_completion(err)),
+                }
+            }
+            ExecutionMode::Suspendable => self.execute_suspendable_entry(entry_point_pc),
+        }
+    }
+
+    /// Per-instruction prologue of the run-to-completion dispatch loop.
+    #[inline(always)]
+    pub(super) fn charge_instruction(&mut self) -> Result<()> {
+        // Per-instruction sanity check: every iteration of the dispatch
+        // loop must re-enter with the VM in a Running/Ready state and the
+        // working data structures coherent.
+        #[cfg(debug_assertions)]
+        self.assert_vm_invariants();
+        self.memory_check()?;
+        if self.executed_instructions >= self.max_instructions {
+            return Err(VmError::InstructionLimitExceeded {
+                limit: self.max_instructions,
+                executed: self.executed_instructions,
+                pc: self.pc,
+            });
+        }
+
+        self.execution_timer_tick(1)?;
+        self.executed_instructions = self.executed_instructions.saturating_add(1);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn dispatch_current_instruction(&mut self, program: &Program) -> Result<InstructionOutcome> {
+        let instruction = program.instructions.get(self.pc).cloned().ok_or(
+            VmError::ProgramCounterOutOfBounds {
+                pc: self.pc,
+                instruction_count: program.instructions.len(),
+            },
+        )?;
+
+        #[cfg(feature = "bench-opcode-profile")]
+        let (profiled_pc, started) = (self.pc, super::opcode_profile::now());
+        let outcome = self.execute_instruction(program, instruction);
+        #[cfg(feature = "bench-opcode-profile")]
+        super::opcode_profile::record(profiled_pc, started);
+        outcome
+    }
+
     pub(super) fn jump_to(&mut self, target: u32) -> Result<Value> {
         let program = self.program.clone();
         let target = self.convert_pc(target, "jump target")?;
         self.pc = target;
+        #[cfg(feature = "bench-input-slots")]
+        let fused = self.fused_usable(&program);
         while self.pc < program.instructions.len() {
-            // Per-instruction sanity check: every iteration of the dispatch
-            // loop must re-enter with the VM in a Running/Ready state and the
-            // working data structures coherent.
-            #[cfg(debug_assertions)]
-            self.assert_vm_invariants();
-            self.memory_check()?;
-            if self.executed_instructions >= self.max_instructions {
-                return Err(VmError::InstructionLimitExceeded {
-                    limit: self.max_instructions,
-                    executed: self.executed_instructions,
-                    pc: self.pc,
-                });
-            }
+            self.charge_instruction()?;
 
-            self.execution_timer_tick(1)?;
-            self.executed_instructions = self.executed_instructions.saturating_add(1);
-            let instruction = program.instructions.get(self.pc).cloned().ok_or(
-                VmError::ProgramCounterOutOfBounds {
-                    pc: self.pc,
-                    instruction_count: program.instructions.len(),
-                },
-            )?;
+            #[cfg(feature = "bench-input-slots")]
+            let outcome = match Self::fused_run_len(&program, self.pc) {
+                run_len if fused && run_len > 0 => self.execute_fused_run(&program, run_len)?,
+                _ => self.dispatch_current_instruction(&program)?,
+            };
+            #[cfg(not(feature = "bench-input-slots"))]
+            let outcome = self.dispatch_current_instruction(&program)?;
 
-            match self.execute_instruction(&program, instruction)? {
+            match outcome {
                 InstructionOutcome::Continue => {
                     self.pc = self.pc.saturating_add(1);
                 }
@@ -571,7 +716,12 @@ impl RegoVM {
 
             let stack_depth_before = self.execution_stack.len();
 
-            match self.execute_instruction(program, instruction) {
+            #[cfg(feature = "bench-opcode-profile")]
+            let (profiled_pc, started) = (self.pc, super::opcode_profile::now());
+            let outcome = self.execute_instruction(program, instruction);
+            #[cfg(feature = "bench-opcode-profile")]
+            super::opcode_profile::record(profiled_pc, started);
+            match outcome {
                 Ok(InstructionOutcome::Continue) => {
                     let stack_depth_after = self.execution_stack.len();
                     if stack_depth_after == stack_depth_before && !self.frame_pc_overridden {
@@ -1111,5 +1261,84 @@ mod tests {
             Ok(Value::Bool(true))
         );
         assert_eq!(raised.executed_instructions, 4);
+    }
+
+    #[cfg(feature = "bench-fixed-cost")]
+    #[test]
+    fn execute_entry_point_at_matches_named_execution() {
+        let program = two_instruction_program_with_entry_point();
+        for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
+            let mut vm = RegoVM::new();
+            vm.set_execution_mode(mode);
+            vm.load_program(program.clone());
+            let pc = program.get_entry_point("entry");
+            assert_eq!(pc, Some(0));
+            assert_eq!(vm.execute_entry_point_at(0), Ok(Value::Bool(true)));
+            assert_eq!(
+                vm.execute_entry_point_by_name("entry"),
+                Ok(Value::Bool(true))
+            );
+            assert_eq!(vm.execute_entry_point_by_index(0), Ok(Value::Bool(true)));
+            assert_eq!(
+                vm.execute_entry_point_at(7),
+                Err(VmError::EntryPointPcOutOfBounds {
+                    pc: 7,
+                    instruction_count: 2,
+                    entry_point: "<pc 7>".into(),
+                })
+            );
+        }
+    }
+
+    #[cfg(feature = "bench-fixed-cost")]
+    #[test]
+    fn metadata_is_materialized_lazily_per_loaded_program() {
+        let program_for = |version: &str| {
+            let mut program = Program::new();
+            program.metadata.compiler_version = version.into();
+            program.add_instruction(Instruction::LoadMetadata { dest: 0 }, None);
+            program.add_instruction(Instruction::Return { value: 0 }, None);
+            Arc::new(program)
+        };
+        let mut vm = RegoVM::new();
+        let first = program_for("first");
+        vm.load_program(first.clone());
+        let lazy = !cfg!(all(feature = "allocator-memory-limits", not(miri)));
+        assert_eq!(vm.metadata_value == Value::Undefined, lazy);
+        assert_eq!(vm.execute(), Ok(first.metadata.to_value()));
+
+        let second = program_for("second");
+        vm.load_program(second.clone());
+        assert_eq!(vm.execute(), Ok(second.metadata.to_value()));
+        assert_ne!(first.metadata.to_value(), second.metadata.to_value());
+    }
+
+    #[cfg(feature = "bench-fixed-cost")]
+    #[test]
+    fn cached_fallback_timer_config_follows_global_changes() {
+        use crate::utils::limits::{
+            acquire_limits_test_lock, fallback_execution_timer_config,
+            set_fallback_execution_timer_config, ExecutionTimerConfig,
+        };
+        use core::num::NonZeroU32;
+        use core::time::Duration;
+
+        let _lock = acquire_limits_test_lock();
+        let original = fallback_execution_timer_config();
+        let config = ExecutionTimerConfig {
+            limit: Duration::from_secs(5),
+            check_interval: NonZeroU32::MIN,
+        };
+
+        let mut vm = RegoVM::new();
+        set_fallback_execution_timer_config(Some(config));
+        vm.reset_execution_timer_state();
+        assert_eq!(vm.execution_timer.config(), Some(config));
+
+        set_fallback_execution_timer_config(None);
+        vm.reset_execution_timer_state();
+        assert_eq!(vm.execution_timer.config(), None);
+
+        set_fallback_execution_timer_config(original);
     }
 }

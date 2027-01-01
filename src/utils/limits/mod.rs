@@ -36,6 +36,9 @@ pub use time::{
     ExecutionTimer, ExecutionTimerConfig, TimeSource,
 };
 
+#[cfg(feature = "bench-fixed-cost")]
+pub(crate) use time::fallback_execution_timer_config_generation;
+
 pub use length::PolicyLengthConfig;
 pub(crate) use length::{DEFAULT_MAX_COL, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_LINES};
 

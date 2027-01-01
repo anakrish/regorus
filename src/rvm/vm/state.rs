@@ -127,17 +127,61 @@ impl RegoVM {
         // Reset basic execution state
         self.executed_instructions = 0;
         self.pc = 0;
-        self.evaluated = Value::new_object();
+        // The virtual-data memo treats Undefined like an empty object on reads and
+        // creates the object on the first write. Keep the original allocation
+        // when allocator limits are enabled so budget charging is unchanged.
+        self.evaluated = if cfg!(all(
+            feature = "bench-lazy-memo",
+            not(all(feature = "allocator-memory-limits", not(miri)))
+        )) {
+            Value::Undefined
+        } else {
+            Value::new_object()
+        };
         self.cache_hits = 0;
 
         self.execution_state = ExecutionState::Ready;
 
-        // Reset rule cache
-        self.rule_cache = alloc::vec![(false, Value::Undefined); self.program.rule_infos.len()];
+        // Release already cleared the entries. Keep the original allocation
+        // behavior when allocator limits are enabled so budget charging is unchanged.
+        #[cfg(all(
+            feature = "bench-reuse-rule-cache",
+            not(feature = "allocator-memory-limits")
+        ))]
+        self.rule_cache
+            .resize(self.program.rule_infos.len(), (false, Value::Undefined));
+        #[cfg(not(all(
+            feature = "bench-reuse-rule-cache",
+            not(feature = "allocator-memory-limits")
+        )))]
+        {
+            self.rule_cache = alloc::vec![(false, Value::Undefined); self.program.rule_infos.len()];
+        }
 
         // Reset registers to clean state
         self.registers
             .resize(self.base_register_count, Value::Undefined);
+
+        // Input slots are only allocated when run-to-completion fused
+        // execution can read them. Allocator-limited builds never cache:
+        // the table would be charged to the global limit / execution memory
+        // budget, which unfused execution never allocates.
+        #[cfg(feature = "bench-input-slots")]
+        {
+            let slot_count = if cfg!(all(feature = "allocator-memory-limits", not(miri)))
+                || !matches!(
+                    self.execution_mode,
+                    super::execution_model::ExecutionMode::RunToCompletion
+                )
+                || !self.fused_usable(&self.program)
+            {
+                0
+            } else {
+                self.program.derived.fused_ops.input_slot_count()
+            };
+            self.input_slots.clear();
+            self.input_slots.resize(slot_count, None);
+        }
 
         // Postcondition: every stack/cache that `reset_execution_state` touches
         // must be in its documented "clean" shape. This catches accidental
@@ -390,6 +434,35 @@ mod tests {
     use alloc::vec;
     #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
     use core::num::NonZeroU64;
+
+    #[cfg(all(
+        feature = "bench-reuse-rule-cache",
+        not(feature = "allocator-memory-limits")
+    ))]
+    #[test]
+    fn reset_reuses_rule_cache_capacity_without_retaining_results() -> super::Result<()> {
+        use crate::rvm::program::{Program, RuleInfo, RuleType};
+
+        let mut program = Program::new();
+        program.rule_infos.push(RuleInfo::new(
+            "test".into(),
+            RuleType::Complete,
+            crate::Rc::new(vec![]),
+            0,
+            0,
+        ));
+        let mut vm = RegoVM::new();
+        vm.load_program(alloc::sync::Arc::new(program));
+        vm.rule_cache = vec![(true, Value::from("cached"))];
+        vm.rule_cache.reserve(7);
+        let capacity = vm.rule_cache.capacity();
+
+        vm.reset_run_to_completion_state()?;
+
+        assert_eq!(vm.rule_cache.capacity(), capacity);
+        assert_eq!(vm.rule_cache.as_slice(), &[(false, Value::Undefined)]);
+        Ok(())
+    }
 
     #[test]
     fn failed_run_to_completion_releases_retained_values() {

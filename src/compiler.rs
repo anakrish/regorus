@@ -9,3 +9,5 @@
 pub mod context;
 pub mod destructuring_planner;
 pub mod hoist;
+#[cfg(feature = "bench-rule-group")]
+pub mod rule_group;

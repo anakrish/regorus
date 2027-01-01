@@ -85,6 +85,16 @@ pub struct Program {
     /// Serialized separately in the artifact section for guaranteed availability
     #[serde(skip, default)]
     pub rego_v0: bool,
+
+    /// Execution plans derived from the instructions (rule index,
+    /// superinstructions). Rebuilt after compilation and deserialization;
+    /// never serialized. Opaque: the VM verifies them against the loaded
+    /// program and ignores stale plans, see [DerivedPlans]. Present (but
+    /// empty) without the features that use it, so that features do not
+    /// change the fields of this struct.
+    #[doc(hidden)]
+    #[serde(skip, default)]
+    pub derived: super::DerivedPlans,
 }
 
 impl Program {
@@ -135,6 +145,30 @@ impl Program {
             has_host_await: false,
             needs_recompilation: false,
             rego_v0: false, // Default to Rego v1
+            derived: super::DerivedPlans::default(),
+        }
+    }
+
+    /// Rebuilds the derived execution plans (`bench-rule-index` definition
+    /// index, `bench-input-slots` superinstructions, `bench-rule-group-lower` join rows) from the current
+    /// `instructions`, `literals`, `instruction_data` and `rule_infos`.
+    ///
+    /// Called after compilation and deserialization. Plans that no longer
+    /// match the program (because it was edited afterwards) are detected when
+    /// the program is loaded and ignored; call this again after editing to
+    /// use them. Does nothing without those features. Builds with enforced
+    /// allocator limits never have plans: their memory would count against
+    /// the limit.
+    #[doc(hidden)]
+    #[allow(clippy::missing_const_for_fn)]
+    pub fn initialize_derived_plans(&mut self) {
+        #[cfg(any(
+            feature = "bench-rule-index",
+            feature = "bench-input-slots",
+            feature = "bench-rule-group-lower"
+        ))]
+        if cfg!(not(all(feature = "allocator-memory-limits", not(miri)))) {
+            self.derived = super::DerivedPlans::build(self);
         }
     }
 

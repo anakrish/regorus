@@ -376,3 +376,120 @@ cases:
       a: 2
       b: 4
       c: 6
+  # Loop-iteration cursor coverage: order and values must be identical
+  # across data (frozen) objects, runtime-built objects, sets and arrays.
+  - note: loop_object_cursor_order_and_values
+    data:
+      o: {"c": 3, "a": 1, "d": 4, "b": 2}
+    modules:
+      - |
+        package test
+        built := {k: (v * 10) | some k, v in data.o}
+        main := [
+          [[k, v] | some k, v in data.o],
+          [[k, v] | some k, v in built],
+          [[k, x] | some k, x in {"b", "a", "c"}],
+          [[i, x] | some i, x in ["z", "y"]],
+        ]
+    query: data.test.main
+    want_result:
+      - [["a", 1], ["b", 2], ["c", 3], ["d", 4]]
+      - [["a", 10], ["b", 20], ["c", 30], ["d", 40]]
+      - [["a", "a"], ["b", "b"], ["c", "c"]]
+      - [[0, "z"], [1, "y"]]
+
+  - note: loop_empty_and_non_collections
+    data:
+      o: {"a": 1}
+    modules:
+      - |
+        package test
+        default every_empty_obj := false
+        every_empty_obj if { every x in {} { false } }
+        default every_empty_set := false
+        every_empty_set if { every x in set() { false } }
+        default every_number := false
+        every_number if { every x in data.o.a { true } }
+        default every_missing := false
+        every_missing if { every x in data.o.missing { true } }
+        default some_missing := false
+        some_missing if { some x in data.o.missing }
+        main := [
+          count([x | some x in {}]),
+          count([x | some x in set()]),
+          count([x | some x in []]),
+          every_empty_obj,
+          every_empty_set,
+          every_number,
+          every_missing,
+          some_missing,
+        ]
+    query: data.test.main
+    want_result: [0, 0, 0, true, true, false, false, false]
+
+  - note: loop_nested_any_probe_misses_then_hits
+    data:
+      o: {"a": 1, "b": 2, "c": 3, "d": 4}
+      table: {"b": [1, 2], "d": [5, 6]}
+    modules:
+      - |
+        package test
+        default hit := false
+        hit if {
+          some k, v in data.o
+          some y in data.table[k]
+          y > 4
+          v == 4
+        }
+        default miss := false
+        miss if {
+          some k, _ in data.o
+          some y in data.table[k]
+          y > 100
+        }
+        pairs := [[k, y] | some k, _ in data.o; some y in data.table[k]; y != 5]
+        main := [hit, miss, pairs]
+    query: data.test.main
+    want_result: [true, false, [["b", 1], ["b", 2], ["d", 6]]]
+
+  - note: loop_every_over_objects_and_sets
+    data:
+      o: {"a": 1, "b": 2, "c": 3}
+    modules:
+      - |
+        package test
+        default all_pos := false
+        all_pos if { every k, v in data.o { v > 0; k != "z" } }
+        default all_small := false
+        all_small if { every _, v in data.o { v < 3 } }
+        default set_all := false
+        set_all if { every x in {1, 2, 3} { x < 4 } }
+        default set_fail := false
+        set_fail if { every x in {1, 2, 3} { x != 2 } }
+        default nested := false
+        nested if {
+          some k, v in data.o
+          every x in {1, 2} { x < v }
+          k == "c"
+        }
+        main := [all_pos, all_small, set_all, set_fail, nested]
+    query: data.test.main
+    want_result: [true, false, true, false, true]
+
+  # The RVM compiler does not support `with`; virtual documents are the
+  # RVM's only overlay on data. Iterating one while the body re-evaluates
+  # rules over the same documents must not disturb the outer cursor.
+  - note: loop_cursor_over_virtual_documents
+    data:
+      o: {"a": 1, "b": 2, "c": 3}
+    modules:
+      - |
+        package test
+        vobj[k] := v if { some k, v in data.o }
+        keys := [k | some k, _ in vobj]
+        main := [[k, v, keys, count(data.test.vobj)] | some k, v in data.test.vobj]
+    query: data.test.main
+    want_result:
+      - ["a", 1, ["a", "b", "c"], 3]
+      - ["b", 2, ["a", "b", "c"], 3]
+      - ["c", 3, ["a", "b", "c"], 3]

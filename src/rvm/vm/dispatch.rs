@@ -42,6 +42,19 @@ impl RegoVM {
             Instruction::VirtualDataDocumentLookup { params_index } => {
                 self.execute_virtual_data_document_lookup(params_index)?;
             }
+            // Loop-iteration hot path: skip the fall-through opcode groups.
+            #[cfg(feature = "bench-fast-loop")]
+            Instruction::LoopStart { .. } | Instruction::LoopNext { .. } => {
+                return self.execute_loop_instruction(program, instruction);
+            }
+            #[cfg(feature = "bench-fast-loop")]
+            Instruction::Guard { .. } => {
+                return self.execute_comparison_instruction(program, instruction);
+            }
+            #[cfg(feature = "bench-fast-loop")]
+            Instruction::Index { .. } => {
+                return self.execute_collection_instruction(program, instruction);
+            }
             _ => return self.execute_load_and_move(program, instruction),
         }
         Ok(InstructionOutcome::Continue)
@@ -94,6 +107,10 @@ impl RegoVM {
                 Ok(InstructionOutcome::Continue)
             }
             LoadMetadata { dest } => {
+                #[cfg(feature = "bench-fixed-cost")]
+                if matches!(self.metadata_value, Value::Undefined) {
+                    self.metadata_value = program.metadata.to_value();
+                }
                 self.set_register(dest, self.metadata_value.clone())?;
                 Ok(InstructionOutcome::Continue)
             }
@@ -202,7 +219,7 @@ impl RegoVM {
         }
     }
 
-    fn execute_comparison_instruction(
+    pub(super) fn execute_comparison_instruction(
         &mut self,
         program: &Program,
         instruction: Instruction,
@@ -1224,28 +1241,43 @@ impl RegoVM {
                         available: program.instruction_data.chained_index_params.len(),
                     })?;
 
+                #[cfg(feature = "bench-borrow-path")]
+                let mut current_value = self.get_register(params.root)?;
+                #[cfg(not(feature = "bench-borrow-path"))]
                 let mut current_value = self.get_register(params.root)?.clone();
 
                 for component in &params.path_components {
                     let key_value = match *component {
-                        LiteralOrRegister::Literal(idx) => program
-                            .literals
-                            .get(usize::from(idx))
-                            .ok_or(VmError::LiteralIndexOutOfBounds {
-                                index: idx,
-                                pc: self.pc,
-                            })?
-                            .clone(),
-                        LiteralOrRegister::Register(reg) => self.get_register(reg)?.clone(),
+                        LiteralOrRegister::Literal(idx) => {
+                            program.literals.get(usize::from(idx)).ok_or(
+                                VmError::LiteralIndexOutOfBounds {
+                                    index: idx,
+                                    pc: self.pc,
+                                },
+                            )?
+                        }
+                        LiteralOrRegister::Register(reg) => self.get_register(reg)?,
                     };
 
-                    current_value = current_value[&key_value].clone();
+                    #[cfg(not(feature = "bench-borrow-path"))]
+                    let key_value = &key_value.clone();
 
-                    if current_value == Value::Undefined {
+                    let child = &current_value[key_value];
+                    #[cfg(not(feature = "bench-borrow-path"))]
+                    let child = child.clone();
+                    current_value = child;
+
+                    #[cfg(feature = "bench-borrow-path")]
+                    let is_undefined = *current_value == Value::Undefined;
+                    #[cfg(not(feature = "bench-borrow-path"))]
+                    let is_undefined = current_value == Value::Undefined;
+                    if is_undefined {
                         break;
                     }
                 }
 
+                #[cfg(feature = "bench-borrow-path")]
+                let current_value = current_value.clone();
                 self.set_register(params.dest, current_value)?;
                 Ok(InstructionOutcome::Continue)
             }

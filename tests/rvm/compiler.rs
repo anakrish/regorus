@@ -1220,3 +1220,22 @@ fn null_input_differs_from_no_input() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Downstream code builds programs with struct-update syntax; every Program
+/// field (including feature-gated derived plans) must stay constructible from
+/// outside the crate.
+#[test]
+fn program_struct_update_syntax_compiles() {
+    let program = Program {
+        instructions: vec![
+            Instruction::LoadTrue { dest: 0 },
+            Instruction::Return { value: 0 },
+        ],
+        main_entry_point: 0,
+        dispatch_window_size: 1,
+        ..Program::new()
+    };
+    let mut vm = RegoVM::new();
+    vm.load_program(std::sync::Arc::new(program));
+    assert_eq!(vm.execute().expect("execute"), Value::Bool(true));
+}

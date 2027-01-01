@@ -21,7 +21,7 @@ impl RegoVM {
         let mut root_path = Vec::new();
         let mut fallback_indices = string_fallback_indices.iter().copied().peekable();
         for (index, component) in path_components.iter().enumerate() {
-            let mut key_value = self.literal_or_register_value(component)?;
+            let mut key_value = self.literal_or_register_value(component)?.clone();
             if fallback_indices
                 .peek()
                 .is_some_and(|fallback_index| *fallback_index == index)
@@ -261,18 +261,29 @@ impl RegoVM {
         let mut components_consumed = 0;
 
         for (i, component) in params.path_components.iter().enumerate() {
-            let mut key_value = self.literal_or_register_value(component)?;
+            let key_value = self.literal_or_register_value(component)?;
+            #[cfg(not(feature = "bench-borrow-path"))]
+            let mut owned_key = key_value.clone();
+            #[cfg(not(feature = "bench-borrow-path"))]
+            let key_value = &owned_key;
 
-            let mut rule_child = &current_node[&key_value];
-            let mut data_child = &data_ref[&key_value];
+            let mut rule_child = &current_node[key_value];
+            let mut data_child = &data_ref[key_value];
             if *rule_child == Value::Undefined
                 && *data_child == Value::Undefined
                 && matches!(key_value, Value::Number(_))
             {
                 string_fallback_indices.push(i);
-                key_value = Value::from(key_value.to_string());
-                rule_child = &current_node[&key_value];
-                data_child = &data_ref[&key_value];
+                let string_key = Value::from(key_value.to_string());
+                #[cfg(not(feature = "bench-borrow-path"))]
+                let string_key = {
+                    owned_key = string_key;
+                    &owned_key
+                };
+                #[cfg(feature = "bench-borrow-path")]
+                let string_key = &string_key;
+                rule_child = &current_node[string_key];
+                data_child = &data_ref[string_key];
             }
             current_node = rule_child;
             data_ref = data_child;
@@ -301,7 +312,9 @@ impl RegoVM {
 
                         for component in params.path_components.iter().skip(components_consumed) {
                             let key_value = self.literal_or_register_value(component)?;
-                            ref_val = &ref_val[&key_value];
+                            #[cfg(not(feature = "bench-borrow-path"))]
+                            let key_value = &key_value.clone();
+                            ref_val = &ref_val[key_value];
                         }
 
                         let leaf = ref_val.clone();
@@ -318,7 +331,9 @@ impl RegoVM {
                 let mut result_ref = data_ref;
                 for component in params.path_components.iter().skip(components_consumed) {
                     let key_value = self.literal_or_register_value(component)?;
-                    let mut child = &result_ref[&key_value];
+                    #[cfg(not(feature = "bench-borrow-path"))]
+                    let key_value = &key_value.clone();
+                    let mut child = &result_ref[key_value];
                     if *child == Value::Undefined && matches!(key_value, Value::Number(_)) {
                         let string_key = Value::from(key_value.to_string());
                         child = &result_ref[&string_key];
@@ -333,7 +348,9 @@ impl RegoVM {
 
                 for component in &params.path_components {
                     let key_value = self.literal_or_register_value(component)?;
-                    let mut child = &result_data_ref[&key_value];
+                    #[cfg(not(feature = "bench-borrow-path"))]
+                    let key_value = &key_value.clone();
+                    let mut child = &result_data_ref[key_value];
                     if *child == Value::Undefined && matches!(key_value, Value::Number(_)) {
                         let string_key = Value::from(key_value.to_string());
                         child = &result_data_ref[&string_key];
@@ -366,20 +383,17 @@ impl RegoVM {
         Ok(())
     }
 
-    fn literal_or_register_value(&self, source: &LiteralOrRegister) -> Result<Value> {
-        let value = match *source {
-            LiteralOrRegister::Literal(ref idx) => self
-                .program
-                .literals
-                .get(usize::from(*idx))
-                .ok_or(VmError::LiteralIndexOutOfBounds {
-                    index: *idx,
-                    pc: self.pc,
-                })?
-                .clone(),
-            LiteralOrRegister::Register(ref reg) => self.get_register(*reg)?.clone(),
-        };
-
-        Ok(value)
+    fn literal_or_register_value(&self, source: &LiteralOrRegister) -> Result<&Value> {
+        match *source {
+            LiteralOrRegister::Literal(ref idx) => {
+                self.program.literals.get(usize::from(*idx)).ok_or(
+                    VmError::LiteralIndexOutOfBounds {
+                        index: *idx,
+                        pc: self.pc,
+                    },
+                )
+            }
+            LiteralOrRegister::Register(ref reg) => self.get_register(*reg),
+        }
     }
 }

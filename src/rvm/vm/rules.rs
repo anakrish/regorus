@@ -101,7 +101,51 @@ impl RegoVM {
         self.register_stack.push(previous_registers);
         self.registers = register_window;
 
-        'outer: for (def_idx, definition_bodies) in rule_definitions.iter().enumerate() {
+        #[cfg(feature = "bench-rule-index")]
+        let plan = if function_call_params.is_none()
+            && !is_function_call
+            && self.skipped_work_unobservable()
+        {
+            self.call_rule_stack
+                .last()
+                .and_then(|ctx| {
+                    self.program
+                        .derived
+                        .rule_index_plans
+                        .get(usize::from(ctx.rule_index))
+                })
+                .cloned()
+                .flatten()
+        } else {
+            None
+        };
+        #[cfg(feature = "bench-rule-index")]
+        let mut schedule = plan.as_ref().map(|plan| plan.schedule(&self.input));
+        #[cfg(feature = "bench-rule-index")]
+        let indexed = schedule.is_some();
+        #[cfg(not(feature = "bench-rule-index"))]
+        let indexed = false;
+        let mut position = 0_usize;
+        let mut last_definition_run: Option<usize> = None;
+
+        'outer: loop {
+            #[cfg(feature = "bench-rule-index")]
+            let next = match schedule {
+                Some(ref mut schedule) => {
+                    schedule.next(&mut self.executed_instructions, self.max_instructions)
+                }
+                None => (position < rule_definitions.len()).then_some(position),
+            };
+            #[cfg(not(feature = "bench-rule-index"))]
+            let next = (position < rule_definitions.len()).then_some(position);
+            let Some(def_idx) = next else {
+                break;
+            };
+            position = def_idx.saturating_add(1);
+            let Some(definition_bodies) = rule_definitions.get(def_idx) else {
+                break;
+            };
+            last_definition_run = Some(def_idx);
             for (body_entry_point_idx, body_entry_point) in definition_bodies.iter().enumerate() {
                 if let Some(ctx) = self.call_rule_stack.last_mut() {
                     ctx.current_body_index = body_entry_point_idx;
@@ -216,6 +260,12 @@ impl RegoVM {
             Value::Undefined
         } else if let Some(successful_result) = first_successful_result {
             successful_result
+        } else if indexed
+            && last_definition_run.map(|d| d.saturating_add(1)) != Some(rule_definitions.len())
+        {
+            // The skipped trailing definitions fail at their guard after
+            // `RuleInit` reset the result, so the scan would end with Undefined.
+            Value::Undefined
         } else {
             self.get_register(result_reg)?.clone()
         };
@@ -284,6 +334,18 @@ impl RegoVM {
             });
         }
 
+        #[cfg(feature = "bench-call-borrow")]
+        let program = self.program.clone();
+        #[cfg(feature = "bench-call-borrow")]
+        let rule_info = program
+            .rule_infos
+            .get(rule_idx)
+            .ok_or(VmError::RuleInfoMissing {
+                index: rule_index,
+                pc: self.pc,
+                available: program.rule_infos.len(),
+            })?;
+        #[cfg(not(feature = "bench-call-borrow"))]
         let rule_info = self
             .program
             .rule_infos
@@ -380,6 +442,8 @@ impl RegoVM {
         // A package read in suspendable mode also gets here. Its rules run in
         // the native loop, which does not run suspendable frames.
         let caller_mode = mem::replace(&mut self.execution_mode, ExecutionMode::RunToCompletion);
+        // Owned or borrowed, depending on `bench-call-borrow`.
+        #[allow(clippy::needless_borrow)]
         let execution_result = self.execute_rule_definitions_common(
             &rule_definitions,
             &rule_info,

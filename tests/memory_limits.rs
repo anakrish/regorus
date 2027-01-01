@@ -3108,3 +3108,203 @@ fn partial_eval_temporary_warning_peak_is_accounted() {
         .expect("warning peak test thread");
     }
 }
+
+#[cfg(feature = "rvm")]
+static RETAINED_BY_BUILTIN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// `[BuiltinCall r0 <- probe(), Return r0]`; the caller pushes the resolved
+/// function for the zero-argument `probe` builtin.
+#[cfg(feature = "rvm")]
+fn builtin_probe_program() -> Program {
+    let mut program = Program::new();
+    let builtin_index = program.add_builtin_info(regorus::rvm::program::BuiltinInfo {
+        name: String::from("test.memory_probe"),
+        num_args: 0,
+    });
+    let params_index =
+        program.add_builtin_call_params(regorus::rvm::instructions::BuiltinCallParams {
+            dest: 0,
+            builtin_index,
+            num_args: 0,
+            args: [0; 8],
+        });
+    program.add_instruction(Instruction::BuiltinCall { params_index }, None);
+    program.add_instruction(Instruction::Return { value: 0 }, None);
+    program.dispatch_window_size = 1;
+    program
+}
+
+/// A limit lowered from inside a builtin after it flushed a retained
+/// allocation must be enforced by the check that follows the builtin.
+#[cfg(feature = "rvm")]
+#[test]
+fn vm_enforces_limit_lowered_by_builtin_after_flush() {
+    let mut guard = LimitGuard::lock();
+    let mut program = builtin_probe_program();
+    program.resolved_builtins.push((
+        |_, _, _, _| {
+            RETAINED_BY_BUILTIN
+                .lock()
+                .expect("retained")
+                .push("x".repeat(64 * 1024));
+            regorus::flush_thread_memory_counters();
+            set_global_memory_limit(Some(0));
+            Ok(Value::Bool(true))
+        },
+        0,
+    ));
+    program.initialize_derived_plans();
+    let mut vm = RegoVM::new();
+    vm.load_program(Arc::new(program));
+    guard.set_with_additional_budget(64 * 1024 * 1024);
+    let result = vm.execute();
+    guard.disable_limit();
+    RETAINED_BY_BUILTIN.lock().expect("retained").clear();
+    match result {
+        Err(VmError::MemoryLimitExceeded { limit: 0, .. }) => {}
+        other => panic!("expected memory limit error, got {other:?}"),
+    }
+}
+
+/// A limit enabled by another thread while a worker is inside a builtin uses
+/// the worker's check state as left by its disabled-limit checks.
+#[cfg(feature = "rvm")]
+#[test]
+fn vm_limit_enabled_by_controller_thread_keeps_worker_check_state() {
+    use std::sync::mpsc;
+    static CHANNELS: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> = Mutex::new(None);
+
+    let mut guard = LimitGuard::lock();
+    let (to_controller, from_worker) = mpsc::channel();
+    let (to_worker, from_controller) = mpsc::channel();
+    *CHANNELS.lock().expect("channels") = Some((to_controller, from_controller));
+
+    let worker = std::thread::spawn(|| {
+        let mut program = builtin_probe_program();
+        program.resolved_builtins.push((
+            |_, _, _, _| {
+                let channels = CHANNELS.lock().expect("channels");
+                let (to_controller, from_controller) = channels.as_ref().expect("set");
+                to_controller.send(()).expect("send");
+                from_controller.recv().expect("recv");
+                Ok(Value::Bool(true))
+            },
+            0,
+        ));
+        program.initialize_derived_plans();
+        let mut vm = RegoVM::new();
+        vm.load_program(Arc::new(program));
+        // Leaves a pending flush notification that the disabled-limit checks
+        // during this execution consume.
+        regorus::flush_thread_memory_counters();
+        vm.execute()
+    });
+
+    from_worker.recv().expect("worker reached builtin");
+    guard.set_below_current_usage();
+    to_worker.send(()).expect("release worker");
+    let result = worker.join().expect("worker");
+    guard.disable_limit();
+    *CHANNELS.lock().expect("channels") = None;
+    assert_eq!(result.expect("no full check is due yet"), Value::Bool(true));
+}
+
+/// Program metadata is converted at load time, outside any execution budget.
+#[cfg(feature = "rvm")]
+#[test]
+fn vm_metadata_is_not_charged_to_execution_budget() {
+    let _guard = LimitGuard::lock();
+    let mut program = Program::new();
+    program.metadata.source_info = "m".repeat(64 * 1024);
+    program.add_instruction(Instruction::LoadMetadata { dest: 0 }, None);
+    program.add_instruction(Instruction::Return { value: 0 }, None);
+    program.dispatch_window_size = 1;
+    program.initialize_derived_plans();
+    let program = Arc::new(program);
+
+    let mut vm = RegoVM::new();
+    vm.load_program(program.clone());
+    vm.set_memory_budget_config(Some(memory_budget(4 * 1024)));
+    let first = vm.execute().expect("metadata load fits the budget");
+    assert_eq!(first, program.metadata.to_value());
+    vm.set_memory_budget_config(None);
+    assert_eq!(vm.execute().expect("unbudgeted"), first);
+}
+
+/// Repeated literal input paths must not allocate per-execution state that is
+/// charged to the execution budget.
+#[cfg(feature = "rvm")]
+#[test]
+fn vm_repeated_input_paths_fit_small_execution_budget() {
+    let _guard = LimitGuard::lock();
+    let mut program = Program::new();
+    program.add_instruction(Instruction::LoadInput { dest: 0 }, None);
+    for i in 0..2048 {
+        let literal_idx =
+            u16::try_from(program.add_literal(Value::from(format!("k{i}")))).expect("literal");
+        for _ in 0..2 {
+            program.add_instruction(
+                Instruction::IndexLiteral {
+                    dest: 1,
+                    container: 0,
+                    literal_idx,
+                },
+                None,
+            );
+        }
+    }
+    program.add_instruction(Instruction::LoadTrue { dest: 1 }, None);
+    program.add_instruction(Instruction::Return { value: 1 }, None);
+    program.dispatch_window_size = 2;
+    program.initialize_derived_plans();
+
+    let mut vm = RegoVM::new();
+    vm.load_program(Arc::new(program));
+    vm.set_input(Value::new_object());
+    vm.set_memory_budget_config(Some(memory_budget(4 * 1024)));
+    assert_eq!(vm.execute().expect("fits the budget"), Value::Bool(true));
+}
+
+/// The virtual-data memo is charged to the execution budget with and without
+/// `bench-lazy-memo`, so the minimum budget is the same.
+#[cfg(feature = "rvm")]
+#[test]
+fn vm_memo_is_charged_to_the_execution_budget() {
+    let _guard = LimitGuard::lock();
+    let mut program = Program::new();
+    program.add_instruction(Instruction::LoadTrue { dest: 0 }, None);
+    program.add_instruction(Instruction::Return { value: 0 }, None);
+    program.dispatch_window_size = 1;
+    let mut vm = RegoVM::new();
+    vm.load_program(Arc::new(program));
+    vm.set_memory_budget_config(Some(memory_budget(1)));
+    let result = vm.execute();
+    assert!(
+        matches!(result, Err(VmError::MemoryBudgetExceeded { .. })),
+        "{result:?}"
+    );
+}
+
+/// Deserialization must not build derived plans, which are neither checked
+/// against nor needed under allocator limits.
+#[cfg(feature = "rvm")]
+#[test]
+fn deserialization_builds_no_derived_plans_under_allocator_limits() {
+    let _guard = LimitGuard::lock();
+    let module = r#"package t
+default allow := false
+allow if input.p == "a"
+allow if input.p == "b"
+allow if input.p == "c"
+"#;
+    let program = compile_memory_budget_module(module, "data.t.allow");
+    let bytes = program.serialize_binary().expect("serialize");
+    let program = match Program::deserialize_binary(&bytes).expect("deserialize") {
+        regorus::rvm::program::DeserializationResult::Complete(program)
+        | regorus::rvm::program::DeserializationResult::Partial(program) => program,
+    };
+    assert_eq!(
+        format!("{:?}", program.derived),
+        format!("{:?}", Program::new().derived)
+    );
+}

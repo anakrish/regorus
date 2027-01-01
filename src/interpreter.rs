@@ -5510,6 +5510,11 @@ impl Interpreter {
         }
     }
 
+    #[cfg(all(feature = "coverage", feature = "bench-rule-group"))]
+    pub(crate) const fn coverage_enabled(&self) -> bool {
+        self.enable_coverage
+    }
+
     #[cfg(feature = "coverage")]
     pub fn clear_coverage_data(&mut self) {
         self.coverage = Map::new();

@@ -41,14 +41,26 @@ impl CompiledPolicy {
         Self { inner }
     }
 
+    /// The policy as written: the original one if rule definitions were grouped.
+    #[cfg(feature = "bench-rule-group")]
+    fn source_policy(&self) -> &CompiledPolicyData {
+        let original = self.inner.rule_group_original.as_ref();
+        original.map_or(&self.inner, |original| &original.inner)
+    }
+
+    #[cfg(not(feature = "bench-rule-group"))]
+    fn source_policy(&self) -> &CompiledPolicyData {
+        &self.inner
+    }
+
     /// Get access to the rules in the compiled policy for downstream consumers like the RVM compiler.
     pub fn get_rules(&self) -> &Map<String, Vec<Ref<Rule>>> {
-        &self.inner.rules
+        &self.source_policy().rules
     }
 
     /// Get access to the modules in the compiled policy.
     pub fn get_modules(&self) -> &Vec<Ref<Module>> {
-        self.inner.modules.as_ref()
+        self.source_policy().modules.as_ref()
     }
 
     /// Returns true when the compiled policy should use Rego v0 semantics.
@@ -67,6 +79,10 @@ impl CompiledPolicy {
     ///
     /// Returns the result of evaluating the rule.
     pub fn eval_with_input(&self, input: Value) -> Result<Value> {
+        #[cfg(feature = "bench-rule-group")]
+        if let Some(original) = self.inner.rule_group_original.as_ref() {
+            return original.eval_with_input(input);
+        }
         let mut engine = Engine::new_from_compiled_policy(self.inner.clone());
 
         // Set input
@@ -133,7 +149,7 @@ impl CompiledPolicy {
     pub fn get_policy_info(&self) -> Result<crate::policy_info::PolicyInfo> {
         // Extract module IDs from the compiled policy
         let module_ids: Vec<Rc<str>> = self
-            .inner
+            .source_policy()
             .modules
             .iter()
             .enumerate()
@@ -242,4 +258,15 @@ pub(crate) struct CompiledPolicyData {
 
     // Pre-computed loop hoisting information
     pub(crate) loop_hoisting_table: HoistedLoopsLookup,
+
+    /// Lower rule groups when compiling to RVM (`Engine::set_rule_grouping`).
+    #[cfg(feature = "bench-rule-group-lower")]
+    pub(crate) rule_group_lower: bool,
+
+    /// For a policy whose modules were rewritten by rule grouping
+    /// (`Engine::set_rule_grouping`): the policy compiled from the original
+    /// modules, used by the interpreter and wherever the rewrite cannot be
+    /// used (see `Compiler::compile_from_policy_with_host_await`).
+    #[cfg(feature = "bench-rule-group")]
+    pub(crate) rule_group_original: Option<CompiledPolicy>,
 }

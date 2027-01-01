@@ -177,7 +177,7 @@ impl<'a> Compiler<'a> {
             .map(|(source, &index)| (index, source))
             .collect();
         referenced.sort_unstable_by_key(|&(index, _)| index);
-        let modules = self.policy.get_modules();
+        let modules = &self.policy.inner.modules;
         let unreferenced = modules
             .iter()
             .map(|module| &module.package.refr.span().source)
@@ -209,6 +209,7 @@ impl<'a> Compiler<'a> {
         self.program
             .validate_limits()
             .map_err(|e| CompilerError::from(anyhow!(e)))?;
+        self.program.initialize_derived_plans();
 
         Ok(self.program)
     }

@@ -70,7 +70,7 @@ fn contains_checked<E>(
 }
 
 impl RegoVM {
-    fn needs_checked_comparison(&self) -> bool {
+    pub(super) fn needs_checked_comparison(&self) -> bool {
         #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
         if self.active_memory_budget_config.is_some()
             || crate::utils::limits::global_memory_limit().is_some()

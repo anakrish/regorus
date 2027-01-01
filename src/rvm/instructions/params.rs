@@ -208,6 +208,14 @@ impl VirtualDataDocumentLookupParams {
 /// Chained index parameters for multi-level object access (input, locals, non-rule data paths)
 #[repr(C)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(
+    any(
+        feature = "bench-rule-index",
+        feature = "bench-input-slots",
+        feature = "bench-rule-group-lower"
+    ),
+    derive(PartialEq)
+)]
 pub struct ChainedIndexParams {
     /// Destination register to store the result
     pub dest: u8,

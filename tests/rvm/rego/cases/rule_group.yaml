@@ -1,0 +1,180 @@
+# Policies with many definitions that differ only in literals. With the
+# `bench-rule-group` feature these are rewritten by rule grouping (the yaml
+# runner enables it); results must match the ungrouped semantics.
+cases:
+  - note: p1_in_place_set
+    data: {}
+    input: {"p": 1.0}
+    modules:
+      - |
+        package test
+        default allow := false
+        allow if input.p == "u0"
+        allow if input.p == "u1"
+        allow if input.p == 1
+        allow if input.p == "u3"
+    query: data.test.allow
+    want_result: true
+    want_rule_groups: 1
+
+  - note: p1_table_with_holes
+    data: {}
+    input: {"action": "read", "c": {"n": "n2", "a": 97}}
+    modules:
+      - |
+        package test
+        default allow := false
+        allow if { input.action == "read"; input.c.n == "n0"; input.c.a + 0 < 100 }
+        allow if { input.action == "read"; input.c.n == "n1"; input.c.a + 1 < 100 }
+        allow if { input.action == "read"; input.c.n == "n2"; input.c.a + 2 < 100 }
+        allow if { input.action == "read"; input.c.n == "n3"; input.c.a + 3 < 100 }
+    query: data.test.allow
+    want_result: true
+    want_rule_groups: 1
+
+  - note: p1_table_with_holes_threshold_fails
+    data: {}
+    input: {"action": "read", "c": {"n": "n3", "a": 97}}
+    modules:
+      - |
+        package test
+        default allow := false
+        allow if { input.action == "read"; input.c.n == "n0"; input.c.a + 0 < 100 }
+        allow if { input.action == "read"; input.c.n == "n1"; input.c.a + 1 < 100 }
+        allow if { input.action == "read"; input.c.n == "n2"; input.c.a + 2 < 100 }
+        allow if { input.action == "read"; input.c.n == "n3"; input.c.a + 3 < 100 }
+    query: data.test.allow
+    want_result: false
+    want_rule_groups: 1
+
+  - note: arithmetic_before_discriminator_is_not_grouped
+    data: {}
+    input: {"action": "read", "c": {"n": 3, "a": 97}}
+    modules:
+      - |
+        package test
+        default allow := false
+        allow if { input.action == "read"; input.c.a + 0 < 100; input.c.n == 0 }
+        allow if { input.action == "read"; input.c.a + 1 < 100; input.c.n == 1 }
+        allow if { input.action == "read"; input.c.a + 2 < 100; input.c.n == 2 }
+        allow if { input.action == "read"; input.c.a + 3 < 100; input.c.n == 3 }
+    query: data.test.allow
+    want_result: false
+    want_rule_groups: 0
+
+  - note: p4_relation_reflexive
+    data: {"ancestors": {"u1": {"t9": true}}}
+    input: {"p": "t2"}
+    modules:
+      - |
+        package test
+        default allow := false
+        in_entity(a, b) if a == b
+        in_entity(a, b) if data.ancestors[a][b]
+        allow if in_entity(input.p, "t0")
+        allow if in_entity(input.p, "t1")
+        allow if in_entity(input.p, "t2")
+        allow if in_entity(input.p, "t3")
+    query: data.test.allow
+    want_result: true
+    want_rule_groups: 1
+
+  - note: p4_relation_ancestor_false_value
+    data: {"ancestors": {"u1": {"t1": false, "t9": true}}}
+    input: {"p": "u1"}
+    modules:
+      - |
+        package test
+        default allow := false
+        in_entity(a, b) if a == b
+        in_entity(a, b) if data.ancestors[a][b]
+        allow if in_entity(input.p, "t0")
+        allow if in_entity(input.p, "t1")
+        allow if in_entity(input.p, "t2")
+        allow if in_entity(input.p, "t3")
+    query: data.test.allow
+    want_result: false
+    want_rule_groups: 1
+
+  - note: p4_relation_ancestor_walk
+    data: {"ancestors": {"u1": {"t3": true}}}
+    input: {"p": "u1"}
+    modules:
+      - |
+        package test
+        default allow := false
+        in_entity(a, b) if a == b
+        in_entity(a, b) if data.ancestors[a][b]
+        allow if in_entity(input.p, "t0")
+        allow if in_entity(input.p, "t1")
+        allow if in_entity(input.p, "t2")
+        allow if in_entity(input.p, "t3")
+        allow if in_entity(input.p, "t4")
+        allow if in_entity(input.p, "t5")
+        allow if in_entity(input.p, "t6")
+        allow if in_entity(input.p, "t7")
+        allow if in_entity(input.p, "t8")
+    query: data.test.allow
+    want_result: true
+    want_rule_groups: 1
+
+  - note: v0_rules_without_if
+    data: {}
+    input: {"p": 1.0}
+    rego_v0: true
+    modules:
+      - |
+        package test
+        default allow = false
+        allow { input.p == "u0" }
+        allow { input.p == "u1" }
+        allow { input.p == 1 }
+        allow = true { input.p == "u3" }
+    query: data.test.allow
+    want_result: true
+    want_rule_groups: 1
+
+  - note: v0_partial_set_beside_group
+    data: {}
+    input: {"p": "b", "q": "z"}
+    rego_v0: true
+    modules:
+      - |
+        package test
+        default allow = false
+        deny[msg] { input.p == "a"; msg := "a" }
+        deny[msg] { input.p == "b"; msg := "b" }
+        deny[msg] { input.p == "c"; msg := "c" }
+        deny[msg] { input.p == "d"; msg := "d" }
+        allow { input.q == "a" }
+        allow { input.q == "b" }
+        allow { input.q == "c" }
+        allow { input.q == "d" }
+        allow { deny["b"] }
+    query: data.test.allow
+    want_result: true
+    want_rule_groups: 1
+
+  - note: v0_and_v1_modules
+    data: {}
+    input: {"a": "x9", "b": "y2", "c": 2}
+    rego_v0: true
+    modules:
+      - |
+        package test
+        import future.keywords.if
+        default allow = false
+        allow if input.a == "x0"
+        allow if input.a == "x1"
+        allow if input.a == "x2"
+        allow if input.a == "x3"
+      - |
+        package test
+        import rego.v1
+        allow if { input.b == "y0"; input.c == 0 }
+        allow if { input.b == "y1"; input.c == 1 }
+        allow if { input.b == "y2"; input.c == 2 }
+        allow if { input.b == "y3"; input.c == 3 }
+    query: data.test.allow
+    want_result: true
+    want_rule_groups: 2

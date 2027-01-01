@@ -109,6 +109,10 @@ fn eval_test_case_rvm(
 ) -> Result<(Value, Duration, Duration, Duration)> {
     let setup_start = Instant::now();
     let mut engine = setup_engine(dir, case)?;
+    #[cfg(any(feature = "bench-rule-group", feature = "bench-rule-group-lower"))]
+    if std::env::var_os("REGORUS_BENCH_RULE_GROUP").is_some() {
+        engine.set_rule_grouping(true);
+    }
 
     // Convert input and data for RVM
     let input = case.input.clone();

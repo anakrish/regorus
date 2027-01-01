@@ -20,6 +20,9 @@ pub struct LoopContext {
     pub success_count: usize,
     pub total_iterations: usize,
     pub current_iteration_failed: bool, // Track if current iteration had condition failures
+    /// Row index of a lowered relation join (run-to-completion only).
+    #[cfg(feature = "bench-rule-group-lower")]
+    pub(super) join: Option<super::join_rows::JoinState>,
 }
 
 /// Iterator state for different collection types.

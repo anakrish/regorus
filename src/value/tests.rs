@@ -1558,6 +1558,50 @@ fn object_cursor_resumes_after_frozen_storage_thaws() {
     );
 }
 
+#[cfg(feature = "bench-fast-loop")]
+fn drain_cursor(obj: &Object, mut cursor: super::ObjectCursor) -> Vec<(Value, Value)> {
+    core::iter::from_fn(|| {
+        obj.next(&mut cursor)
+            .map(|(key, value)| (key.clone(), value.clone()))
+    })
+    .collect()
+}
+
+/// The positional (pinned) cursor yields exactly the same sequence as the
+/// key-resuming cursor for every storage representation.
+#[cfg(feature = "bench-fast-loop")]
+#[test]
+fn object_pinned_cursor_matches_cursor_for_all_representations() {
+    for &n in SIZES {
+        let btree: Object = make_pairs(n).into_iter().collect();
+        let frozen = btree.clone().freeze();
+        for obj in [&btree, &frozen, &Object::new()] {
+            let expected = drain_cursor(obj, obj.cursor());
+            assert_eq!(expected.len(), obj.len(), "size {n}");
+            assert_eq!(drain_cursor(obj, obj.pinned_cursor()), expected, "size {n}");
+        }
+    }
+}
+
+/// Violating the pinned-cursor contract (thawing mid-iteration) must not
+/// panic and must terminate, yielding only real entries.
+#[cfg(feature = "bench-fast-loop")]
+#[test]
+fn object_pinned_cursor_survives_thaw_between_steps() {
+    let mut obj = Object::from_iter(make_pairs(6)).freeze();
+    let mut cursor = obj.pinned_cursor();
+    assert_eq!(obj.next(&mut cursor), Some((&val(0), &val(0))));
+    assert_eq!(obj.next(&mut cursor), Some((&val(1), &val(2))));
+    obj.insert(Value::Null, val(7));
+    assert_eq!(obj.storage_variant_for_memory_diagnostics(), "BTree");
+    let mut steps = 0;
+    while let Some((k, v)) = obj.next(&mut cursor) {
+        assert_eq!(obj.get(k), Some(v));
+        steps += 1;
+        assert!(steps <= obj.len());
+    }
+}
+
 #[test]
 fn object_iter_mut_on_frozen_persists_changes() {
     let mut obj = Object::from_iter([(val(1), val(2))]).freeze();

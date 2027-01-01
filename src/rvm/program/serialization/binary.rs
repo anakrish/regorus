@@ -246,6 +246,7 @@ impl Program {
                         program.needs_recompilation = true;
                     }
                 }
+                program.initialize_derived_plans();
 
                 if program.needs_recompilation {
                     Ok(DeserializationResult::Partial(program))

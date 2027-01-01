@@ -259,6 +259,7 @@ fn compile_synthetic_programs() -> Vec<BenchmarkProgram> {
             engine
                 .add_policy("policy.rego".to_string(), policy_content)
                 .expect("failed to add policy");
+            maybe_enable_rule_grouping(&mut engine);
 
             let compiled_policy = engine
                 .compile_with_entrypoint(&entry_point_rc)
@@ -289,6 +290,14 @@ fn compile_synthetic_programs() -> Vec<BenchmarkProgram> {
             }
         })
         .collect()
+}
+
+/// Opt-in for the experimental rule-grouping passes (`REGORUS_BENCH_RULE_GROUP=1`).
+fn maybe_enable_rule_grouping(_engine: &mut Engine) {
+    #[cfg(any(feature = "bench-rule-group", feature = "bench-rule-group-lower"))]
+    if std::env::var_os("REGORUS_BENCH_RULE_GROUP").is_some() {
+        _engine.set_rule_grouping(true);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -344,6 +353,7 @@ fn compile_aci_programs() -> Vec<BenchmarkProgram> {
         .into_iter()
         .map(|case| {
             let mut engine = build_aci_engine(dir, &case);
+            maybe_enable_rule_grouping(&mut engine);
             let rule = case.query.replace("=x", "");
             let rule_rc: Rc<str> = rule.clone().into();
             let compiled_policy = engine

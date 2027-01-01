@@ -117,6 +117,12 @@ impl core::fmt::Display for TimeSourceRegistrationError {
 impl core::error::Error for TimeSourceRegistrationError {}
 
 static FALLBACK_EXECUTION_TIMER_CONFIG: Mutex<Option<ExecutionTimerConfig>> = Mutex::new(None);
+/// Bumped on every fallback-config change so callers can cache the resolved
+/// config and skip the mutex while the generation is unchanged. `usize` keeps
+/// this available on targets without 64-bit atomics.
+#[cfg(feature = "bench-fixed-cost")]
+static FALLBACK_EXECUTION_TIMER_CONFIG_GENERATION: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
 static LIMITS_TEST_LOCK: StdMutex<()> = StdMutex::new(());
@@ -186,7 +192,42 @@ pub fn set_time_source(source: &'static dyn TimeSource) -> Result<(), TimeSource
 /// assert_eq!(fallback_execution_timer_config(), Some(config));
 /// ```
 pub fn set_fallback_execution_timer_config(config: Option<ExecutionTimerConfig>) {
-    *FALLBACK_EXECUTION_TIMER_CONFIG.lock() = config;
+    let mut slot = FALLBACK_EXECUTION_TIMER_CONFIG.lock();
+    // Advance the generation before the new config becomes visible (still
+    // under the lock), so any reader that can observe the new config also
+    // observes the new generation and drops a cached copy of the old one.
+    #[cfg(feature = "bench-fixed-cost")]
+    FALLBACK_EXECUTION_TIMER_CONFIG_GENERATION.fetch_add(1, core::sync::atomic::Ordering::Release);
+    *slot = config;
+    drop(slot);
+    #[cfg(all(test, feature = "bench-fixed-cost"))]
+    run_fallback_config_published_hook();
+}
+
+/// Test hook run right after a new fallback config is visible to readers.
+#[cfg(all(test, feature = "bench-fixed-cost"))]
+static FALLBACK_CONFIG_PUBLISHED_HOOK: Mutex<Option<fn()>> = Mutex::new(None);
+
+#[cfg(all(test, feature = "bench-fixed-cost"))]
+fn run_fallback_config_published_hook() {
+    let hook = *FALLBACK_CONFIG_PUBLISHED_HOOK.lock();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(all(test, feature = "bench-fixed-cost"))]
+fn set_fallback_config_published_hook(hook: Option<fn()>) {
+    *FALLBACK_CONFIG_PUBLISHED_HOOK.lock() = hook;
+}
+
+/// Generation of the process-wide fallback timer config; advances on every
+/// [`set_fallback_execution_timer_config`] call. Read it before reading the
+/// config so a racing setter costs at most one extra lock on the next check.
+#[cfg(feature = "bench-fixed-cost")]
+#[inline]
+pub fn fallback_execution_timer_config_generation() -> usize {
+    FALLBACK_EXECUTION_TIMER_CONFIG_GENERATION.load(core::sync::atomic::Ordering::Acquire)
 }
 
 /// Returns the process-wide fallback configuration for the execution time limiter, if any.
@@ -536,5 +577,36 @@ mod tests {
                 "disabled timer must never request a clock read"
             );
         }
+    }
+
+    #[cfg(feature = "bench-fixed-cost")]
+    #[test]
+    fn fallback_generation_advances_before_config_is_visible() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize};
+        static BEFORE: AtomicUsize = AtomicUsize::new(0);
+        static ADVANCED: AtomicBool = AtomicBool::new(false);
+        fn hook() {
+            let advanced =
+                fallback_execution_timer_config_generation() != BEFORE.load(Ordering::SeqCst);
+            ADVANCED.store(advanced, Ordering::SeqCst);
+        }
+
+        let _guard = super::acquire_limits_test_lock();
+        let original = fallback_execution_timer_config();
+        BEFORE.store(
+            fallback_execution_timer_config_generation(),
+            Ordering::SeqCst,
+        );
+        set_fallback_config_published_hook(Some(hook));
+        set_fallback_execution_timer_config(Some(ExecutionTimerConfig {
+            limit: Duration::from_secs(3),
+            check_interval: nz(7),
+        }));
+        set_fallback_config_published_hook(None);
+        set_fallback_execution_timer_config(original);
+        assert!(
+            ADVANCED.load(Ordering::SeqCst),
+            "a reader that sees the new config must also see the new generation"
+        );
     }
 }

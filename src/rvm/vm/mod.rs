@@ -6,6 +6,8 @@ mod comparison;
 mod comprehension;
 mod context;
 #[cfg(feature = "bench-fold-inline")]
+mod data_index;
+#[cfg(feature = "bench-fold-inline")]
 pub(crate) mod decision_plan;
 mod dispatch;
 mod errors;

@@ -82,7 +82,8 @@ bench-input-slots = ["rvm"]
 bench-fast-loop = ["rvm"]
 # Load-time decision plans for rules and functions without builtins or loops (except
 # those of grouped rules): inlined calls, folded constants, shared lookups and a
-# definition index across calls.
+# definition index across calls. Large objects in `data` that the plans look up
+# computed keys in get a hash table when data or a program is set.
 # No effect with allocator-memory-limits (the plans would count against the limit).
 bench-fold-inline = ["bench-rule-index"]
 semver = ["dep:semver"]

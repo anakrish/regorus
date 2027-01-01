@@ -719,6 +719,44 @@ fn lookups_find_keys_in_objects_of_any_size() {
     }
 }
 
+/// The tables over large objects follow the data and the program.
+#[test]
+fn replaced_data_and_programs_use_new_tables() {
+    let data = |first: usize, count: usize| {
+        let entries = (first..first + count).map(|i| (format!("k{i}").into(), Value::from(i)));
+        let table = entries.collect::<crate::value::Object>().into_value();
+        let data: crate::value::Object = [("t".into(), table.clone()), ("u".into(), table)]
+            .into_iter()
+            .collect();
+        data.into_value()
+    };
+    let policy = |name: &str| format!("package p\nallow := data.{name}[input.k]\n");
+    let program = compile(&policy("t"));
+    assert_eq!(program.derived.data_paths, [Vec::from(["t".into()])]);
+    let other = compile("package p\nallow := data.other[input.k]\n");
+    let mut vm = SETUPS[0].vm(&program, &data(0, 50));
+    let get = |vm: &mut RegoVM, key: &str| {
+        vm.set_input(json(&format!("{{\"k\": \"{key}\"}}")));
+        vm.execute().expect("result")
+    };
+    assert_eq!(get(&mut vm, "k49"), Value::from(49));
+    assert_eq!(get(&mut vm, "k50"), Value::Undefined);
+    for (first, count) in [(10, 50), (10, 20), (55, 3), (0, 400)] {
+        vm.set_data(data(first, count)).expect("data");
+        for index in [0, 10, 29, 30, 49, 55, 57, 59, 399] {
+            let expected = match (first..first + count).contains(&index) {
+                true => Value::from(index),
+                false => Value::Undefined,
+            };
+            assert_eq!(get(&mut vm, &format!("k{index}")), expected);
+        }
+    }
+    vm.load_program(other);
+    assert_eq!(get(&mut vm, "k49"), Value::Undefined);
+    vm.load_program(compile(&policy("u")));
+    assert_eq!(get(&mut vm, "k49"), Value::from(49));
+}
+
 #[test]
 fn reused_vm_sees_new_input_and_data() {
     let program = compile(DOCUMENTS);

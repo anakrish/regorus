@@ -17,6 +17,8 @@
 //!   per row.
 //! - A term used more than once is computed on first use and remembered for
 //!   the rest of the evaluation, including when it is undefined.
+//! - Computed keys in large objects at constant `data` paths are found with
+//!   the hash tables of [`super::data_index`].
 //! - Definitions of a node that require one `input` path to be one of a few
 //!   strings are indexed on that path. Guards the index answers are dropped.
 //!
@@ -52,6 +54,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::mem;
 
+use super::data_index::Table;
 use super::machine::RegoVM;
 
 type TermId = u32;
@@ -106,6 +109,13 @@ enum Op {
     Index {
         container: TermId,
         key: TermId,
+    },
+    /// `Index` at a constant path in `data`. Only in finished plans.
+    DataIndex {
+        container: TermId,
+        key: TermId,
+        /// Index into `RegoVM::data_tables`.
+        table: u16,
     },
     Compare {
         comparison: Comparison,
@@ -250,6 +260,7 @@ struct Session<'a, 's> {
     plan: &'a Plan,
     input: &'a Value,
     data: &'a Value,
+    data_tables: &'a [Option<Table>],
     arguments: [&'a Value; MAX_ARGUMENTS],
     rule_cache: &'a [(bool, Value)],
     strict: bool,
@@ -354,6 +365,23 @@ impl<'a> Session<'a, '_> {
                 }
                 let key = self.value(key)?;
                 lookup(container, key)
+            }
+            Op::DataIndex {
+                container,
+                key,
+                table,
+            } => {
+                let container = self.value(container)?;
+                if is_undefined(container) {
+                    return Ok(&Value::Undefined);
+                }
+                let key = self.value(key)?;
+                match (container, key, self.data_tables.get(usize::from(table))) {
+                    (&Value::Object(ref object), &Value::String(ref text), Some(Some(table))) => {
+                        table.get(object, text).unwrap_or(&Value::Undefined)
+                    }
+                    _ => lookup(container, key),
+                }
             }
             Op::Compare {
                 comparison,
@@ -611,6 +639,7 @@ impl RegoVM {
             plan: &plan,
             input: &self.input,
             data: &self.data,
+            data_tables: &self.data_tables,
             arguments,
             rule_cache: &self.rule_cache,
             strict: self.strict_builtin_errors,
@@ -791,7 +820,7 @@ impl<'p> Builder<'p> {
         let (depth, input_path) = match op {
             Op::Input => (0, true),
             Op::Constant(_) | Op::Data | Op::Argument(_) => (0, false),
-            Op::Index { container, key } => {
+            Op::Index { container, key } | Op::DataIndex { container, key, .. } => {
                 let (container, key_info) = (info(container)?, info(key)?);
                 fallible = container.fallible || key_info.fallible;
                 (
@@ -1599,10 +1628,47 @@ impl<'p> Builder<'p> {
         Some(())
     }
 
+    /// Returns the constant path from `data` to `term`.
+    fn data_path(&self, mut term: TermId) -> Option<Vec<Value>> {
+        let mut path = Vec::new();
+        loop {
+            match *at(&self.terms, term)? {
+                Op::Data => break,
+                Op::Index { container, key } => {
+                    path.push(self.constant_value(key)?.clone());
+                    term = container;
+                }
+                _ => return None,
+            }
+        }
+        path.reverse();
+        Some(path)
+    }
+
+    /// Replaces a lookup of a computed key in `data`.
+    fn data_index(&self, op: Op, paths: &mut DataPaths) -> Op {
+        let Op::Index { container, key } = op else {
+            return op;
+        };
+        if self.constant_value(key).is_some() {
+            return op;
+        }
+        let table = self.data_path(container).and_then(|path| {
+            let next = u16::try_from(paths.len()).ok()?;
+            Some(*paths.entry(path).or_insert(next))
+        });
+        table.map_or(op, |table| Op::DataIndex {
+            container,
+            key,
+            table,
+        })
+    }
+
     /// Assigns slots to the terms reachable from `root` that need one.
     fn finish(
         self,
         root: TermId,
+        paths: &mut DataPaths,
         call_chain: usize,
         argument_count: Option<usize>,
     ) -> Option<Plan> {
@@ -1619,6 +1685,11 @@ impl<'p> Builder<'p> {
                 Op::Index {
                     container: a,
                     key: b,
+                }
+                | Op::DataIndex {
+                    container: a,
+                    key: b,
+                    ..
                 }
                 | Op::Compare {
                     left: a, right: b, ..
@@ -1663,6 +1734,11 @@ impl<'p> Builder<'p> {
                     cached_rules.push((slot, rule));
                 }
             }
+            let op = if count > 0 {
+                self.data_index(op, paths)
+            } else {
+                op
+            };
             terms.push(Term { op, slot });
         }
 
@@ -1685,6 +1761,9 @@ impl<'p> Builder<'p> {
         })
     }
 }
+
+/// Constant paths in `data` with their position in `RegoVM::data_tables`.
+type DataPaths = BTreeMap<Vec<Value>, u16>;
 
 /// What holds if `a` or `b` holds.
 fn either(mut a: Constraints, b: &Constraints) -> Constraints {
@@ -1879,7 +1958,7 @@ struct Support<'p> {
 }
 
 impl<'p> Support<'p> {
-    fn new(program: &'p Program) -> Self {
+    const fn new(program: &'p Program) -> Self {
         Self {
             program,
             known: BTreeMap::new(),
@@ -1974,6 +2053,7 @@ fn plan_rule(
     argument_count: Option<usize>,
     call_chain: usize,
     decoded: &mut usize,
+    paths: &mut DataPaths,
 ) -> Option<Plan> {
     let mut builder = Builder::new(program, decoded)?;
     let arguments = match argument_count {
@@ -1986,16 +2066,18 @@ fn plan_rule(
         None => None,
     };
     let root = builder.call(rule, arguments)?;
-    builder.finish(root, call_chain, argument_count)
+    builder.finish(root, paths, call_chain, argument_count)
 }
 
 /// Builds plans for the supported rules and functions that are called from
-/// entry points or from rules without a plan.
-pub fn build_plans(program: &Program) -> Vec<Option<Rc<Plan>>> {
+/// entry points or from rules without a plan. Also returns the paths in `data`
+/// that the plans use tables for.
+pub fn build_plans(program: &Program) -> (Vec<Option<Rc<Plan>>>, Vec<Vec<Value>>) {
     let mut plans = vec![None; program.rule_infos.len()];
     let Some(call_chain) = longest_call_chain(program) else {
-        return plans;
+        return (plans, Vec::new());
     };
+    let mut paths = DataPaths::new();
     let mut support = Support::new(program);
     for rule in 0..program.rule_infos.len() {
         if let Ok(rule) = u16::try_from(rule) {
@@ -2023,7 +2105,14 @@ pub fn build_plans(program: &Program) -> Vec<Option<Rc<Plan>>> {
         if !attempted.insert(rule) {
             continue;
         }
-        let plan = plan_rule(program, rule, argument_count, call_chain, &mut decoded);
+        let plan = plan_rule(
+            program,
+            rule,
+            argument_count,
+            call_chain,
+            &mut decoded,
+            &mut paths,
+        );
         if plan.is_none() {
             // The original instructions run and call these.
             let code = supported.instructions.iter().copied();
@@ -2033,7 +2122,9 @@ pub fn build_plans(program: &Program) -> Vec<Option<Rc<Plan>>> {
             *entry = plan.map(Rc::new);
         }
     }
-    plans
+    let mut paths: Vec<_> = paths.into_iter().collect();
+    paths.sort_unstable_by_key(|path| path.1);
+    (plans, paths.into_iter().map(|path| path.0).collect())
 }
 
 // Builds with enforced allocator limits have no derived plans.

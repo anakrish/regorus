@@ -199,6 +199,10 @@ pub struct RegoVM {
     #[cfg(feature = "bench-fold-inline")]
     pub(super) decision_plan_results: Vec<(u16, Value)>,
 
+    /// Tables over `data` for the program's `data_paths`.
+    #[cfg(feature = "bench-fold-inline")]
+    pub(super) data_tables: Vec<Option<super::data_index::Table>>,
+
     /// Cooperative execution timer used to enforce wall-clock limits
     pub(super) execution_timer: ExecutionTimer,
 
@@ -353,6 +357,8 @@ impl RegoVM {
             derived_plans_current: false,
             #[cfg(feature = "bench-fold-inline")]
             decision_plan_results: Vec::new(),
+            #[cfg(feature = "bench-fold-inline")]
+            data_tables: Vec::new(),
             execution_timer: ExecutionTimer::new(fallback_timer),
             execution_timer_elapsed_at_suspend: None,
             #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
@@ -413,6 +419,8 @@ impl RegoVM {
         {
             self.derived_plans_current = program.derived.is_current(&program);
         }
+        #[cfg(feature = "bench-fold-inline")]
+        self.index_data();
         self.program_tree_error =
             crate::utils::depth::check_value(&program.rule_tree, Program::MAX_PATH_DEPTH).err();
 
@@ -502,7 +510,18 @@ impl RegoVM {
         self.program.check_rule_data_conflicts(&data)?;
 
         self.data = data;
+        #[cfg(feature = "bench-fold-inline")]
+        self.index_data();
         Ok(())
+    }
+
+    #[cfg(feature = "bench-fold-inline")]
+    fn index_data(&mut self) {
+        let paths = match self.derived_plans_current {
+            true => self.program.derived.data_paths.as_slice(),
+            false => &[],
+        };
+        self.data_tables = super::data_index::build(&self.data, paths);
     }
 
     /// Set the global input object

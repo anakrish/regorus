@@ -79,6 +79,9 @@ pub struct DerivedPlans {
     /// Decision plan per rule.
     #[cfg(feature = "bench-fold-inline")]
     pub(crate) decision_plans: Vec<Option<crate::Rc<crate::rvm::vm::decision_plan::Plan>>>,
+    /// Paths in `data` where decision plans look up computed keys.
+    #[cfg(feature = "bench-fold-inline")]
+    pub(crate) data_paths: Vec<Vec<Value>>,
     #[cfg(any(
         feature = "bench-rule-index",
         feature = "bench-input-slots",
@@ -217,6 +220,8 @@ fn same_number(a: &Number, b: &Number) -> bool {
 impl DerivedPlans {
     /// Builds all plans for `program` together with the snapshot they depend on.
     pub(crate) fn build(program: &Program) -> Self {
+        #[cfg(feature = "bench-fold-inline")]
+        let (decision_plans, data_paths) = crate::rvm::vm::decision_plan::build_plans(program);
         Self {
             #[cfg(feature = "bench-rule-index")]
             rule_index_plans: crate::rvm::vm::rule_index::build_plans(program),
@@ -225,7 +230,9 @@ impl DerivedPlans {
             #[cfg(feature = "bench-rule-group-lower")]
             join_plans: crate::rvm::vm::join_rows::build_plans(program),
             #[cfg(feature = "bench-fold-inline")]
-            decision_plans: crate::rvm::vm::decision_plan::build_plans(program),
+            decision_plans,
+            #[cfg(feature = "bench-fold-inline")]
+            data_paths,
             source: Some(SourceSnapshot {
                 instructions: program.instructions.clone(),
                 chained_index_params: program.instruction_data.chained_index_params.clone(),

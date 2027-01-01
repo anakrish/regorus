@@ -1,0 +1,203 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Hash tables over large objects in `data` for decision plans
+//! (`bench-fold-inline`).
+//!
+//! Plans know the constant `data` paths that they look up computed keys in.
+//! When data or a program is set, the VM builds one table for each of those
+//! paths that leads to a large object. A table only holds positions in the
+//! object's entries, and every hit is checked against the entry, so the object
+//! stays the source of truth. The VM never changes its data in place.
+
+use crate::value::{Object, Value};
+use crate::Rc;
+use alloc::vec;
+use alloc::vec::Vec;
+
+/// Smaller objects are searched without a table.
+const MIN_KEYS: usize = 17;
+/// Most keys in all tables of a VM together. A key takes 16 to 32 bytes.
+const MAX_TOTAL_KEYS: usize = 1 << 20;
+/// Most slots inspected by one lookup. Objects for which that is not enough,
+/// such as those with chosen colliding keys, get no table.
+const MAX_PROBES: usize = 12;
+const EMPTY: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug)]
+struct Slot {
+    hash: u32,
+    /// Position in the object's entries, or [`EMPTY`].
+    position: u32,
+}
+
+#[derive(Debug)]
+pub struct Table {
+    /// The length is a power of two.
+    slots: Vec<Slot>,
+}
+
+fn hash(text: &str) -> u32 {
+    const FACTOR: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mix = |state: u64, word: u64| (state.rotate_left(23) ^ word).wrapping_mul(FACTOR);
+    let mut bytes = text.as_bytes();
+    let mut state = u64::try_from(bytes.len()).unwrap_or(0);
+    while let Some((&word, rest)) = bytes.split_first_chunk() {
+        state = mix(state, u64::from_le_bytes(word));
+        bytes = rest;
+    }
+    let mut last = 0;
+    for &byte in bytes {
+        last = (last << 8) | u64::from(byte);
+    }
+    state = mix(state, last);
+    u32::try_from(state >> 32).unwrap_or(0)
+}
+
+impl Table {
+    /// `None` if the object is not stored as a slice, or keys collide too much.
+    fn new(object: &Object) -> Option<Self> {
+        let entries = object.entry_slice()?;
+        let empty = Slot {
+            hash: 0,
+            position: EMPTY,
+        };
+        let length = entries.len().checked_mul(2)?.checked_next_power_of_two()?;
+        let mut slots = vec![empty; length];
+        for (position, entry) in entries.iter().enumerate() {
+            // Other keys are not looked up here.
+            let Value::String(ref text) = entry.0 else {
+                continue;
+            };
+            let slot = Slot {
+                hash: hash(text),
+                position: u32::try_from(position).ok()?,
+            };
+            let free = probe(length, slot.hash)
+                .find(|&at| slots.get(at).is_some_and(|free| free.position == EMPTY))?;
+            *slots.get_mut(free)? = slot;
+        }
+        Some(Self { slots })
+    }
+
+    /// Looks up a string key of the object that the table was built for.
+    pub fn get<'a>(&self, object: &'a Object, text: &str) -> Option<&'a Value> {
+        let entries = object.entry_slice()?;
+        let hash = hash(text);
+        for at in probe(self.slots.len(), hash) {
+            let slot = self.slots.get(at)?;
+            if slot.position == EMPTY {
+                return None;
+            }
+            if slot.hash == hash {
+                let entry = entries.get(usize::try_from(slot.position).ok()?)?;
+                if matches!(entry.0, Value::String(ref key) if **key == *text) {
+                    return Some(&entry.1);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Slots that can hold a key, in order.
+fn probe(length: usize, hash: u32) -> impl Iterator<Item = usize> {
+    let mask = length.wrapping_sub(1);
+    let start = usize::try_from(hash).unwrap_or(0);
+    (0..MAX_PROBES).map(move |offset| start.wrapping_add(offset) & mask)
+}
+
+/// Builds the table for each path, if it leads to a large object.
+pub fn build(data: &Value, paths: &[Vec<Value>]) -> Vec<Option<Table>> {
+    let mut keys_left = MAX_TOTAL_KEYS;
+    let mut build_one = |path: &Vec<Value>| {
+        let object = object_at(data, path)?;
+        if object.len() < MIN_KEYS {
+            return None;
+        }
+        keys_left = keys_left.checked_sub(object.len())?;
+        Table::new(object)
+    };
+    paths.iter().map(&mut build_one).collect()
+}
+
+fn object_at<'a>(data: &'a Value, path: &[Value]) -> Option<&'a Rc<Object>> {
+    let mut value = data;
+    for key in path {
+        let Value::Object(ref object) = *value else {
+            return None;
+        };
+        value = object.get(key)?;
+    }
+    match *value {
+        Value::Object(ref object) => Some(object),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::format;
+
+    fn object(keys: impl Iterator<Item = Value>) -> Object {
+        let entries = keys.enumerate().map(|(index, key)| (key, index.into()));
+        entries.collect::<Object>().freeze()
+    }
+
+    #[test]
+    fn tables_agree_with_the_object() {
+        for count in [1_usize, 17, 100, 5_000] {
+            let mut keys: Vec<Value> = (0..count)
+                .map(|index| format!("User::\"u{index}\"").into())
+                .collect();
+            keys.extend([Value::from(3), Value::Null, "".into(), "12345678".into()]);
+            let object = object(keys.iter().cloned());
+            let table = Table::new(&object).expect("table");
+            keys.extend(["User::\"u\"".into(), "123456789".into(), "1234567".into()]);
+            for key in &keys {
+                if let Value::String(ref text) = *key {
+                    assert_eq!(table.get(&object, text), object.get(key), "{key}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn colliding_keys_and_thawed_objects_have_no_table() {
+        let mut buckets = alloc::collections::BTreeMap::<u32, Vec<Value>>::new();
+        let colliding = (0..).find_map(|index| {
+            let key = format!("key{index}");
+            let bucket = buckets.entry(hash(&key) & 63).or_default();
+            bucket.push(key.into());
+            (bucket.len() > MAX_PROBES).then(|| core::mem::take(bucket))
+        });
+        let colliding = object(colliding.expect("keys").into_iter());
+        assert!(Table::new(&colliding).is_none());
+
+        let thawed: Object = (0..20)
+            .map(|index| (format!("{index}").into(), Value::Null))
+            .collect();
+        assert!(Table::new(&thawed).is_none());
+    }
+
+    #[test]
+    fn only_large_objects_on_paths_are_indexed() {
+        let large = object((0..40).map(|index| format!("{index}").into())).into_value();
+        let small = object((0..16).map(|index| format!("{index}").into())).into_value();
+        let data: Object = [("large".into(), large), ("small".into(), small)]
+            .into_iter()
+            .collect();
+        let data = data.into_value();
+        let paths = [
+            Vec::from(["large".into()]),
+            Vec::from(["small".into()]),
+            Vec::from(["missing".into()]),
+            Vec::from(["large".into(), "1".into()]),
+            Vec::new(),
+        ];
+        let built: Vec<bool> = build(&data, &paths).iter().map(Option::is_some).collect();
+        assert_eq!(built, [true, false, false, false, false]);
+        assert!(build(&Value::Undefined, &paths).iter().all(Option::is_none));
+    }
+}

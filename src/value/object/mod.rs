@@ -135,6 +135,15 @@ impl Object {
         }
     }
 
+    /// The entries sorted by key, if they are stored that way.
+    #[cfg(feature = "bench-fold-inline")]
+    pub(crate) const fn entry_slice(&self) -> Option<&[(Value, Value)]> {
+        match self.repr {
+            Repr::Frozen(ref entries) => Some(entries),
+            Repr::Empty | Repr::BTree(_) => None,
+        }
+    }
+
     #[inline]
     pub fn contains_key(&self, key: &Value) -> bool {
         self.get(key).is_some()

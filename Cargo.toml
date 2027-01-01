@@ -86,6 +86,9 @@ bench-fast-loop = ["rvm"]
 # computed keys in get a hash table when data or a program is set.
 # No effect with allocator-memory-limits (the plans would count against the limit).
 bench-fold-inline = ["bench-rule-index"]
+# `RegoVM::prepare_input`: inputs that share the strings of data and decision plans,
+# which plans then compare by address. Setting data or a program costs more.
+bench-prepared-input = ["bench-fold-inline"]
 semver = ["dep:semver"]
 allocator-memory-limits = ["std", "mimalloc", "mimalloc/allocator-memory-limits"]
 std = ["rand/std", "rand/std_rng", "serde_json/std", "indexmap?/std", "msvc_spectre_libs", "dep:parking_lot", "vstd/std" ]

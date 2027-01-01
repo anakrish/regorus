@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 
 /// Smaller objects are searched without a table.
 const MIN_KEYS: usize = 17;
-/// Most keys in all tables of a VM together. A key takes 16 to 32 bytes, or up
+/// Most keys in all tables of one kind together. A key takes 16 to 32 bytes, or up
 /// to 128 if a table needs more room to avoid long probes.
 const MAX_TOTAL_KEYS: usize = 1 << 20;
 /// Slots per key, before rounding up to a power of two. The next one is tried
@@ -41,7 +41,7 @@ pub struct Table {
     slots: Vec<Slot>,
 }
 
-fn hash(text: &str) -> u32 {
+pub fn hash(text: &Rc<str>) -> u32 {
     const FACTOR: u64 = 0x9e37_79b9_7f4a_7c15;
     let mix = |state: u64, word: u64| (state.rotate_left(23) ^ word).wrapping_mul(FACTOR);
     let mut bytes = text.as_bytes();
@@ -58,16 +58,30 @@ fn hash(text: &str) -> u32 {
     u32::try_from(state >> 32).unwrap_or(0)
 }
 
+/// For tables in which equal strings are the same allocation.
+#[cfg(feature = "bench-prepared-input")]
+pub fn hash_address(text: &Rc<str>) -> u32 {
+    let address = Rc::as_ptr(text).cast::<u8>().addr();
+    let mixed = u64::try_from(address)
+        .unwrap_or(0)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    u32::try_from(mixed >> 32).unwrap_or(0)
+}
+
 impl Table {
     /// `None` if the object is not stored as a slice, or keys collide too much.
-    fn new(object: &Object) -> Option<Self> {
+    fn new(object: &Object, hash: fn(&Rc<str>) -> u32) -> Option<Self> {
         let entries = object.entry_slice()?;
         SLOTS_PER_KEY
             .iter()
-            .find_map(|&slots_per_key| Self::with_slots(entries, slots_per_key))
+            .find_map(|&slots_per_key| Self::with_slots(entries, slots_per_key, hash))
     }
 
-    fn with_slots(entries: &[(Value, Value)], slots_per_key: usize) -> Option<Self> {
+    fn with_slots(
+        entries: &[(Value, Value)],
+        slots_per_key: usize,
+        hash: fn(&Rc<str>) -> u32,
+    ) -> Option<Self> {
         let empty = Slot {
             hash: 0,
             position: EMPTY,
@@ -94,9 +108,24 @@ impl Table {
     }
 
     /// Looks up a string key of the object that the table was built for.
-    pub fn get<'a>(&self, object: &'a Object, text: &str) -> Option<&'a Value> {
+    pub fn get<'a>(&self, object: &'a Object, text: &Rc<str>) -> Option<&'a Value> {
+        self.find(object, hash(text), |key| **key == **text)
+    }
+
+    /// [`Table::get`] in a table built with [`hash_address`].
+    #[cfg(feature = "bench-prepared-input")]
+    pub fn get_shared<'a>(&self, object: &'a Object, text: &Rc<str>) -> Option<&'a Value> {
+        self.find(object, hash_address(text), |key| Rc::ptr_eq(key, text))
+    }
+
+    #[inline]
+    fn find<'a>(
+        &self,
+        object: &'a Object,
+        hash: u32,
+        is_key: impl Fn(&Rc<str>) -> bool,
+    ) -> Option<&'a Value> {
         let entries = object.entry_slice()?;
-        let hash = hash(text);
         for at in probe(self.slots.len(), hash) {
             let slot = self.slots.get(at)?;
             if slot.position == EMPTY {
@@ -104,7 +133,7 @@ impl Table {
             }
             if slot.hash == hash {
                 let entry = entries.get(usize::try_from(slot.position).ok()?)?;
-                if matches!(entry.0, Value::String(ref key) if **key == *text) {
+                if matches!(entry.0, Value::String(ref key) if is_key(key)) {
                     return Some(&entry.1);
                 }
             }
@@ -121,7 +150,7 @@ fn probe(length: usize, hash: u32) -> impl Iterator<Item = usize> {
 }
 
 /// Builds the table for each path, if it leads to a large object.
-pub fn build(data: &Value, paths: &[Vec<Value>]) -> Vec<Option<Table>> {
+pub fn build(data: &Value, paths: &[Vec<Value>], hash: fn(&Rc<str>) -> u32) -> Vec<Option<Table>> {
     let mut keys_left = MAX_TOTAL_KEYS;
     let mut build_one = |path: &Vec<Value>| {
         let object = object_at(data, path)?;
@@ -129,7 +158,7 @@ pub fn build(data: &Value, paths: &[Vec<Value>]) -> Vec<Option<Table>> {
             return None;
         }
         keys_left = keys_left.checked_sub(object.len())?;
-        Table::new(object)
+        Table::new(object, hash)
     };
     paths.iter().map(&mut build_one).collect()
 }
@@ -166,7 +195,7 @@ mod tests {
                 .collect();
             keys.extend([Value::from(3), Value::Null, "".into(), "12345678".into()]);
             let object = object(keys.iter().cloned());
-            let table = Table::new(&object).expect("table");
+            let table = Table::new(&object, hash).expect("table");
             keys.extend(["User::\"u\"".into(), "123456789".into(), "1234567".into()]);
             for key in &keys {
                 if let Value::String(ref text) = *key {
@@ -181,8 +210,8 @@ mod tests {
         for count in [64_usize, 131_072] {
             let object = object((0..count).map(|index| format!("User::\"u{index}\"").into()));
             let entries = object.entry_slice().expect("entries");
-            assert!(Table::with_slots(entries, 2).is_none(), "{count}");
-            assert!(Table::new(&object).is_some(), "{count}");
+            assert!(Table::with_slots(entries, 2, hash).is_none(), "{count}");
+            assert!(Table::new(&object, hash).is_some(), "{count}");
         }
     }
 
@@ -191,17 +220,17 @@ mod tests {
         let mut buckets = alloc::collections::BTreeMap::<u32, Vec<Value>>::new();
         let colliding = (0..).find_map(|index| {
             let key = format!("key{index}");
-            let bucket = buckets.entry(hash(&key) & 127).or_default();
+            let bucket = buckets.entry(hash(&key.as_str().into()) & 127).or_default();
             bucket.push(key.into());
             (bucket.len() > MAX_PROBES).then(|| core::mem::take(bucket))
         });
         let colliding = object(colliding.expect("keys").into_iter());
-        assert!(Table::new(&colliding).is_none());
+        assert!(Table::new(&colliding, hash).is_none());
 
         let thawed: Object = (0..20)
             .map(|index| (format!("{index}").into(), Value::Null))
             .collect();
-        assert!(Table::new(&thawed).is_none());
+        assert!(Table::new(&thawed, hash).is_none());
     }
 
     #[test]
@@ -219,8 +248,13 @@ mod tests {
             Vec::from(["large".into(), "1".into()]),
             Vec::new(),
         ];
-        let built: Vec<bool> = build(&data, &paths).iter().map(Option::is_some).collect();
+        let built: Vec<bool> = build(&data, &paths, hash)
+            .iter()
+            .map(Option::is_some)
+            .collect();
         assert_eq!(built, [true, false, false, false, false]);
-        assert!(build(&Value::Undefined, &paths).iter().all(Option::is_none));
+        assert!(build(&Value::Undefined, &paths, hash)
+            .iter()
+            .all(Option::is_none));
     }
 }

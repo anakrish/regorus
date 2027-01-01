@@ -82,6 +82,10 @@ pub struct DerivedPlans {
     /// Paths in `data` where decision plans look up computed keys.
     #[cfg(feature = "bench-fold-inline")]
     pub(crate) data_paths: Vec<Vec<Value>>,
+    /// Strings in the plans, where equal ones are the same allocation. `None`
+    /// if they are not.
+    #[cfg(feature = "bench-prepared-input")]
+    pub(crate) plan_strings: Option<crate::rvm::vm::prepared_input::Strings>,
     #[cfg(any(
         feature = "bench-rule-index",
         feature = "bench-input-slots",
@@ -221,7 +225,13 @@ impl DerivedPlans {
     /// Builds all plans for `program` together with the snapshot they depend on.
     pub(crate) fn build(program: &Program) -> Self {
         #[cfg(feature = "bench-fold-inline")]
-        let (decision_plans, data_paths) = crate::rvm::vm::decision_plan::build_plans(program);
+        let (plans, data_paths) = crate::rvm::vm::decision_plan::build_plans(program);
+        #[cfg(feature = "bench-prepared-input")]
+        let (plans, plan_strings) = {
+            let mut plans = plans;
+            let strings = crate::rvm::vm::decision_plan::share_strings(&mut plans);
+            (plans, strings)
+        };
         Self {
             #[cfg(feature = "bench-rule-index")]
             rule_index_plans: crate::rvm::vm::rule_index::build_plans(program),
@@ -230,9 +240,14 @@ impl DerivedPlans {
             #[cfg(feature = "bench-rule-group-lower")]
             join_plans: crate::rvm::vm::join_rows::build_plans(program),
             #[cfg(feature = "bench-fold-inline")]
-            decision_plans,
+            decision_plans: plans
+                .into_iter()
+                .map(|plan| plan.map(crate::Rc::new))
+                .collect(),
             #[cfg(feature = "bench-fold-inline")]
             data_paths,
+            #[cfg(feature = "bench-prepared-input")]
+            plan_strings,
             source: Some(SourceSnapshot {
                 instructions: program.instructions.clone(),
                 chained_index_params: program.instruction_data.chained_index_params.clone(),

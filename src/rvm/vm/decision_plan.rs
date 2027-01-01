@@ -21,6 +21,8 @@
 //!   instructions need.
 //! - Computed keys in large objects at constant `data` paths are found with
 //!   the hash tables of [`super::data_index`].
+//! - On an input prepared for the VM's data, strings are compared by address (see
+//!   `prepared_input`).
 //! - Definitions of a node that require one `input` path to be one of a few
 //!   strings are indexed on that path. Guards the index answers are dropped.
 //!
@@ -224,6 +226,10 @@ struct Index {
 /// Strings with their symbols, sorted by [`table_order`].
 type SymbolTable = Vec<(Rc<str>, u32)>;
 
+/// Addresses of the same strings with their symbols, sorted.
+#[cfg(feature = "bench-prepared-input")]
+type AddressTable = Vec<(usize, u32)>;
+
 fn table_order(a: &str, b: &str) -> core::cmp::Ordering {
     a.len()
         .cmp(&b.len())
@@ -236,6 +242,9 @@ pub struct Plan {
     constants: Vec<Value>,
     nodes: Vec<Node>,
     tables: Vec<SymbolTable>,
+    /// As `tables`; empty if equal strings in plans can be different allocations.
+    #[cfg(feature = "bench-prepared-input")]
+    address_tables: Vec<AddressTable>,
     root: TermId,
     /// Number of remembered terms.
     slots: usize,
@@ -264,6 +273,10 @@ struct Session<'a, 's> {
     input: &'a Value,
     data: &'a Value,
     data_tables: &'a [Option<Table>],
+    /// Tables by address, if equal strings are always the same allocation
+    /// (see [`super::prepared_input`]).
+    #[cfg(feature = "bench-prepared-input")]
+    shared: Option<&'a [Option<Table>]>,
     arguments: [&'a Value; MAX_ARGUMENTS],
     rule_cache: &'a [(bool, Value)],
     strict: bool,
@@ -287,6 +300,62 @@ const fn guard_passes(value: &Value, mode: GuardMode) -> bool {
         GuardMode::Condition => !matches!(*value, Value::Bool(false) | Value::Undefined),
         GuardMode::Not => matches!(*value, Value::Bool(false) | Value::Undefined),
         GuardMode::NotUndefined => !matches!(*value, Value::Undefined),
+    }
+}
+
+/// The comparison, lookups and membership tests for strings that are equal only
+/// if they are the same allocation.
+#[cfg(feature = "bench-prepared-input")]
+mod shared {
+    use super::{as_text, guard_passes, GuardMode};
+    use crate::{Rc, Value};
+
+    /// Larger sets and objects are searched in order.
+    const MAX_SCANNED: usize = 16;
+
+    pub fn is(value: &Value, text: &Rc<str>) -> bool {
+        as_text(value).is_some_and(|other| Rc::ptr_eq(other, text))
+    }
+
+    pub fn contains(collection: &Value, value: &Value) -> bool {
+        let Some(text) = as_text(value) else {
+            return super::contains(collection, value);
+        };
+        match *collection {
+            Value::Set(ref items) if items.len() <= MAX_SCANNED => {
+                items.iter().any(|item| is(item, text))
+            }
+            Value::Array(ref items) => items.iter().any(|item| is(item, text)),
+            _ => super::contains(collection, value),
+        }
+    }
+
+    pub fn lookup<'a>(container: &'a Value, key: &Value) -> &'a Value {
+        if let (&Value::Object(ref object), Some(text)) = (container, as_text(key)) {
+            if let Some(entries) = object.entry_slice() {
+                if entries.len() <= MAX_SCANNED {
+                    return entries
+                        .iter()
+                        .find(|entry| is(&entry.0, text))
+                        .map_or(&Value::Undefined, |entry| &entry.1);
+                }
+            }
+        }
+        super::lookup(container, key)
+    }
+
+    pub fn any_key(container: &Value, keys: &Value) -> bool {
+        match (container, keys) {
+            (&Value::Object(ref entries), &Value::Set(ref all)) if entries.len() < all.len() => {
+                entries.iter().any(|(key, value)| {
+                    guard_passes(value, GuardMode::Condition) && contains(keys, key)
+                })
+            }
+            (&Value::Object(_), &Value::Set(ref keys)) => keys
+                .iter()
+                .any(|key| guard_passes(lookup(container, key), GuardMode::Condition)),
+            _ => super::any_key(container, keys),
+        }
     }
 }
 
@@ -359,6 +428,76 @@ impl<'a> Session<'a, '_> {
         Ok(value)
     }
 
+    #[cfg(feature = "bench-prepared-input")]
+    const fn is_shared(&self) -> bool {
+        self.shared.is_some()
+    }
+
+    #[cfg_attr(not(feature = "bench-prepared-input"), allow(clippy::unused_self))]
+    fn lookup(&self, container: &'a Value, key: &Value) -> &'a Value {
+        #[cfg(feature = "bench-prepared-input")]
+        if self.is_shared() {
+            return shared::lookup(container, key);
+        }
+        lookup(container, key)
+    }
+
+    fn lookup_data(&self, container: &'a Value, key: &Value, table: u16) -> &'a Value {
+        let (&Value::Object(ref object), &Value::String(ref text)) = (container, key) else {
+            return lookup(container, key);
+        };
+        let table = usize::from(table);
+        #[cfg(feature = "bench-prepared-input")]
+        if let Some(&Some(ref table)) = self.shared.and_then(|tables| tables.get(table)) {
+            return table.get_shared(object, text).unwrap_or(&Value::Undefined);
+        }
+        match self.data_tables.get(table) {
+            Some(&Some(ref table)) => table.get(object, text).unwrap_or(&Value::Undefined),
+            _ => self.lookup(container, key),
+        }
+    }
+
+    #[cfg_attr(not(feature = "bench-prepared-input"), allow(clippy::unused_self))]
+    fn contains(&self, collection: &Value, value: &Value) -> bool {
+        #[cfg(feature = "bench-prepared-input")]
+        if self.is_shared() {
+            return shared::contains(collection, value);
+        }
+        contains(collection, value)
+    }
+
+    #[cfg_attr(not(feature = "bench-prepared-input"), allow(clippy::unused_self))]
+    fn any_key(&self, container: &Value, keys: &Value) -> bool {
+        #[cfg(feature = "bench-prepared-input")]
+        if self.is_shared() {
+            return shared::any_key(container, keys);
+        }
+        any_key(container, keys)
+    }
+
+    fn symbol_of(&self, text: &Rc<str>, table: u32) -> Result<Option<u32>, Stop> {
+        #[cfg(feature = "bench-prepared-input")]
+        if self.is_shared() {
+            if let Some(table) = at(&self.plan.address_tables, table) {
+                let address = address_of(text);
+                let found = match table.len() {
+                    0..=8 => table.iter().find(|entry| entry.0 == address),
+                    _ => table
+                        .binary_search_by_key(&address, |entry| entry.0)
+                        .ok()
+                        .and_then(|position| table.get(position)),
+                };
+                return Ok(found.map(|entry| entry.1));
+            }
+        }
+        let table = at(&self.plan.tables, table).ok_or(Stop::Fallback)?;
+        Ok(table
+            .binary_search_by(|entry| table_order(&entry.0, text))
+            .ok()
+            .and_then(|position| table.get(position))
+            .map(|entry| entry.1))
+    }
+
     fn compute(&mut self, op: Op) -> Result<&'a Value, Stop> {
         Ok(match op {
             Op::Index { container, key } => {
@@ -367,7 +506,7 @@ impl<'a> Session<'a, '_> {
                     return Ok(&Value::Undefined);
                 }
                 let key = self.value(key)?;
-                lookup(container, key)
+                self.lookup(container, key)
             }
             Op::DataIndex {
                 container,
@@ -379,12 +518,7 @@ impl<'a> Session<'a, '_> {
                     return Ok(&Value::Undefined);
                 }
                 let key = self.value(key)?;
-                match (container, key, self.data_tables.get(usize::from(table))) {
-                    (&Value::Object(ref object), &Value::String(ref text), Some(Some(table))) => {
-                        table.get(object, text).unwrap_or(&Value::Undefined)
-                    }
-                    _ => lookup(container, key),
-                }
+                self.lookup_data(container, key, table)
             }
             Op::Compare {
                 comparison,
@@ -405,6 +539,13 @@ impl<'a> Session<'a, '_> {
                 {
                     return Err(Stop::Error);
                 }
+                #[cfg(feature = "bench-prepared-input")]
+                if self.is_shared() && !comparison.is_ordering() {
+                    if let (Some(left), Some(right)) = (as_text(left), as_text(right)) {
+                        let is_equal = Rc::ptr_eq(left, right);
+                        return Ok(boolean(is_equal == (comparison == Comparison::Eq)));
+                    }
+                }
                 let order = compare_unchecked(left, right, !comparison.is_ordering());
                 boolean(match comparison {
                     Comparison::Eq => order.is_eq(),
@@ -424,7 +565,7 @@ impl<'a> Session<'a, '_> {
                 if is_undefined(value) {
                     return Ok(&Value::Undefined);
                 }
-                boolean(contains(collection, value))
+                boolean(self.contains(collection, value))
             }
             Op::Not(operand) => boolean(guard_passes(self.value(operand)?, GuardMode::Not)),
             Op::Either { first, second } => boolean(
@@ -433,7 +574,8 @@ impl<'a> Session<'a, '_> {
             ),
             Op::AnyKey { container, keys } => {
                 let container = self.value(container)?;
-                boolean(any_key(container, self.value(keys)?))
+                let keys = self.value(keys)?;
+                boolean(self.any_key(container, keys))
             }
             Op::Call(node) => {
                 let node = at(&self.plan.nodes, node).ok_or(Stop::Fallback)?;
@@ -490,14 +632,7 @@ impl<'a> Session<'a, '_> {
             Some((table, symbol)) if table == index.table => symbol,
             _ => {
                 let symbol = match *self.value(index.key)? {
-                    Value::String(ref text) => {
-                        let table = at(&self.plan.tables, index.table).ok_or(Stop::Fallback)?;
-                        table
-                            .binary_search_by(|entry| table_order(&entry.0, text))
-                            .ok()
-                            .and_then(|position| table.get(position))
-                            .map(|entry| entry.1)
-                    }
+                    Value::String(ref text) => self.symbol_of(text, index.table)?,
                     _ => None,
                 };
                 self.symbol = Some((index.table, symbol));
@@ -683,6 +818,10 @@ impl RegoVM {
             input: &self.input,
             data: &self.data,
             data_tables: &self.data_tables,
+            // Arguments and cached results can hold strings made at run time.
+            #[cfg(feature = "bench-prepared-input")]
+            shared: (self.input_is_prepared && call.is_none() && self.rule_cache.is_empty())
+                .then_some(self.address_tables.as_slice()),
             arguments,
             rule_cache: &self.rule_cache,
             strict: self.strict_builtin_errors,
@@ -1802,6 +1941,8 @@ impl<'p> Builder<'p> {
             constants: self.constants,
             nodes: self.nodes,
             tables,
+            #[cfg(feature = "bench-prepared-input")]
+            address_tables: Vec::new(),
             root,
             slots: usize::try_from(next_slot).ok()?,
             cached_rules,
@@ -2131,8 +2272,8 @@ fn plan_rule(
 /// Builds plans for the supported rules and functions that are called from
 /// entry points or from rules without a plan. Also returns the paths in `data`
 /// that the plans use tables for.
-pub fn build_plans(program: &Program) -> (Vec<Option<Rc<Plan>>>, Vec<Vec<Value>>) {
-    let mut plans = vec![None; program.rule_infos.len()];
+pub fn build_plans(program: &Program) -> (Vec<Option<Plan>>, Vec<Vec<Value>>) {
+    let mut plans: Vec<Option<Plan>> = program.rule_infos.iter().map(|_| None).collect();
     let Some(call_chain) = longest_call_chain(program) else {
         return (plans, Vec::new());
     };
@@ -2178,12 +2319,39 @@ pub fn build_plans(program: &Program) -> (Vec<Option<Rc<Plan>>>, Vec<Vec<Value>>
             pending.extend(code.filter_map(callee_at));
         }
         if let Some(entry) = plans.get_mut(usize::from(rule)) {
-            *entry = plan.map(Rc::new);
+            *entry = plan;
         }
     }
     let mut paths: Vec<_> = paths.into_iter().collect();
     paths.sort_unstable_by_key(|path| path.1);
     (plans, paths.into_iter().map(|path| path.0).collect())
+}
+
+#[cfg(feature = "bench-prepared-input")]
+fn address_of(text: &Rc<str>) -> usize {
+    Rc::as_ptr(text).cast::<u8>().addr()
+}
+
+/// Makes equal strings in all plans the same allocation. Returns these strings,
+/// or `None` if there are too many.
+#[cfg(feature = "bench-prepared-input")]
+pub fn share_strings(plans: &mut [Option<Plan>]) -> Option<super::prepared_input::Strings> {
+    let mut strings = super::prepared_input::Strings::default();
+    for plan in plans.iter_mut().flatten() {
+        for constant in &mut plan.constants {
+            *constant = strings.share_all(constant).ok()?;
+        }
+        for table in &mut plan.tables {
+            let mut addresses = AddressTable::with_capacity(table.len());
+            for &mut (ref mut text, symbol) in table {
+                *text = strings.share(text).ok()?;
+                addresses.push((address_of(text), symbol));
+            }
+            addresses.sort_unstable();
+            plan.address_tables.push(addresses);
+        }
+    }
+    Some(strings)
 }
 
 // Builds with enforced allocator limits have no derived plans.

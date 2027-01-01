@@ -94,6 +94,18 @@ impl Setup {
         let by_name = vm.execute_entry_point_by_name(ENTRY);
         assert_eq!(by_name, outcome.result, "by name, input {input}");
         assert_eq!(vm.executed_instructions, outcome.executed);
+        #[cfg(feature = "bench-prepared-input")]
+        {
+            let prepared = vm.prepare_input(input.clone());
+            assert_eq!(prepared.as_value(), input);
+            vm.set_prepared_input(&prepared);
+            assert_eq!(vm.execute(), outcome.result, "prepared, input {input}");
+            assert_eq!(vm.executed_instructions, outcome.executed);
+            assert_eq!(visible_state(&vm), outcome.state);
+            // Leaves the state to compare below.
+            let by_name = vm.execute_entry_point_by_name(ENTRY);
+            assert_eq!(by_name, outcome.result, "prepared, input {input}");
+        }
         Outcome {
             state: [outcome.state, visible_state(&vm)].concat(),
             ..outcome
@@ -1285,5 +1297,131 @@ fn random_policies_match_original() {
         assert!(planned > 120, "{planned} policies with plans");
         assert!(cheaper > 750, "{cheaper} cheaper runs");
         assert!(values.len() > 7, "{values:?}");
+    }
+}
+
+#[cfg(feature = "bench-prepared-input")]
+mod prepared_input {
+    use super::*;
+    use crate::value::{Object, Set};
+    use crate::Rc;
+
+    fn run(vm: &mut RegoVM, input: &crate::rvm::vm::PreparedInput) -> Value {
+        vm.set_prepared_input(input);
+        vm.execute().expect("result")
+    }
+
+    fn text(value: &Value) -> &Rc<str> {
+        let Value::String(ref text) = *value else {
+            unreachable!("{value}")
+        };
+        text
+    }
+
+    #[test]
+    fn prepared_values_are_equal_and_share_strings() {
+        let program = compile("package p\nallow := data.t[input.k]\n");
+        let vm = SETUPS[0].vm(&program, &json(r#"{"t": {"known": 1}, "list": ["known"]}"#));
+        let set: Set = ["known".into(), "b".into(), Value::from(1), json("[\"b\"]")]
+            .into_iter()
+            .collect();
+        let input: Object = [
+            (
+                "known".into(),
+                json(r#"["known", "only here", "only here", ""]"#),
+            ),
+            (
+                Value::from(1.5),
+                json(r#"[9007199254740992, 9007199254740992.0, 1e2, 1]"#),
+            ),
+            (json(r#"{"known": null}"#), set.into_value()),
+            (Value::Null, TRUE),
+        ]
+        .into_iter()
+        .collect();
+        let input = input.into_value();
+        let prepared = vm.prepare_input(input.clone());
+        assert_eq!(*prepared.as_value(), input);
+        // Includes the order and the representation of numbers.
+        let value = prepared.into_value();
+        assert_eq!(format!("{value:?}"), format!("{input:?}"));
+        assert_eq!(value.to_json_str().ok(), input.to_json_str().ok());
+
+        let list = &value["known"];
+        let object = value.as_object().expect("object");
+        let key = object.keys().find(|key| **key == "known".into());
+        assert!(Rc::ptr_eq(text(key.expect("key")), text(&list[0])));
+        assert!(Rc::ptr_eq(text(&vm.data["list"][0]), text(&list[0])));
+        assert!(Rc::ptr_eq(text(&list[1]), text(&list[2])));
+    }
+
+    /// Strings of an input prepared for other data are other allocations.
+    #[test]
+    fn inputs_prepared_for_another_domain_are_ordinary_inputs() {
+        let policy = "package p\nimport rego.v1\ndefault allow := false\nallow if { input.a == data.b; input.c in {\"x\", \"y\"}; data.t[input.a] }\n";
+        let data = || json(r#"{"b": "same", "t": {"same": true}}"#);
+        let (program, other) = (compile(policy), compile(policy));
+        let mut vm = SETUPS[0].vm(&program, &data());
+        let prepared = vm.prepare_input(json(r#"{"a": "same", "c": "x"}"#));
+        assert_eq!(run(&mut vm, &prepared), TRUE);
+        assert!(vm.input_is_prepared);
+
+        vm.set_data(data()).expect("data");
+        assert!(!vm.input_is_prepared);
+        assert_eq!(vm.execute(), Ok(TRUE));
+        assert_eq!(run(&mut vm, &prepared), TRUE);
+        let prepared = vm.prepare_input(prepared.into_value());
+        assert_eq!(run(&mut vm, &prepared), TRUE);
+        vm.load_program(other.clone());
+        assert_eq!(vm.execute(), Ok(TRUE));
+        assert_eq!(run(&mut vm, &prepared), TRUE);
+
+        let mut other_vm = SETUPS[0].vm(&other, &data());
+        assert_eq!(run(&mut other_vm, &prepared), TRUE);
+        assert!(!other_vm.input_is_prepared);
+        let unused = other_vm.prepare_input(json("{}"));
+        other_vm.set_prepared_input(&unused);
+        other_vm.set_input(prepared.into_value());
+        assert_eq!(other_vm.execute(), Ok(TRUE));
+    }
+
+    /// Code without a plan passes strings it has made to functions with one.
+    #[test]
+    fn strings_made_at_run_time_are_compared_by_text() {
+        let policy = r#"
+package p
+import rego.v1
+name := concat("", ["a", input.suffix])
+is_input(x) if x == input.name
+is_data(x) if data.names[x]
+is_rule(x) if x == name
+allow := [is_input(name), is_data(name), is_rule("ab"), name == input.name] if name
+"#;
+        let data = r#"{"names": {"ab": true}}"#;
+        let input = r#"{"name": "ab", "suffix": "b"}"#;
+        let results = check(policy, data, &[input]);
+        assert_eq!(results, [json("[true, true, true, true]")]);
+    }
+
+    #[test]
+    fn documents_over_the_limits_are_not_rewritten() {
+        let deep = (0..70).fold(json("\"end\""), |value, _| Value::from(Vec::from([value])));
+        let document = |key: &str| {
+            let object: Object = [(key.into(), "same".into()), ("deep".into(), deep.clone())]
+                .into_iter()
+                .collect();
+            object.into_value()
+        };
+        let program = compile("package p\nallow := input.a == data.b\n");
+        let (deep_data, data) = (document("b"), json(r#"{"b": "same"}"#));
+        for (data, is_shared) in [(deep_data, false), (data, true)] {
+            let mut vm = SETUPS[0].vm(&program, &data);
+            let input = vm.prepare_input(document("a"));
+            assert_eq!(run(&mut vm, &input), TRUE);
+            assert!(!vm.input_is_prepared);
+            let input = vm.prepare_input(json(r#"{"a": "same"}"#));
+            assert_eq!(run(&mut vm, &input), TRUE);
+            assert_eq!(vm.input_is_prepared, is_shared);
+        }
     }
 }

@@ -6,6 +6,7 @@ use crate::rvm::program::{Program, RuleType};
 use crate::value::Set;
 use crate::{Rc, Value};
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::mem;
 
@@ -18,6 +19,14 @@ mod fields;
 mod paths;
 use fields::Field;
 use paths::PathChecks;
+
+const MAX_ENTRY_PLAN_INSTRUCTIONS: usize = 4096;
+
+pub(super) enum RepeatEntry {
+    Ineligible,
+    Declined,
+    Finished(Result<Value>),
+}
 
 /// Verified against the actual program on load. The program is shared and
 /// cannot be edited while installed in the VM.
@@ -122,12 +131,14 @@ impl InputChecks {
             return None;
         }
 
-        let (groups, remainder) = prefix.as_chunks::<4>();
-        if groups.is_empty() || !remainder.is_empty() {
+        if prefix.is_empty() {
             return None;
         }
-        let mut tests = Vec::with_capacity(groups.len());
-        for group in groups {
+        let mut tests = Vec::with_capacity(prefix.len().checked_div(4)?);
+        let mut remaining = prefix;
+        while !remaining.is_empty() {
+            let (group, next_group) = remaining.split_first_chunk::<4>()?;
+            remaining = next_group;
             let &[IndexLiteral {
                 dest: leaf,
                 container,
@@ -274,12 +285,18 @@ impl EntryPlan {
             remaining: Vec::new(),
             early_exit: rule.early_exit_on_first_success,
         };
+        // Public programs can point several definitions at the same body.
+        // Reject those rather than scanning or retaining the same plan twice.
+        let mut seen = BTreeSet::new();
+        let mut budget = MAX_ENTRY_PLAN_INSTRUCTIONS;
+        let mut can_fuse = true;
         for (index, definition) in rule.definitions.iter().enumerate() {
             let &[init_pc] = definition.as_slice() else {
                 return None;
             };
             if rule.result_reg >= rule.num_registers
                 || init_pc < 2
+                || !seen.insert(init_pc)
                 || rule
                     .destructuring_blocks
                     .get(index)
@@ -297,12 +314,17 @@ impl EntryPlan {
             let instructions = program
                 .instructions
                 .get(usize::try_from(start_pc).ok()?..)?;
-            let end = instructions.iter().position(|&op| !straight_line(op))?;
+            budget = budget.checked_sub(1)?; // RuleInit
+            let end = instructions
+                .iter()
+                .take(budget)
+                .position(|&op| !straight_line(op))?;
             if !matches!(instructions.get(end), Some(&RuleReturn {})) {
                 return None;
             }
             let instructions = instructions.get(..=end)?;
-            let checks =
+            budget = budget.checked_sub(instructions.len())?;
+            let checks = if can_fuse {
                 InputChecks::build(program, instructions, rule.result_reg, rule.num_registers)
                     .map(Checks::Input)
                     .or_else(|| {
@@ -313,7 +335,17 @@ impl EntryPlan {
                             rule.num_registers,
                         )
                         .map(Checks::Paths)
-                    });
+                    })
+            } else {
+                None
+            };
+            if can_fuse && checks.is_none() {
+                can_fuse = false;
+                extended.checks = None;
+                for planned in &mut extended.remaining {
+                    planned.checks = None;
+                }
+            }
             let body = Body {
                 init_pc,
                 start_pc,
@@ -331,13 +363,6 @@ impl EntryPlan {
             } else {
                 extended.remaining.push(Definition { body, checks });
             }
-        }
-        if extended
-            .remaining
-            .iter()
-            .any(|definition| definition.checks.is_none())
-        {
-            extended.checks = None;
         }
         if plan.call.multiple || extended.checks.is_some() {
             plan.extended = Some(Box::new(extended));
@@ -442,18 +467,22 @@ impl RegoVM {
         })
     }
 
-    pub(super) fn try_repeat_fused_entry(&mut self) -> Option<Result<Value>> {
-        let plan = self.usable_entry_plan()?;
+    pub(super) fn try_repeat_fused_entry(&mut self) -> RepeatEntry {
+        let Some(plan) = self.usable_entry_plan() else {
+            return RepeatEntry::Ineligible;
+        };
         if self.effective_execution_timer_config().is_some() {
-            return None;
+            return RepeatEntry::Ineligible;
         }
-        let (succeeded, cost) = self.fused_entry_result()?;
+        let Some((succeeded, cost)) = self.fused_entry_result() else {
+            return RepeatEntry::Declined;
+        };
 
         // A fused run only writes its dispatch result; its stacks and caches
         // are still clean. Other execution paths invalidate this state.
         #[cfg(feature = "explanations")]
         self.explain_reset_identity();
-        Some(
+        RepeatEntry::Finished(
             self.finish_fused_entry(plan, succeeded, cost)
                 .inspect(|value| {
                     self.execution_state = ExecutionState::Completed {
@@ -486,9 +515,15 @@ impl RegoVM {
         Ok(value)
     }
 
-    pub(super) fn execute_fast_entry(&mut self, plan: EntryCall) -> Result<Value> {
-        if let Some((succeeded, cost)) = self.fused_entry_result() {
-            return self.finish_fused_entry(plan, succeeded, cost);
+    pub(super) fn execute_fast_entry(
+        &mut self,
+        plan: EntryCall,
+        try_fusion: bool,
+    ) -> Result<Value> {
+        if try_fusion {
+            if let Some((succeeded, cost)) = self.fused_entry_result() {
+                return self.finish_fused_entry(plan, succeeded, cost);
+            }
         }
         self.charge_instruction()?; // CallRule at pc 0
         let value = if let Some(body) = plan.body {
@@ -611,6 +646,7 @@ mod tests {
         assert_eq!(fast.memory_check_count, plain.memory_check_count);
         assert_eq!(fast.get_pc(), plain.get_pc());
         assert_eq!(fast.get_registers(), plain.get_registers());
+        assert_eq!(fast.execution_state, plain.execution_state);
         result.ok()
     }
 
@@ -890,6 +926,156 @@ allow if { input.action == "read"; data.ancestors[input.group].admin }"#,
     }
 
     #[test]
+    fn entry_planning_declines_duplicates_and_caps_total_body_size() {
+        use super::{Instruction, MAX_ENTRY_PLAN_INSTRUCTIONS};
+
+        let program = compile("allow if input.action == \"read\"", &["data.p.allow"]);
+        let mut repeated = (*program).clone();
+        let definitions =
+            crate::Rc::make_mut(&mut repeated.rule_infos.first_mut().unwrap().definitions);
+        definitions.push(definitions.first().unwrap().clone());
+        let (mut fast, mut plain) = pair(Arc::new(repeated), false);
+        let input = Value::from_json_str(r#"{"action":"read"}"#).unwrap();
+        check_limits(&mut fast, &mut plain, input.clone(), Value::Bool(true));
+
+        let mut oversized = (*program).clone();
+        // Leave the first definition intact and append a distinct second body.
+        let pc = u32::try_from(oversized.instructions.len()).unwrap();
+        let rule = oversized.rule_infos.first_mut().unwrap();
+        crate::Rc::make_mut(&mut rule.definitions).push(alloc::vec![pc]);
+        oversized.instructions.push(Instruction::RuleInit {
+            result_reg: rule.result_reg,
+            rule_index: 0,
+        });
+        oversized.instructions.resize(
+            MAX_ENTRY_PLAN_INSTRUCTIONS.saturating_add(2),
+            Instruction::LoadBool {
+                dest: rule.result_reg,
+                value: true,
+            },
+        );
+        oversized.instructions.push(Instruction::RuleReturn {});
+        let (mut fast, mut plain) = pair(Arc::new(oversized), false);
+        assert_eq!(
+            compare(&mut fast, &mut plain, input),
+            Some(Value::Bool(true))
+        );
+    }
+
+    #[test]
+    fn mixed_definitions_discard_all_fusion_checks() {
+        let (mut fast, mut plain) = pair(
+                compile(
+                    "allow if data.flags.first\nallow if { x := input.n < 1 }\nallow if data.flags.last",
+                    &["data.p.allow"],
+                ),
+                true,
+            );
+        let extended = fast.entry_plan.as_ref().unwrap().extended.as_ref().unwrap();
+        assert!(extended.checks.is_none());
+        assert!(extended.remaining.iter().all(|body| body.checks.is_none()));
+        let input = Value::from_json_str(r#"{"n":"invalid"}"#).unwrap();
+        for vm in [&mut fast, &mut plain] {
+            vm.set_strict_builtin_errors(true);
+            vm.set_data(Value::from_json_str(r#"{"flags":{"last":true}}"#).unwrap())
+                .unwrap();
+        }
+        check_limits(&mut fast, &mut plain, input, Value::Bool(true));
+    }
+
+    #[test]
+    fn strict_comparison_in_later_definition_preserves_earlier_success() {
+        let program = compile("allow if input.ok\nallow if input.n < 1", &["data.p.allow"]);
+        let input = Value::from_json_str(r#"{"ok":true,"n":"invalid"}"#).unwrap();
+        let mut costs = alloc::vec![];
+        for early_exit in [true, false] {
+            let mut program = (*program).clone();
+            program
+                .rule_infos
+                .first_mut()
+                .unwrap()
+                .early_exit_on_first_success = early_exit;
+            let (mut fast, mut plain) = pair(Arc::new(program), true);
+            // Warm the repeat path before the mixed-type comparison.
+            let numeric = Value::from_json_str(r#"{"ok":true,"n":0}"#).unwrap();
+            for vm in [&mut fast, &mut plain] {
+                vm.set_strict_builtin_errors(true);
+            }
+            assert_eq!(
+                compare(&mut fast, &mut plain, numeric),
+                Some(Value::Bool(true))
+            );
+            assert!(fast.repeat_fused_entry);
+            assert_eq!(
+                compare(&mut fast, &mut plain, input.clone()),
+                Some(Value::Bool(true))
+            );
+            assert_eq!(fast.repeat_fused_entry, early_exit);
+            costs.push(fast.executed_instructions);
+            check_limits(&mut fast, &mut plain, input.clone(), Value::Bool(true));
+        }
+        assert!(costs.first().unwrap() < costs.last().unwrap());
+    }
+
+    #[test]
+    fn unused_comparison_is_not_fused_in_strict_mode() {
+        let (mut fast, mut plain) = pair(
+            compile("allow if { x := input.n < 1 }", &["data.p.allow"]),
+            true,
+        );
+        let plan = fast.entry_plan.as_ref().unwrap();
+        assert!(plan.input_checks.is_none() && plan.extended.is_none());
+        for vm in [&mut fast, &mut plain] {
+            vm.set_strict_builtin_errors(true);
+        }
+        check_limits(
+            &mut fast,
+            &mut plain,
+            Value::from_json_str(r#"{"n":"invalid"}"#).unwrap(),
+            Value::Undefined,
+        );
+    }
+
+    #[test]
+    fn path_comparisons_and_array_index_without_default_match_limits() {
+        let program = compile(
+            "allow if { input.n > 1; input.n <= 3; data.list[0] == 7 }",
+            &["data.p.allow"],
+        );
+        let (mut fast, mut plain) = pair(program.clone(), true);
+        assert!(
+            matches!(
+                fast.entry_plan
+                    .as_ref()
+                    .unwrap()
+                    .extended
+                    .as_ref()
+                    .and_then(|plan| plan.checks.as_ref()),
+                Some(&super::Checks::Paths(_))
+            ),
+            "{:?}",
+            program.instructions
+        );
+        for (data, input, expected) in [
+            (r#"{"list":[7]}"#, r#"{"n":2}"#, Value::Bool(true)),
+            (r#"{"list":[7]}"#, r#"{"n":1}"#, Value::Undefined),
+            (r#"{"list":[7]}"#, r#"{"n":4}"#, Value::Undefined),
+            (r#"{"list":[8]}"#, r#"{"n":2}"#, Value::Undefined),
+            (r#"{"list":[]}"#, r#"{"n":2}"#, Value::Undefined),
+        ] {
+            let data = Value::from_json_str(data).unwrap();
+            for vm in [&mut fast, &mut plain] {
+                vm.set_data(data.clone()).unwrap();
+            }
+            check_limits(
+                &mut fast,
+                &mut plain,
+                Value::from_json_str(input).unwrap(),
+                expected,
+            );
+        }
+    }
+    #[test]
     fn fused_paths_preserve_typed_comparisons_and_strict_errors() {
         let (mut fast, mut plain) = pair(
             compile(
@@ -974,20 +1160,83 @@ allow if { data.entities[input.principal].age >= 18; input.context.count < 100 }
     }
 
     #[test]
-    fn depth_and_suspendable_modes_use_ordinary_execution() {
-        let (mut fast, mut plain) = pair(compile("allow := 42", &["data.p.allow"]), true);
-        for vm in [&mut fast, &mut plain] {
-            vm.set_max_native_rule_call_depth(0);
-        }
-        assert_eq!(compare(&mut fast, &mut plain, Value::Null), None);
-
+    fn warmed_entry_falls_back_on_mode_depth_and_program_changes() {
+        let (mut fast, mut plain) = pair(compile("allow if input.ok", &["data.p.allow"]), true);
+        let input = Value::from_json_str(r#"{"ok":true}"#).unwrap();
+        assert_eq!(
+            compare(&mut fast, &mut plain, input.clone()),
+            Some(Value::Bool(true))
+        );
+        assert!(fast.repeat_fused_entry);
         for vm in [&mut fast, &mut plain] {
             vm.set_execution_mode(ExecutionMode::Suspendable);
         }
         assert_eq!(
-            compare(&mut fast, &mut plain, Value::Null),
-            Some(Value::from(42))
+            compare(&mut fast, &mut plain, input.clone()),
+            Some(Value::Bool(true))
         );
+        assert!(!fast.repeat_fused_entry);
+        for vm in [&mut fast, &mut plain] {
+            vm.set_execution_mode(ExecutionMode::RunToCompletion);
+        }
+        assert_eq!(
+            compare(&mut fast, &mut plain, input.clone()),
+            Some(Value::Bool(true))
+        );
+        assert!(fast.repeat_fused_entry);
+        let depth = fast.max_native_rule_call_depth();
+        for vm in [&mut fast, &mut plain] {
+            vm.set_max_native_rule_call_depth(0);
+        }
+        assert_eq!(compare(&mut fast, &mut plain, input.clone()), None);
+        assert!(!fast.repeat_fused_entry);
+        for vm in [&mut fast, &mut plain] {
+            vm.set_max_native_rule_call_depth(depth);
+        }
+        assert_eq!(
+            compare(&mut fast, &mut plain, input.clone()),
+            Some(Value::Bool(true))
+        );
+        assert!(fast.repeat_fused_entry);
+        let unsupported = compile("allow := 1 if input.ok else := 2", &["data.p.allow"]);
+        fast.load_program(unsupported.clone());
+        plain.load_program(unsupported);
+        assert!(fast.entry_plan.is_none());
+        assert!(!fast.repeat_fused_entry);
+        assert_eq!(compare(&mut fast, &mut plain, input), Some(Value::from(1)));
+    }
+
+    #[cfg(feature = "explanations")]
+    #[test]
+    fn enabling_explanations_after_a_fused_run_restores_call_events() {
+        use crate::explain::{CallStartEvent, ExplanationRecorder, HookContext};
+        use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        struct Recorder(Arc<AtomicUsize>);
+        impl ExplanationRecorder for Recorder {
+            fn call_start(&mut self, _: &HookContext, _: &CallStartEvent) {
+                self.0.fetch_add(1, Relaxed);
+            }
+        }
+
+        let (mut fast, mut plain) = pair(compile("allow if input.ok", &["data.p.allow"]), true);
+        let input = Value::from_json_str(r#"{"ok":true}"#).unwrap();
+        assert_eq!(
+            compare(&mut fast, &mut plain, input.clone()),
+            Some(Value::Bool(true))
+        );
+        assert!(fast.repeat_fused_entry);
+        let fast_calls = Arc::new(AtomicUsize::new(0));
+        let plain_calls = Arc::new(AtomicUsize::new(0));
+        fast.set_explanation_recorder(alloc::boxed::Box::new(Recorder(fast_calls.clone())));
+        plain.set_explanation_recorder(alloc::boxed::Box::new(Recorder(plain_calls.clone())));
+        assert_eq!(
+            compare(&mut fast, &mut plain, input),
+            Some(Value::Bool(true))
+        );
+        assert!(!fast.repeat_fused_entry);
+        assert_eq!(fast_calls.load(Relaxed), 1);
+        assert_eq!(fast_calls.load(Relaxed), plain_calls.load(Relaxed));
     }
 
     #[test]

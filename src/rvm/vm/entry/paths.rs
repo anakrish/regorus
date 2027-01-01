@@ -216,18 +216,19 @@ impl PathChecks {
                             LiteralOrRegister::Literal(idx) => {
                                 Key::Literal(Field::new(literal(idx)?))
                             }
-                            LiteralOrRegister::Register(reg) => {
-                                let Register::Path(ref key) = *read(reg)? else {
-                                    return None;
-                                };
-                                let &[Key::Literal(ref key_literal)] = key.keys.as_slice() else {
-                                    return None;
-                                };
-                                if key.from_data {
-                                    return None;
+                            LiteralOrRegister::Register(reg) => match *read(reg)? {
+                                Register::Literal(ref value) => {
+                                    Key::Literal(Field::new(value.clone()))
                                 }
-                                Key::Input(key_literal.clone())
-                            }
+                                Register::Path(ref key) if !key.from_data => {
+                                    let &[Key::Literal(ref key_literal)] = key.keys.as_slice()
+                                    else {
+                                        return None;
+                                    };
+                                    Key::Input(key_literal.clone())
+                                }
+                                _ => return None,
+                            },
                         };
                         base.keys.push(key);
                     }

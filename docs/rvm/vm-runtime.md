@@ -82,13 +82,17 @@ rule when the VM loads the program. `execute()` can then bypass general rule
 call and cache setup for default-only rules and complete rules with one
 straight-line body per definition. It evaluates definitions in order,
 preserving conflict handling and the compiler's early-exit flag.
+Planning declines repeated body addresses and bounds the total number of
+body instructions it examines. Guard fusion is kept only when every
+definition can use it.
 For verified guards with a constant true result, the plan can borrow short
 input and data paths, including an input field used as an index, and fuse
 the result epilogue. It charges the exact executed prefix, falling back to
 individual instructions for tight budgets or strict comparison errors.
 After a fused run, the next eligible execution can reuse the clean registers,
 stacks, and caches. It still checks the current timer configuration before
-skipping setup. Literal data prefixes are rebound after `set_data` succeeds
+skipping setup. If fusion declines, execution uses bytecode without retrying
+fusion. Literal data prefixes are rebound after `set_data` succeeds
 or a program is loaded. For frozen objects, a learned field position is
 used only if the key at that position matches the requested key.
 The bytecode is unchanged. Indexed rule dispatch, unsupported rules,

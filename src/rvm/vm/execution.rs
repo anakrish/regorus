@@ -344,11 +344,16 @@ impl RegoVM {
 
     fn execute_run_to_completion(&mut self) -> Result<Value> {
         #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
-        if self.repeat_fused_entry {
-            if let Some(result) = self.try_repeat_fused_entry() {
-                return result;
+        let try_fusion = if self.repeat_fused_entry {
+            use super::entry::RepeatEntry;
+            match self.try_repeat_fused_entry() {
+                RepeatEntry::Finished(result) => return result,
+                RepeatEntry::Declined => false,
+                RepeatEntry::Ineligible => true,
             }
-        }
+        } else {
+            true
+        };
         let result = (|| {
             self.reset_run_to_completion_state()?;
             self.reset_execution_timer_state();
@@ -361,7 +366,7 @@ impl RegoVM {
             self.check_initial_memory_limit()?;
             #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
             if let Some(plan) = self.usable_entry_plan() {
-                return self.execute_fast_entry(plan);
+                return self.execute_fast_entry(plan, try_fusion);
             }
             self.jump_to(0_u32)
                 .map_err(|err| self.apply_memory_budget_precedence(err))

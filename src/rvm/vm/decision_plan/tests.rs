@@ -862,7 +862,7 @@ fn planned_entry_points_leave_no_state_behind() {
     let traces = [&program, &original].map(|program| {
         let mut vm = SETUPS[0].vm(program, &json("{}"));
         let mut trace = Vec::new();
-        for round in 0..24 {
+        for round in 0..420 {
             vm.set_input(inputs.get(round % 3).expect("input").clone());
             vm.set_step_mode(round % 4 == 1);
             vm.set_execution_mode(match round % 5 {
@@ -875,6 +875,9 @@ fn planned_entry_points_leave_no_state_behind() {
                 check_interval: NonZeroU32::MIN,
             });
             vm.set_execution_timer_config(timer);
+            if round % 11 == 4 {
+                vm.set_base_register_count(8 + round % 3);
+            }
             let result = match round % 2 {
                 0 => vm.execute(),
                 _ => vm.execute_entry_point_by_name(ENTRY),
@@ -884,6 +887,45 @@ fn planned_entry_points_leave_no_state_behind() {
                 Err(VmError::InstructionLimitExceeded { .. }) => "limit".to_string(),
                 _ => format!("{result:?} {}", visible_state(&vm)),
             });
+        }
+        trace
+    });
+    assert_eq!(traces[0], traces[1]);
+}
+
+/// Entry points that leave their result in different registers.
+#[test]
+fn planned_entry_points_clear_the_previous_result() {
+    use crate::rvm::Instruction;
+    const OTHER: &str = "data.p.other";
+    let mut engine = Engine::new();
+    let policy = "package p\nallow := input.a\nother := input.a if input.a\n".to_string();
+    engine
+        .add_policy("p.rego".to_string(), policy)
+        .expect("policy");
+    let compiled = engine
+        .compile_with_entrypoint(&ENTRY.into())
+        .expect("compile");
+    let program = Compiler::compile_from_policy(&compiled, &[ENTRY, OTHER]).expect("rvm compile");
+    let mut program = (*program).clone();
+    let pc = program.get_entry_point(OTHER).expect("entry point");
+    let Some(
+        &mut [Instruction::CallRule { ref mut dest, .. }, Instruction::Return { ref mut value }],
+    ) = program.instructions.get_mut(pc..pc + 2)
+    else {
+        panic!("expected a call");
+    };
+    (*dest, *value) = (*dest + 1, *value + 1);
+    program.initialize_derived_plans();
+    assert_eq!(plan_count(&program), 2);
+    let program = Arc::new(program);
+    let traces = [program.clone(), without_plans(&program)].map(|program| {
+        let mut vm = SETUPS[0].vm(&program, &json("{}"));
+        let mut trace = Vec::new();
+        for (round, name) in [ENTRY, OTHER, OTHER, ENTRY, ENTRY].iter().enumerate() {
+            vm.set_input(json(&format!("{{\"a\": {round}}}")));
+            let result = vm.execute_entry_point_by_name(name);
+            trace.push(format!("{result:?} {}", visible_state(&vm)));
         }
         trace
     });

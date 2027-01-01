@@ -230,7 +230,7 @@ impl RegoVM {
         match self.execution_mode {
             ExecutionMode::RunToCompletion => {
                 #[cfg(feature = "bench-fold-inline")]
-                if let Some(value) = self.run_planned_entry_point(entry_point_pc) {
+                if let Some(value) = self.run_planned_entry_point(entry_point_pc, false) {
                     return Ok(value);
                 }
                 let result = (|| {
@@ -348,10 +348,7 @@ impl RegoVM {
 
     fn execute_run_to_completion(&mut self) -> Result<Value> {
         #[cfg(feature = "bench-fold-inline")]
-        if let Some(value) = self.run_planned_entry_point(0) {
-            self.execution_state = ExecutionState::Completed {
-                result: value.clone(),
-            };
+        if let Some(value) = self.run_planned_entry_point(0, true) {
             return Ok(value);
         }
         let result = (|| {

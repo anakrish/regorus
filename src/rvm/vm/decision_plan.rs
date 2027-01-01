@@ -59,6 +59,7 @@ use alloc::vec::Vec;
 use core::mem;
 
 use super::data_index::Table;
+use super::execution_model::ExecutionState;
 use super::machine::RegoVM;
 use super::rules::MAX_SUPPORTED_NATIVE_RULE_DEPTH;
 
@@ -84,7 +85,6 @@ const MAX_UNROLLED_ROWS: usize = 32;
 const MAX_NESTING: usize = 8;
 /// Arguments a `FunctionCall` instruction can pass.
 const MAX_ARGUMENTS: usize = 8;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Comparison {
     Eq,
@@ -122,10 +122,20 @@ enum Op {
         /// Index into `RegoVM::data_tables`.
         table: u16,
     },
+    /// `Index` of `input` with a constant key, by index into
+    /// `Plan::constants`. Only in finished plans.
+    Field(u32),
     Compare {
         comparison: Comparison,
         left: TermId,
         right: TermId,
+    },
+    /// Equality or inequality with a constant string, by index into
+    /// `Plan::constants`. Only in finished plans.
+    IsText {
+        value: TermId,
+        text: u32,
+        expected: bool,
     },
     Contains {
         collection: TermId,
@@ -259,14 +269,12 @@ pub struct Plan {
 // Evaluation
 // ---------------------------------------------------------------------------
 
-enum Stop {
-    /// A guard failed: the enclosing body or loop row fails.
-    Fail,
-    /// An error was raised: the enclosing body of a rule or function fails.
-    Error,
-    /// The original instructions must run.
-    Fallback,
-}
+/// Evaluation stopped: an error was raised or, if `Session::fallback` is set,
+/// the original instructions must run. Has no size, so that the results of the
+/// evaluator fit in a register.
+struct Stopped;
+
+type Evaluated<T> = Result<T, Stopped>;
 
 /// `SHARED`: equal strings are always the same allocation (see
 /// `prepared_input`). A parameter, so that other inputs do not pay for it.
@@ -286,6 +294,7 @@ struct Session<'a, 's, const SHARED: bool> {
     symbol: Option<(u32, Option<u32>)>,
     charged: usize,
     budget: usize,
+    fallback: bool,
 }
 
 const fn boolean(value: bool) -> &'static Value {
@@ -401,31 +410,34 @@ fn at<T>(items: &[T], index: u32) -> Option<&T> {
 }
 
 impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
-    fn value(&mut self, id: TermId) -> Result<&'a Value, Stop> {
-        let plan = self.plan;
-        let term = at(&plan.terms, id).ok_or(Stop::Fallback)?;
-        match term.op {
-            Op::Constant(index) => return at(&plan.constants, index).ok_or(Stop::Fallback),
-            Op::Input => return Ok(self.input),
-            Op::Data => return Ok(self.data),
-            Op::Argument(index) => {
-                return self
-                    .arguments
-                    .get(usize::from(index))
-                    .copied()
-                    .ok_or(Stop::Fallback)
-            }
-            _ => {}
+    #[cold]
+    const fn fall_back(&mut self) -> Stopped {
+        self.fallback = true;
+        Stopped
+    }
+
+    fn constant(&mut self, index: u32) -> Evaluated<&'a Value> {
+        at(&self.plan.constants, index).ok_or_else(|| self.fall_back())
+    }
+
+    fn value(&mut self, id: TermId) -> Evaluated<&'a Value> {
+        let Some(&Term { op, slot }) = at(&self.plan.terms, id) else {
+            return Err(self.fall_back());
+        };
+        if slot == NO_SLOT {
+            return self.compute(op);
         }
-        if term.slot == NO_SLOT {
-            return self.compute(term.op);
-        }
-        if let Some(&Some(value)) = at(self.slots, term.slot) {
+        if let Some(&Some(value)) = at(self.slots, slot) {
             return Ok(value);
         }
-        let value = self.compute(term.op)?;
-        let slot = usize::try_from(term.slot).map_err(|_| Stop::Fallback)?;
-        *self.slots.get_mut(slot).ok_or(Stop::Fallback)? = Some(value);
+        let value = self.compute(op)?;
+        let known = usize::try_from(slot)
+            .ok()
+            .and_then(|slot| self.slots.get_mut(slot));
+        let Some(known) = known else {
+            return Err(self.fall_back());
+        };
+        *known = Some(value);
         Ok(value)
     }
 
@@ -454,6 +466,17 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
         }
     }
 
+    fn same_text(value: &Value, text: &Value) -> bool {
+        let (Some(value), Some(text)) = (as_text(value), as_text(text)) else {
+            return false;
+        };
+        #[cfg(feature = "bench-prepared-input")]
+        if SHARED {
+            return Rc::ptr_eq(value, text);
+        }
+        value == text
+    }
+
     fn contains(collection: &Value, value: &Value) -> bool {
         #[cfg(feature = "bench-prepared-input")]
         if SHARED {
@@ -470,7 +493,7 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
         any_key(container, keys)
     }
 
-    fn symbol_of(&self, text: &Rc<str>, table: u32) -> Result<Option<u32>, Stop> {
+    fn symbol_of(&self, text: &Rc<str>, table: u32) -> Option<u32> {
         #[cfg(feature = "bench-prepared-input")]
         if SHARED {
             if let Some(table) = at(&self.plan.address_tables, table) {
@@ -482,19 +505,42 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
                         .ok()
                         .and_then(|position| table.get(position)),
                 };
-                return Ok(found.map(|entry| entry.1));
+                return found.map(|entry| entry.1);
             }
         }
-        let table = at(&self.plan.tables, table).ok_or(Stop::Fallback)?;
-        Ok(table
+        let table = at(&self.plan.tables, table)?;
+        let position = table
             .binary_search_by(|entry| table_order(&entry.0, text))
-            .ok()
-            .and_then(|position| table.get(position))
-            .map(|entry| entry.1))
+            .ok()?;
+        table.get(position).map(|entry| entry.1)
     }
 
-    fn compute(&mut self, op: Op) -> Result<&'a Value, Stop> {
+    #[inline(always)]
+    fn compute(&mut self, op: Op) -> Evaluated<&'a Value> {
         Ok(match op {
+            Op::Constant(index) => return self.constant(index),
+            Op::Input => self.input,
+            Op::Data => self.data,
+            Op::Argument(index) => match self.arguments.get(usize::from(index)) {
+                Some(&argument) => argument,
+                None => return Err(self.fall_back()),
+            },
+            Op::Field(key) => {
+                let key = self.constant(key)?;
+                Self::lookup(self.input, key)
+            }
+            Op::IsText {
+                value,
+                text,
+                expected,
+            } => {
+                let value = self.value(value)?;
+                if is_undefined(value) {
+                    return Ok(&Value::Undefined);
+                }
+                let text = self.constant(text)?;
+                boolean(Self::same_text(value, text) == expected)
+            }
             Op::Index { container, key } => {
                 let container = self.value(container)?;
                 if is_undefined(container) {
@@ -532,7 +578,7 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
                     && comparison.is_ordering()
                     && mem::discriminant(left) != mem::discriminant(right)
                 {
-                    return Err(Stop::Error);
+                    return Err(Stopped);
                 }
                 #[cfg(feature = "bench-prepared-input")]
                 if SHARED && !comparison.is_ordering() {
@@ -573,14 +619,15 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
                 boolean(Self::any_key(container, keys))
             }
             Op::Call(node) => {
-                let node = at(&self.plan.nodes, node).ok_or(Stop::Fallback)?;
+                let Some(node) = at(&self.plan.nodes, node) else {
+                    return Err(self.fall_back());
+                };
                 return self.call(node);
             }
-            Op::Constant(_) | Op::Input | Op::Data | Op::Argument(_) => return Err(Stop::Fallback),
         })
     }
 
-    fn call(&mut self, node: &'a Node) -> Result<&'a Value, Stop> {
+    fn call(&mut self, node: &'a Node) -> Evaluated<&'a Value> {
         if let Some(rule) = node.rule {
             if let Some(&(true, ref value)) = self.rule_cache.get(usize::from(rule)) {
                 return Ok(value);
@@ -592,25 +639,14 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
             }
         }
 
-        let mut result: Option<&'a Value> = None;
-        let order = self.definition_order(node)?;
-        for ordinal in order {
-            let definition = at(&node.definitions, ordinal).ok_or(Stop::Fallback)?;
-            let Some(value) = self.definition(definition, node.inline)? else {
-                continue;
-            };
-            match result {
-                None => {
-                    if node.early_exit {
-                        return Ok(value);
-                    }
-                    result = Some(value);
-                }
-                // Conflicting values are undefined, without the default.
-                Some(first) if first != value => return Ok(&Value::Undefined),
-                Some(_) => {}
+        let result = match node.index {
+            Some(ref index) => {
+                let order = self.definition_order(index)?;
+                let definitions = &node.definitions;
+                self.definitions(node, order.filter_map(|ordinal| at(definitions, ordinal)))?
             }
-        }
+            None => self.definitions(node, node.definitions.iter())?,
+        };
         match (result, node.default) {
             (Some(value), _) => Ok(value),
             (None, Some(default)) => self.value(default),
@@ -618,16 +654,37 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
         }
     }
 
-    fn definition_order(&mut self, node: &'a Node) -> Result<Order<'a>, Stop> {
-        let Some(ref index) = node.index else {
-            let count = u32::try_from(node.definitions.len()).map_err(|_| Stop::Fallback)?;
-            return Ok(Order::All(0..count));
-        };
+    /// Returns the value of the definitions, or `None` if none succeeds.
+    #[inline]
+    fn definitions(
+        &mut self,
+        node: &Node,
+        definitions: impl Iterator<Item = &'a Definition>,
+    ) -> Evaluated<Option<&'a Value>> {
+        let mut result: Option<&'a Value> = None;
+        for definition in definitions {
+            let Some(value) = self.definition(definition, node.inline)? else {
+                continue;
+            };
+            if node.early_exit {
+                return Ok(Some(value));
+            }
+            match result {
+                None => result = Some(value),
+                // Conflicting values are undefined, without the default.
+                Some(first) if first != value => return Ok(Some(&Value::Undefined)),
+                Some(_) => {}
+            }
+        }
+        Ok(result)
+    }
+
+    fn definition_order(&mut self, index: &'a Index) -> Evaluated<Order<'a>> {
         let symbol = match self.symbol {
             Some((table, symbol)) if table == index.table => symbol,
             _ => {
                 let symbol = match *self.value(index.key)? {
-                    Value::String(ref text) => self.symbol_of(text, index.table)?,
+                    Value::String(ref text) => self.symbol_of(text, index.table),
                     _ => None,
                 };
                 self.symbol = Some((index.table, symbol));
@@ -643,7 +700,7 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
                 index.buckets.get(position)
             })
             .map_or(&[][..], |bucket| &bucket.1);
-        Ok(Order::Indexed {
+        Ok(Order {
             keyed,
             always: &index.always,
         })
@@ -654,13 +711,12 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
         &mut self,
         definition: &'a Definition,
         inline: bool,
-    ) -> Result<Option<&'a Value>, Stop> {
+    ) -> Evaluated<Option<&'a Value>> {
         self.charge()?;
         match self.steps(&definition.parameters) {
-            Ok(()) => {}
-            Err(Stop::Error) if inline => return Err(Stop::Error),
-            Err(Stop::Fail | Stop::Error) => return Ok(None),
-            Err(Stop::Fallback) => return Err(Stop::Fallback),
+            Ok(true) => {}
+            Err(Stopped) if inline || self.fallback => return Err(Stopped),
+            Ok(false) | Err(Stopped) => return Ok(None),
         }
         for (position, body) in definition.bodies.iter().enumerate() {
             if position > 0 {
@@ -668,33 +724,38 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
             }
             match self.body(body) {
                 Ok(value) if !is_undefined(value) => return Ok(Some(value)),
-                Err(Stop::Error) if inline => return Err(Stop::Error),
-                Ok(_) | Err(Stop::Fail | Stop::Error) => {}
-                Err(Stop::Fallback) => return Err(Stop::Fallback),
+                Err(Stopped) if inline || self.fallback => return Err(Stopped),
+                Ok(_) | Err(Stopped) => {}
             }
         }
         Ok(None)
     }
 
-    const fn charge(&mut self) -> Result<(), Stop> {
+    const fn charge(&mut self) -> Evaluated<()> {
         self.charged = self.charged.saturating_add(1);
         if self.charged > self.budget {
-            return Err(Stop::Fallback);
+            return Err(self.fall_back());
         }
         Ok(())
     }
 
-    fn body(&mut self, body: &'a Body) -> Result<&'a Value, Stop> {
-        self.steps(&body.steps)?;
-        self.value(body.value)
+    /// Returns undefined if the body fails.
+    fn body(&mut self, body: &'a Body) -> Evaluated<&'a Value> {
+        if self.steps(&body.steps)? {
+            self.value(body.value)
+        } else {
+            Ok(&Value::Undefined)
+        }
     }
 
-    fn steps(&mut self, steps: &[Step]) -> Result<(), Stop> {
+    /// Returns whether all guards pass.
+    #[inline]
+    fn steps(&mut self, steps: &[Step]) -> Evaluated<bool> {
         for step in steps {
             match *step {
                 Step::Guard(term, mode) => {
                     if !guard_passes(self.value(term)?, mode) {
-                        return Err(Stop::Fail);
+                        return Ok(false);
                     }
                 }
                 Step::Check(term) => {
@@ -702,32 +763,29 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
-/// Definitions to run, in original order.
-enum Order<'a> {
-    All(core::ops::Range<u32>),
-    Indexed { keyed: &'a [u32], always: &'a [u32] },
+/// Definitions that an index selects, in original order.
+struct Order<'a> {
+    keyed: &'a [u32],
+    always: &'a [u32],
 }
 
 impl Iterator for Order<'_> {
     type Item = u32;
 
     fn next(&mut self) -> Option<u32> {
-        let (keyed, always) = match *self {
-            Self::All(ref mut range) => return range.next(),
-            Self::Indexed {
-                ref mut keyed,
-                ref mut always,
-            } => (keyed, always),
-        };
-        let take_keyed = match (keyed.first(), always.first()) {
+        let take_keyed = match (self.keyed.first(), self.always.first()) {
             (Some(k), Some(a)) => k < a,
             (k, _) => k.is_some(),
         };
-        let list = if take_keyed { keyed } else { always };
+        let list = if take_keyed {
+            &mut self.keyed
+        } else {
+            &mut self.always
+        };
         let (&first, rest) = list.split_first()?;
         *list = rest;
         Some(first)
@@ -738,7 +796,8 @@ impl RegoVM {
     /// Executes an entry point that only calls a rule with a decision plan. On
     /// `None` the normal execution must run. The visible state is the same
     /// either way, but rule results are not kept: nothing else uses them.
-    pub(super) fn run_planned_entry_point(&mut self, pc: usize) -> Option<Value> {
+    /// `completes`: whether success is recorded in the execution state.
+    pub(super) fn run_planned_entry_point(&mut self, pc: usize, completes: bool) -> Option<Value> {
         let return_pc = pc.checked_add(1)?;
         let (dest, rule) = match (
             self.program.instructions.get(pc)?,
@@ -761,17 +820,37 @@ impl RegoVM {
             return None;
         }
 
-        self.release_previous_execution_state();
-        self.reset_execution_timer_state();
-        self.start_planned_execution(pc);
+        if self.planned_register != Some(dest) {
+            self.release_previous_execution_state();
+            self.reset_execution_timer_state();
+            self.start_planned_execution();
+        }
+        #[cfg(feature = "explanations")]
+        self.explain_reset_identity();
         self.executed_instructions = 1;
-        let value = self.run_decision_plan(rule, None)?;
-        if self.executed_instructions >= self.max_instructions {
+        let plan = self.program.derived.decision_plans.get(rule)?.as_ref()?;
+        if plan.argument_count.is_some() || plan.call_chain > self.max_native_rule_call_depth {
             return None;
         }
-        self.executed_instructions = self.executed_instructions.saturating_add(1);
+        let (value, charged) = self.evaluate_plan(plan, None, &mut Vec::new())?;
+        let executed = charged.saturating_add(1);
+        if executed >= self.max_instructions {
+            return None;
+        }
+        self.executed_instructions = executed.saturating_add(1);
         self.pc = return_pc;
         *self.registers.get_mut(dest)? = value.clone();
+        self.planned_register = Some(dest);
+        match self.execution_state {
+            ExecutionState::Completed { ref mut result } if completes => *result = value.clone(),
+            _ if completes => {
+                self.execution_state = ExecutionState::Completed {
+                    result: value.clone(),
+                };
+            }
+            ExecutionState::Ready => {}
+            _ => self.execution_state = ExecutionState::Ready,
+        }
         Some(value)
     }
 
@@ -826,6 +905,16 @@ impl RegoVM {
         {
             return None;
         }
+        self.evaluate_plan(plan, call, commits)
+    }
+
+    #[inline]
+    fn evaluate_plan(
+        &self,
+        plan: &Plan,
+        call: Option<&FunctionCallParams>,
+        commits: &mut Vec<(u16, Value)>,
+    ) -> Option<(Value, usize)> {
         // Arguments and cached results can hold strings made at run time.
         #[cfg(feature = "bench-prepared-input")]
         if self.input_is_prepared && call.is_none() && self.rule_cache.is_empty() {
@@ -842,7 +931,8 @@ impl RegoVM {
         commits: &mut Vec<(u16, Value)>,
     ) -> Option<(Value, usize)> {
         match plan.slots {
-            0..=32 => self.run_session::<SHARED>(plan, call, &mut [None; 32], commits),
+            0..=8 => self.run_session::<SHARED>(plan, call, &mut [None; 8], commits),
+            9..=32 => self.run_session::<SHARED>(plan, call, &mut [None; 32], commits),
             33..=128 => self.run_session::<SHARED>(plan, call, &mut [None; 128], commits),
             count => self.run_session::<SHARED>(plan, call, &mut vec![None; count], commits),
         }
@@ -868,6 +958,7 @@ impl RegoVM {
             slots,
             symbol: None,
             charged: 0,
+            fallback: false,
             budget: self
                 .max_instructions
                 .saturating_sub(self.executed_instructions),
@@ -1051,6 +1142,8 @@ impl<'p> Builder<'p> {
                     || matches!(op, Op::Compare { comparison, .. } if comparison.is_ordering());
                 (a.depth.max(b.depth), false)
             }
+            // Made by `specialize`, after which there are no new terms.
+            Op::Field(_) | Op::IsText { .. } => return None,
             Op::Not(operand) => {
                 let operand = info(operand)?;
                 fallible = operand.fallible;
@@ -1848,13 +1941,40 @@ impl<'p> Builder<'p> {
         Some(path)
     }
 
-    /// Replaces a lookup of a computed key in `data`.
-    fn data_index(&self, op: Op, paths: &mut DataPaths) -> Op {
-        let Op::Index { container, key } = op else {
-            return op;
+    /// Returns a term's index into `Plan::constants` if it is a string.
+    fn constant_text(&self, term: TermId) -> Option<u32> {
+        match *at(&self.terms, term)? {
+            Op::Constant(index) => as_text(at(&self.constants, index)?).map(|_| index),
+            _ => None,
+        }
+    }
+
+    /// Replaces common operations with cheaper ones.
+    fn specialize(&self, op: Op, paths: &mut DataPaths) -> Op {
+        let (container, key) = match op {
+            Op::Index { container, key } => (container, key),
+            Op::Compare {
+                comparison: comparison @ (Comparison::Eq | Comparison::Ne),
+                left,
+                right,
+            } => {
+                let sides = self
+                    .constant_text(right)
+                    .map(|text| (left, text))
+                    .or_else(|| self.constant_text(left).map(|text| (right, text)));
+                return sides.map_or(op, |(value, text)| Op::IsText {
+                    value,
+                    text,
+                    expected: comparison == Comparison::Eq,
+                });
+            }
+            _ => return op,
         };
         if self.constant_value(key).is_some() {
-            return op;
+            return match (at(&self.terms, container), self.constant_text(key)) {
+                (Some(&Op::Input), Some(key)) => Op::Field(key),
+                _ => op,
+            };
         }
         let table = self.data_path(container).and_then(|path| {
             let next = u16::try_from(paths.len()).ok()?;
@@ -1884,7 +2004,8 @@ impl<'p> Builder<'p> {
                 continue;
             }
             match *at(&self.terms, term)? {
-                Op::Constant(_) | Op::Input | Op::Data | Op::Argument(_) => {}
+                Op::Constant(_) | Op::Input | Op::Data | Op::Argument(_) | Op::Field(_) => {}
+                Op::IsText { value, .. } => pending.push(value),
                 Op::Index {
                     container: a,
                     key: b,
@@ -1938,7 +2059,7 @@ impl<'p> Builder<'p> {
                 }
             }
             let op = if count > 0 {
-                self.data_index(op, paths)
+                self.specialize(op, paths)
             } else {
                 op
             };

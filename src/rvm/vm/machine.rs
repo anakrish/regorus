@@ -199,6 +199,12 @@ pub struct RegoVM {
     #[cfg(feature = "bench-fold-inline")]
     pub(super) decision_plan_results: Vec<(u16, Value)>,
 
+    /// Set while the state is that after the plan of an entry point has run:
+    /// clean, except for this result register. The next such execution needs
+    /// no further setup if it has the same result register.
+    #[cfg(feature = "bench-fold-inline")]
+    pub(super) planned_register: Option<usize>,
+
     /// Tables over `data` for the program's `data_paths`.
     #[cfg(feature = "bench-fold-inline")]
     pub(super) data_tables: Vec<Option<super::data_index::Table>>,
@@ -370,6 +376,8 @@ impl RegoVM {
             #[cfg(feature = "bench-fold-inline")]
             decision_plan_results: Vec::new(),
             #[cfg(feature = "bench-fold-inline")]
+            planned_register: None,
+            #[cfg(feature = "bench-fold-inline")]
             data_tables: Vec::new(),
             #[cfg(feature = "bench-prepared-input")]
             address_tables: Vec::new(),
@@ -516,6 +524,10 @@ impl RegoVM {
     /// This determines how many registers are available in the root register window
     pub fn set_base_register_count(&mut self, count: usize) {
         self.base_register_count = count.max(1); // Ensure at least 1 register
+        #[cfg(feature = "bench-fold-inline")]
+        {
+            self.planned_register = None;
+        }
         if !self.registers.is_empty() {
             self.registers
                 .resize(self.base_register_count, Value::Undefined);

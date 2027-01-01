@@ -124,7 +124,7 @@ impl RegoVM {
         #[cfg(feature = "explanations")]
         self.explain_reset_identity();
         self.builtin_limit_exceeded = false;
-        // Reset basic execution state
+        // Reset basic execution state. Keep `start_planned_execution` in sync.
         self.executed_instructions = 0;
         self.pc = 0;
         // The virtual-data memo treats Undefined like an empty object on reads and
@@ -188,6 +188,28 @@ impl RegoVM {
         // omissions in future edits to this function.
         #[cfg(debug_assertions)]
         self.debug_assert_state_is_clean();
+    }
+
+    /// Like `initialize_execution_state`, without the state that only
+    /// instructions use. The caller has released the previous execution.
+    #[cfg(feature = "bench-fold-inline")]
+    pub(super) fn start_planned_execution(&mut self, pc: usize) {
+        #[cfg(feature = "explanations")]
+        self.explain_reset_identity();
+        self.builtin_limit_exceeded = false;
+        self.executed_instructions = 0;
+        self.pc = pc;
+        self.cache_hits = 0;
+        self.input_slots_clear();
+        self.registers
+            .resize(self.base_register_count, Value::Undefined);
+    }
+
+    #[cfg(feature = "bench-fold-inline")]
+    #[allow(clippy::missing_const_for_fn, clippy::unused_self)]
+    fn input_slots_clear(&mut self) {
+        #[cfg(feature = "bench-input-slots")]
+        self.input_slots.clear();
     }
 
     /// Debug-only postcondition for `reset_execution_state`.

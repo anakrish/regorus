@@ -7,12 +7,14 @@ use crate::languages::rego::compiler::Compiler;
 use crate::rvm::program::DeserializationResult;
 use crate::rvm::vm::{ExecutionMode, RegoVM, VmError};
 use crate::rvm::Program;
+use crate::utils::limits::ExecutionTimerConfig;
 use crate::{Engine, Value};
 use alloc::format;
 use alloc::string::{String, ToString as _};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem;
+use core::num::NonZeroU32;
 
 const ENTRY: &str = "data.p.allow";
 
@@ -84,17 +86,39 @@ impl Setup {
         let mut vm = self.vm(program, data);
         vm.set_input(input.clone());
         let result = vm.execute();
-        Outcome {
+        let outcome = Outcome {
             result,
             executed: vm.executed_instructions,
+            state: visible_state(&vm),
+        };
+        let by_name = vm.execute_entry_point_by_name(ENTRY);
+        assert_eq!(by_name, outcome.result, "by name, input {input}");
+        assert_eq!(vm.executed_instructions, outcome.executed);
+        Outcome {
+            state: [outcome.state, visible_state(&vm)].concat(),
+            ..outcome
         }
     }
+}
+
+/// What callers can read from the VM after an execution.
+fn visible_state(vm: &RegoVM) -> String {
+    format!(
+        "{} {:?} {:?} {} {} {}",
+        vm.get_pc(),
+        vm.get_registers(),
+        vm.execution_state(),
+        vm.get_call_stack().len(),
+        vm.get_loop_stack().len(),
+        vm.get_cache_hits(),
+    )
 }
 
 #[derive(Debug)]
 struct Outcome {
     result: Result<Value, VmError>,
     executed: usize,
+    state: String,
 }
 
 const SETUPS: [Setup; 4] = [
@@ -120,6 +144,7 @@ fn compare(
         let expected = setup.run(original, data, input);
         let actual = setup.run(planned, data, input);
         assert_eq!(actual.result, expected.result, "input {input}");
+        assert_eq!(actual.state, expected.state, "input {input}");
         assert!(
             actual.executed <= expected.executed,
             "{} instructions, originally {}; input {input}",
@@ -717,6 +742,44 @@ fn lookups_find_keys_in_objects_of_any_size() {
             compare(&program, &original, &data, &input, false);
         }
     }
+}
+
+/// Executions with and without the normal setup can follow each other.
+#[test]
+fn planned_entry_points_leave_no_state_behind() {
+    let policy = "package p\nallow := input.a\n";
+    let program = compile(policy);
+    let original = without_plans(&program);
+    let inputs = ["{\"a\": 1}", "{}", "{\"a\": [2]}"].map(json);
+    let traces = [&program, &original].map(|program| {
+        let mut vm = SETUPS[0].vm(program, &json("{}"));
+        let mut trace = Vec::new();
+        for round in 0..24 {
+            vm.set_input(inputs.get(round % 3).expect("input").clone());
+            vm.set_step_mode(round % 4 == 1);
+            vm.set_execution_mode(match round % 5 {
+                2 => ExecutionMode::Suspendable,
+                _ => ExecutionMode::RunToCompletion,
+            });
+            vm.set_max_instructions(if round % 7 == 3 { 2 } else { 1000 });
+            let timer = (round % 6 == 5).then(|| ExecutionTimerConfig {
+                limit: core::time::Duration::from_secs(3600),
+                check_interval: NonZeroU32::MIN,
+            });
+            vm.set_execution_timer_config(timer);
+            let result = match round % 2 {
+                0 => vm.execute(),
+                _ => vm.execute_entry_point_by_name(ENTRY),
+            };
+            // The limit can be reached at a later instruction.
+            trace.push(match result {
+                Err(VmError::InstructionLimitExceeded { .. }) => "limit".to_string(),
+                _ => format!("{result:?} {}", visible_state(&vm)),
+            });
+        }
+        trace
+    });
+    assert_eq!(traces[0], traces[1]);
 }
 
 /// The tables over large objects follow the data and the program.

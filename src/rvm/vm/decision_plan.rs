@@ -17,6 +17,8 @@
 //!   per row.
 //! - A term used more than once is computed on first use and remembered for
 //!   the rest of the evaluation, including when it is undefined.
+//! - An entry point that only calls a rule with a plan skips the setup that
+//!   instructions need.
 //! - Computed keys in large objects at constant `data` paths are found with
 //!   the hash tables of [`super::data_index`].
 //! - Definitions of a node that require one `input` path to be one of a few
@@ -56,6 +58,7 @@ use core::mem;
 
 use super::data_index::Table;
 use super::machine::RegoVM;
+use super::rules::MAX_SUPPORTED_NATIVE_RULE_DEPTH;
 
 type TermId = u32;
 
@@ -602,6 +605,46 @@ impl Iterator for Order<'_> {
 }
 
 impl RegoVM {
+    /// Executes an entry point that only calls a rule with a decision plan. On
+    /// `None` the normal execution must run. The visible state is the same
+    /// either way, but rule results are not kept: nothing else uses them.
+    pub(super) fn run_planned_entry_point(&mut self, pc: usize) -> Option<Value> {
+        let return_pc = pc.checked_add(1)?;
+        let (dest, rule) = match (
+            self.program.instructions.get(pc)?,
+            self.program.instructions.get(return_pc)?,
+        ) {
+            (&Instruction::CallRule { dest, rule_index }, &Instruction::Return { value })
+                if dest == value =>
+            {
+                (usize::from(dest), usize::from(rule_index))
+            }
+            _ => return None,
+        };
+        self.program.derived.decision_plans.get(rule)?.as_ref()?;
+        if !self.skipped_work_unobservable()
+            || self.program_tree_error.is_some()
+            || self.max_native_rule_call_depth > MAX_SUPPORTED_NATIVE_RULE_DEPTH
+            || dest >= self.base_register_count
+            || self.effective_execution_timer_config().is_some()
+        {
+            return None;
+        }
+
+        self.release_previous_execution_state();
+        self.reset_execution_timer_state();
+        self.start_planned_execution(pc);
+        self.executed_instructions = 1;
+        let value = self.run_decision_plan(rule, None)?;
+        if self.executed_instructions >= self.max_instructions {
+            return None;
+        }
+        self.executed_instructions = self.executed_instructions.saturating_add(1);
+        self.pc = return_pc;
+        *self.registers.get_mut(dest)? = value.clone();
+        Some(value)
+    }
+
     /// Evaluates the decision plan of a rule or function, if there is one and
     /// it applies. On `None` nothing has changed and the original instructions
     /// must run.
@@ -679,7 +722,12 @@ impl<'a> Session<'a, '_> {
         let plan = self.plan;
         let mut session = Session { slots, ..self };
         let value = session.value(plan.root).ok()?.clone();
-        for &(slot, rule) in &plan.cached_rules {
+        // There is no rule cache when a planned entry point runs.
+        let cached_rules = match session.rule_cache {
+            &[] => &[][..],
+            _ => &plan.cached_rules,
+        };
+        for &(slot, rule) in cached_rules {
             if let Some(&Some(result)) = at(session.slots, slot) {
                 commits.push((rule, result.clone()));
             }

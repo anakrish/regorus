@@ -1069,7 +1069,7 @@ impl RegoVM {
     }
 
     #[cfg(not(feature = "bench-fixed-cost"))]
-    fn effective_execution_timer_config(&self) -> Option<ExecutionTimerConfig> {
+    pub(super) fn effective_execution_timer_config(&self) -> Option<ExecutionTimerConfig> {
         self.execution_timer_config
             .or_else(fallback_execution_timer_config)
     }
@@ -1077,7 +1077,7 @@ impl RegoVM {
     /// The VM override wins; otherwise the fallback, re-read only when its
     /// generation advanced (a plain atomic load instead of a lock).
     #[cfg(feature = "bench-fixed-cost")]
-    fn effective_execution_timer_config(&mut self) -> Option<ExecutionTimerConfig> {
+    pub(super) fn effective_execution_timer_config(&mut self) -> Option<ExecutionTimerConfig> {
         if let Some(config) = self.execution_timer_config {
             return Some(config);
         }

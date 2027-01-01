@@ -224,6 +224,47 @@ fn compare_values(first: CompareFrame<'_>, equality: Option<bool>) -> core::cmp:
     }
 }
 
+/// Equality of texts. Short ones are compared without calling `memcmp`, which
+/// costs more than reading their bytes.
+#[cfg(feature = "bench-fold-inline")]
+#[inline]
+pub(crate) fn same_text(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    // The first and the last bytes overlap unless the length is the maximum.
+    if let (Some(a_first), Some(b_first), Some(a_last), Some(b_last)) = (
+        a.first_chunk::<16>(),
+        b.first_chunk::<16>(),
+        a.last_chunk::<16>(),
+        b.last_chunk::<16>(),
+    ) {
+        let word = |bytes: &[u8; 16]| u128::from_ne_bytes(*bytes);
+        let differs = (word(a_first) ^ word(b_first)) | (word(a_last) ^ word(b_last));
+        return differs == 0 && (a.len() <= 32 || a == b);
+    }
+    if let (Some(a_first), Some(b_first), Some(a_last), Some(b_last)) = (
+        a.first_chunk::<8>(),
+        b.first_chunk::<8>(),
+        a.last_chunk::<8>(),
+        b.last_chunk::<8>(),
+    ) {
+        let word = |bytes: &[u8; 8]| u64::from_ne_bytes(*bytes);
+        return (word(a_first) ^ word(b_first)) | (word(a_last) ^ word(b_last)) == 0;
+    }
+    if let (Some(a_first), Some(b_first), Some(a_last), Some(b_last)) = (
+        a.first_chunk::<4>(),
+        b.first_chunk::<4>(),
+        a.last_chunk::<4>(),
+        b.last_chunk::<4>(),
+    ) {
+        let word = |bytes: &[u8; 4]| u32::from_ne_bytes(*bytes);
+        return (word(a_first) ^ word(b_first)) | (word(a_last) ^ word(b_last)) == 0;
+    }
+    a.iter().eq(b)
+}
+
 #[cfg(feature = "rvm")]
 pub(crate) fn compare_unchecked(
     left: &Value,

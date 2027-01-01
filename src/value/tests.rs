@@ -1753,3 +1753,19 @@ mod interning_tests {
         );
     }
 }
+
+#[cfg(feature = "bench-fold-inline")]
+#[test]
+fn short_texts_are_compared_completely() {
+    for length in 0..40_usize {
+        let text = "x".repeat(length);
+        assert!(super::same_text(&text, &text.clone()), "{length}");
+        assert!(!super::same_text(&text, &format!("{text}x")), "{length}");
+        for position in 0..length {
+            let mut other = text.clone();
+            other.replace_range(position..=position, "y");
+            assert!(!super::same_text(&text, &other), "{length}, {position}");
+            assert!(!super::same_text(&other, &text), "{length}, {position}");
+        }
+    }
+}

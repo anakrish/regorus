@@ -100,10 +100,11 @@ suspendable execution, timer or allocator limits, and instruction-observing
 modes do not use the entry fast path.
 
 With both benchmark features enabled, `execute()` prefers entry-fast when
-load-time verification can fuse all of an isolated entry's bodies. Otherwise,
-it tries the decision plan first, so entries that benefit from inlining or
-loop unrolling still skip general dispatch. If a decision plan declines after
-starting, normal dispatch preserves plan accounting and instruction-limit
+load-time verification can fuse all of an isolated entry's bodies, except for
+planned rules with multiple definitions that read data. Decision plans can
+index alternatives and share their data lookups, and still skip general
+dispatch for entries with inlined calls or unrolled loops. If a decision
+plan declines after starting, normal dispatch preserves plan accounting and instruction-limit
 errors. Planned entries can also reuse their clean state when the result
 register is unchanged. Switching between the two paths discards the previous
 path's reusable state. Loading a program or setting data builds

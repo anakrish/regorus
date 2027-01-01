@@ -35,6 +35,8 @@ pub(super) struct EntryPlan {
     call: EntryCall,
     input_checks: Option<InputChecks>,
     extended: Option<Box<ExtendedPlan>>,
+    #[cfg(feature = "bench-fold-inline")]
+    prefer_decision_plan: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -84,6 +86,11 @@ enum Checks {
 }
 
 impl Checks {
+    #[cfg(feature = "bench-fold-inline")]
+    fn reads_data(&self) -> bool {
+        matches!(*self, Self::Paths(ref checks) if checks.reads_data())
+    }
+
     fn bind_data(&mut self, data: &Value) {
         if let Self::Paths(ref mut checks) = *self {
             checks.bind_data(data);
@@ -231,12 +238,13 @@ impl InputChecks {
 
 impl EntryPlan {
     #[cfg(feature = "bench-fold-inline")]
-    pub(super) fn can_fuse(&self) -> bool {
-        self.input_checks.is_some()
-            || self
-                .extended
-                .as_ref()
-                .is_some_and(|plan| plan.checks.is_some())
+    pub(super) fn prefer_fusion(&self) -> bool {
+        !self.prefer_decision_plan
+            && (self.input_checks.is_some()
+                || self
+                    .extended
+                    .as_ref()
+                    .is_some_and(|plan| plan.checks.is_some()))
     }
 
     pub(super) fn bind_data(&mut self, data: &Value) {
@@ -288,6 +296,8 @@ impl EntryPlan {
             },
             input_checks: None,
             extended: None,
+            #[cfg(feature = "bench-fold-inline")]
+            prefer_decision_plan: false,
         };
         let mut extended = ExtendedPlan {
             checks: None,
@@ -372,6 +382,21 @@ impl EntryPlan {
             } else {
                 extended.remaining.push(Definition { body, checks });
             }
+        }
+        #[cfg(feature = "bench-fold-inline")]
+        {
+            // Plans can index alternatives and share their data lookups. Keep
+            // fusion for single bodies and for input-only alternatives.
+            plan.prefer_decision_plan = plan.call.multiple
+                && program
+                    .derived
+                    .decision_plans
+                    .get(usize::from(rule_index))
+                    .is_some_and(Option::is_some)
+                && (extended.checks.as_ref().is_some_and(Checks::reads_data)
+                    || extended.remaining.iter().any(|definition| {
+                        definition.checks.as_ref().is_some_and(Checks::reads_data)
+                    }));
         }
         if plan.call.multiple || extended.checks.is_some() {
             plan.extended = Some(Box::new(extended));
@@ -520,7 +545,17 @@ impl RegoVM {
         };
         self.set_register(plan.dest, value.clone())?;
         self.pc = 1;
-        self.repeat_fused_entry = true;
+        #[cfg(feature = "bench-fold-inline")]
+        {
+            self.repeat_fused_entry = self
+                .entry_plan
+                .as_ref()
+                .is_some_and(EntryPlan::prefer_fusion);
+        }
+        #[cfg(not(feature = "bench-fold-inline"))]
+        {
+            self.repeat_fused_entry = true;
+        }
         Ok(value)
     }
 
@@ -712,6 +747,32 @@ mod tests {
         assert!(!vm.input_is_prepared);
         assert_eq!(vm.execute().unwrap(), Value::Bool(false));
         assert!(vm.repeat_fused_entry);
+    }
+
+    #[cfg(feature = "bench-fold-inline")]
+    #[test]
+    fn multiple_fused_definitions_with_data_use_the_decision_plan() {
+        let program = compile_with_decision_plans(
+            r#"default allow := false
+allow if { input.action == "read"; input.who == "admin" }
+allow if { input.action == "read"; data.ancestors[input.who].admin }"#,
+            &["data.p.allow"],
+        );
+        let mut vm = RegoVM::new();
+        vm.load_program(program);
+        assert!(vm.entry_plan.is_some());
+        vm.set_data(Value::from_json_str(r#"{"ancestors":{"member":{"admin":true}}}"#).unwrap())
+            .unwrap();
+        for (input, expected) in [
+            (r#"{"action":"read","who":"member"}"#, true),
+            (r#"{"action":"write","who":"admin"}"#, false),
+            (r#"{"action":"read","who":"admin"}"#, true),
+        ] {
+            vm.set_input(Value::from_json_str(input).unwrap());
+            assert_eq!(vm.execute().unwrap(), Value::Bool(expected));
+            assert!(vm.planned_register.is_some());
+            assert!(!vm.repeat_fused_entry);
+        }
     }
 
     #[cfg(feature = "bench-fold-inline")]

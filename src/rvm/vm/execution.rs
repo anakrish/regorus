@@ -364,13 +364,12 @@ impl RegoVM {
         };
         #[cfg(feature = "bench-fold-inline")]
         let planned_entry = {
-            // A verified fusion already avoids rule calls and per-run setup.
-            // Prefer it over a decision plan for this isolated entry.
+            // Load-time analysis chooses between verified fusion and a plan.
             #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
             let prefer_fused = self
                 .entry_plan
                 .as_ref()
-                .is_some_and(super::entry::EntryPlan::can_fuse);
+                .is_some_and(super::entry::EntryPlan::prefer_fusion);
             #[cfg(not(all(
                 feature = "bench-entry-fast",
                 not(feature = "allocator-memory-limits")

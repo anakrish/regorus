@@ -109,7 +109,7 @@ impl Table {
 
     /// Looks up a string key of the object that the table was built for.
     pub fn get<'a>(&self, object: &'a Object, text: &Rc<str>) -> Option<&'a Value> {
-        self.find(object, hash(text), |key| **key == **text)
+        self.find(object, hash(text), |key| crate::value::same_text(key, text))
     }
 
     /// [`Table::get`] in a table built with [`hash_address`].
@@ -161,6 +161,12 @@ pub fn build(data: &Value, paths: &[Vec<Value>], hash: fn(&Rc<str>) -> u32) -> V
         Table::new(object, hash)
     };
     paths.iter().map(&mut build_one).collect()
+}
+
+/// Returns the value at each path, or undefined.
+pub fn roots(data: &Value, paths: &[Vec<Value>]) -> Vec<Value> {
+    let root = |path: &Vec<Value>| path.iter().fold(data, |value, key| &value[key]).clone();
+    paths.iter().map(root).collect()
 }
 
 fn object_at<'a>(data: &'a Value, path: &[Value]) -> Option<&'a Rc<Object>> {

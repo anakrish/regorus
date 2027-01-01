@@ -128,6 +128,13 @@ impl Predicate {
 }
 
 impl PathChecks {
+    #[cfg(feature = "bench-fold-inline")]
+    pub(super) fn reads_data(&self) -> bool {
+        self.guards.iter().any(|(_, guard)| match guard {
+            Predicate::Truth(path) | Predicate::Compare(path, _, _) => path.from_data,
+        })
+    }
+
     pub(super) fn build(
         program: &Program,
         instructions: &[Instruction],

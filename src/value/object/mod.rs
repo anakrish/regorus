@@ -121,7 +121,7 @@ impl Object {
             Repr::Empty => None,
             Repr::Frozen(ref entries) if entries.len() <= MAX_SCANNED => entries
                 .iter()
-                .find(|entry| matches!(entry.0, Value::String(ref name) if **name == *text))
+                .find(|entry| matches!(entry.0, Value::String(ref name) if crate::value::same_text(name, text)))
                 .map(|entry| &entry.1),
             Repr::Frozen(ref entries) => entries
                 .binary_search_by(|entry| match entry.0 {

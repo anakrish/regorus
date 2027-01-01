@@ -208,6 +208,9 @@ pub struct RegoVM {
     /// Tables over `data` for the program's `data_paths`.
     #[cfg(feature = "bench-fold-inline")]
     pub(super) data_tables: Vec<Option<super::data_index::Table>>,
+    /// Values in `data` at the same paths.
+    #[cfg(feature = "bench-fold-inline")]
+    pub(super) data_roots: Vec<Value>,
 
     /// The same tables keyed by address, if equal strings share theirs.
     #[cfg(feature = "bench-prepared-input")]
@@ -379,6 +382,8 @@ impl RegoVM {
             planned_register: None,
             #[cfg(feature = "bench-fold-inline")]
             data_tables: Vec::new(),
+            #[cfg(feature = "bench-fold-inline")]
+            data_roots: Vec::new(),
             #[cfg(feature = "bench-prepared-input")]
             address_tables: Vec::new(),
             #[cfg(feature = "bench-prepared-input")]
@@ -553,6 +558,7 @@ impl RegoVM {
             true => self.program.derived.data_paths.as_slice(),
             false => &[],
         };
+        self.data_roots = super::data_index::roots(&self.data, paths);
         self.data_tables = super::data_index::build(&self.data, paths, super::data_index::hash);
         #[cfg(feature = "bench-prepared-input")]
         {

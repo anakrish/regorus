@@ -89,6 +89,8 @@ const MIN_INDEXED_DEFINITIONS: usize = 2;
 const MAX_UNROLLED_ROWS: usize = 32;
 /// Deepest nesting of branches and loops in one body.
 const MAX_NESTING: usize = 8;
+/// Symbol tables up to this size are scanned; larger ones use binary search.
+const MAX_SCANNED_SYMBOLS: usize = 16;
 /// Arguments a `FunctionCall` instruction can pass.
 const MAX_ARGUMENTS: usize = 8;
 /// Estimated cost of every term that contains a call.
@@ -128,9 +130,8 @@ enum Op {
     },
     /// `Index` at a constant path in `data`. Only in finished plans.
     DataIndex {
-        container: TermId,
         key: TermId,
-        /// Index into `RegoVM::data_tables`.
+        /// Index into `RegoVM::data_roots` and `RegoVM::data_tables`.
         table: u16,
     },
     /// `Index` of `input` with a constant key, by index into
@@ -294,6 +295,8 @@ struct Session<'a, 's, const SHARED: bool> {
     input: &'a Value,
     data: &'a Value,
     data_tables: &'a [Option<Table>],
+    /// Values at the same paths as the tables.
+    data_roots: &'a [Value],
     /// Tables by address. Only used if `SHARED`.
     #[cfg(feature = "bench-prepared-input")]
     address_tables: &'a [Option<Table>],
@@ -508,7 +511,7 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
         if SHARED {
             return Rc::ptr_eq(value, text);
         }
-        value == text
+        crate::value::same_text(value, text)
     }
 
     fn contains(collection: &Value, value: &Value) -> bool {
@@ -543,6 +546,12 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
             }
         }
         let table = at(&self.plan.tables, table)?;
+        if table.len() <= MAX_SCANNED_SYMBOLS {
+            return table
+                .iter()
+                .find(|entry| crate::value::same_text(&entry.0, text))
+                .map(|entry| entry.1);
+        }
         let position = table
             .binary_search_by(|entry| table_order(&entry.0, text))
             .ok()?;
@@ -586,12 +595,10 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
                 }
                 Self::lookup(container, key)
             }
-            Op::DataIndex {
-                container,
-                key,
-                table,
-            } => {
-                let container = self.value(container)?;
+            Op::DataIndex { key, table } => {
+                let Some(container) = self.data_roots.get(usize::from(table)) else {
+                    return Err(self.fall_back());
+                };
                 if is_undefined(container) {
                     return Ok(&Value::Undefined);
                 }
@@ -661,6 +668,12 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
         if SHARED && !comparison.is_ordering() {
             if let (Some(left), Some(right)) = (as_text(left), as_text(right)) {
                 let is_equal = Rc::ptr_eq(left, right);
+                return Ok(boolean(is_equal == (comparison == Comparison::Eq)));
+            }
+        }
+        if !comparison.is_ordering() {
+            if let (Some(left), Some(right)) = (as_text(left), as_text(right)) {
+                let is_equal = crate::value::same_text(left, right);
                 return Ok(boolean(is_equal == (comparison == Comparison::Eq)));
             }
         }
@@ -1032,6 +1045,7 @@ impl RegoVM {
             input: &self.input,
             data: &self.data,
             data_tables: &self.data_tables,
+            data_roots: &self.data_roots,
             #[cfg(feature = "bench-prepared-input")]
             address_tables: &self.address_tables,
             arguments: [&Value::Undefined; MAX_ARGUMENTS],
@@ -1201,7 +1215,7 @@ impl<'p> Builder<'p> {
         let (depth, input_path) = match op {
             Op::Input => (0, true),
             Op::Constant(_) | Op::Data | Op::Argument(_) => (0, false),
-            Op::Index { container, key } | Op::DataIndex { container, key, .. } => {
+            Op::Index { container, key } => {
                 let (container, key_info) = (info(container)?, info(key)?);
                 fallible = container.fallible || key_info.fallible;
                 (
@@ -1231,7 +1245,7 @@ impl<'p> Builder<'p> {
                 (a.depth.max(b.depth), false)
             }
             // Made by `specialize`, after which there are no new terms.
-            Op::Field(_) | Op::IsText { .. } => return None,
+            Op::Field(_) | Op::IsText { .. } | Op::DataIndex { .. } => return None,
             Op::Not(operand) => {
                 let operand = info(operand)?;
                 fallible = operand.fallible;
@@ -2059,9 +2073,9 @@ impl<'p> Builder<'p> {
         }
         // Later definitions cannot conflict, and their errors only fail them.
         let is_settled = self.common_value(&definitions).is_some();
-        if let Some(node) = self.nodes.get_mut(index) {
-            node.early_exit |= is_settled && !node.inline;
-            node.definitions = definitions;
+        if let Some(tested) = self.nodes.get_mut(index) {
+            tested.early_exit |= is_settled && !tested.inline;
+            tested.definitions = definitions;
         }
     }
 
@@ -2077,7 +2091,7 @@ impl<'p> Builder<'p> {
 
     /// Returns a term that passes as a condition exactly if `term` does.
     fn condition(&mut self, term: TermId) -> TermId {
-        let depth = |this: &Self, term| at(&this.infos, term).map(|info| info.depth);
+        let depth = |this: &Self, id| at(&this.infos, id).map(|info| info.depth);
         if !matches!(at(&self.terms, term), Some(&Op::Call(_))) {
             return term;
         }
@@ -2222,16 +2236,19 @@ impl<'p> Builder<'p> {
                 let own = if is_constant { 1 } else { 4 };
                 (own, [Some(container), Some(key)])
             }
-            Some(&Op::DataIndex { container, key, .. }) => (4, [Some(container), Some(key)]),
+            Some(&Op::DataIndex { key, .. }) => (4, [Some(key), None]),
             Some(&(Op::IsText { value, .. } | Op::Not(value))) => (1, [Some(value), None]),
             Some(&Op::Compare { left, right, .. }) => (1, [Some(left), Some(right)]),
             Some(&Op::Contains { collection, value }) => (2, [Some(collection), Some(value)]),
             Some(&Op::Either { first, second }) => (1, [Some(first), Some(second)]),
             Some(&Op::AnyKey { container, keys }) => (8, [Some(container), Some(keys)]),
         };
-        let cost = operands.into_iter().flatten().fold(own, |sum: u32, term| {
-            sum.saturating_add(self.cost(term, known)).min(CALL_COST)
-        });
+        let cost = operands
+            .into_iter()
+            .flatten()
+            .fold(own, |sum: u32, operand| {
+                sum.saturating_add(self.cost(operand, known)).min(CALL_COST)
+            });
         known.insert(term, cost);
         cost
     }
@@ -2258,7 +2275,12 @@ impl<'p> Builder<'p> {
             match *at(&self.terms, term)? {
                 Op::Data => break,
                 Op::Index { container, key } => {
-                    path.push(self.constant_value(key)?.clone());
+                    let key = self.constant_value(key)?;
+                    // See `Session::lookup_undefined`.
+                    if is_undefined(key) {
+                        return None;
+                    }
+                    path.push(key.clone());
                     term = container;
                 }
                 _ => return None,
@@ -2307,11 +2329,7 @@ impl<'p> Builder<'p> {
             let next = u16::try_from(paths.len()).ok()?;
             Some(*paths.entry(path).or_insert(next))
         });
-        table.map_or(op, |table| Op::DataIndex {
-            container,
-            key,
-            table,
-        })
+        table.map_or(op, |table| Op::DataIndex { key, table })
     }
 
     /// Assigns slots to the terms reachable from `root` that need one.
@@ -2332,15 +2350,17 @@ impl<'p> Builder<'p> {
             }
             match *at(&self.terms, term)? {
                 Op::Constant(_) | Op::Input | Op::Data | Op::Argument(_) | Op::Field(_) => {}
-                Op::IsText { value, .. } => pending.push(value),
+                Op::IsText { value: key, .. } | Op::DataIndex { key, .. } => pending.push(key),
+                // `specialize` drops the container.
+                Op::Index { container, key }
+                    if self.constant_value(key).is_none()
+                        && self.data_path(container).is_some() =>
+                {
+                    pending.push(key);
+                }
                 Op::Index {
                     container: a,
                     key: b,
-                }
-                | Op::DataIndex {
-                    container: a,
-                    key: b,
-                    ..
                 }
                 | Op::Compare {
                     left: a, right: b, ..

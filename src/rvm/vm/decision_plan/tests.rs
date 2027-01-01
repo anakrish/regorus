@@ -1055,6 +1055,39 @@ fn lookups_find_keys_in_objects_of_any_size() {
     }
 }
 
+/// Constant paths are resolved when data is set, whatever they lead to.
+#[test]
+fn computed_keys_work_below_any_constant_path() {
+    let policy = r#"
+package p
+import rego.v1
+default allow := "none"
+allow := data.a["b"][1][input.key]
+"#;
+    assert_eq!(compile(policy).derived.data_paths.len(), 1);
+    let inputs = [
+        r#"{"key": "x"}"#,
+        r#"{"key": 0}"#,
+        r#"{"key": [1]}"#,
+        r#"{"key": null}"#,
+        "{}",
+    ];
+    for (data, expected) in [
+        (r#"{"a": {"b": [0, {"x": 5}]}}"#, ["5", "none"]),
+        (r#"{"a": {"b": [0, ["x"]]}}"#, ["none", "x"]),
+        (r#"{"a": {"b": {"x": 5}}}"#, ["none", "none"]),
+        (r#"{"a": {"b": [0, "x"]}}"#, ["none", "none"]),
+        (r#"{"a": {"b": [0]}}"#, ["none", "none"]),
+        (r#"{"a": null}"#, ["none", "none"]),
+        ("{}", ["none", "none"]),
+    ] {
+        let results = check(policy, data, &inputs);
+        for (result, expected) in results.iter().zip(expected) {
+            assert_eq!(result.to_string().trim_matches('"'), expected, "{data}");
+        }
+    }
+}
+
 /// Executions with and without the normal setup can follow each other.
 #[test]
 fn planned_entry_points_leave_no_state_behind() {

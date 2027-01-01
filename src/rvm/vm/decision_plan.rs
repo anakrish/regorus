@@ -25,6 +25,11 @@
 //!   `prepared_input`).
 //! - Definitions of a node that require one `input` path to be one of a few
 //!   strings are indexed on that path. Guards the index answers are dropped.
+//! - Cheap guards of a rule body are tested first. This is not observable: an
+//!   error in the body of a rule or function only fails that body.
+//! - Definitions that all give the same constant run until the first success.
+//! - A call that is only tested and whose definitions have one guard each is
+//!   replaced by these guards.
 //!
 //! Evaluation borrows from `input`, `data` and the plan and does not touch the
 //! VM until it has a result. Whenever it cannot finish (instruction limit) or
@@ -44,7 +49,8 @@
 //! the whole program can reach the call depth limit.
 //!
 //! Evaluation charges one instruction per entered definition and per entered
-//! `else` body, which the original instructions always exceed.
+//! `else` body, which the original instructions always exceed. Calls that are
+//! only tested and reduce to their guards are not charged.
 
 use crate::rvm::instructions::{
     FunctionCallParams, GuardMode, Instruction, LiteralOrRegister, LoopMode, LoopStartParams,
@@ -85,6 +91,11 @@ const MAX_UNROLLED_ROWS: usize = 32;
 const MAX_NESTING: usize = 8;
 /// Arguments a `FunctionCall` instruction can pass.
 const MAX_ARGUMENTS: usize = 8;
+/// Estimated cost of every term that contains a call.
+const CALL_COST: u32 = 1 << 16;
+/// Deepest search for an argument in a term.
+const MAX_ARGUMENT_DEPTH: usize = 6;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Comparison {
     Eq,
@@ -1924,6 +1935,229 @@ impl<'p> Builder<'p> {
         Some(())
     }
 
+    /// Makes the finished graph cheaper to evaluate.
+    fn simplify(&mut self) {
+        // Terms only depend on earlier ones.
+        for position in 0..self.terms.len() {
+            let simplified = match self.terms.get(position).copied() {
+                Some(Op::Not(operand)) => Op::Not(self.condition(operand)),
+                Some(Op::Either { first, second }) => Op::Either {
+                    first,
+                    second: self.condition(second),
+                },
+                Some(Op::Call(node)) => {
+                    self.simplify_node(node);
+                    continue;
+                }
+                _ => continue,
+            };
+            if let Some(op) = self.terms.get_mut(position) {
+                *op = simplified;
+            }
+        }
+        self.order_guards();
+    }
+
+    fn simplify_node(&mut self, index: u32) {
+        let Ok(index) = usize::try_from(index) else {
+            return;
+        };
+        let Some(node) = self.nodes.get_mut(index) else {
+            return;
+        };
+        let mut definitions = mem::take(&mut node.definitions);
+        // The call itself has checked its arguments.
+        for definition in &mut definitions {
+            definition.parameters.retain(|step| {
+                !matches!(*step, Step::Guard(term, GuardMode::NotUndefined)
+                    if node.arguments.contains(&term))
+            });
+        }
+        for body in definitions.iter_mut().flat_map(|d| &mut d.bodies) {
+            for step in &mut body.steps {
+                if let Step::Guard(ref mut term, GuardMode::Condition | GuardMode::Not) = *step {
+                    *term = self.condition(*term);
+                }
+            }
+        }
+        // Later definitions cannot conflict, and their errors only fail them.
+        let is_settled = self.common_value(&definitions).is_some();
+        if let Some(node) = self.nodes.get_mut(index) {
+            node.early_exit |= is_settled && !node.inline;
+            node.definitions = definitions;
+        }
+    }
+
+    /// The constant that every success of the definitions returns.
+    fn common_value(&self, definitions: &[Definition]) -> Option<&Value> {
+        let mut values = definitions
+            .iter()
+            .flat_map(|definition| &definition.bodies)
+            .map(|body| self.constant_value(body.value));
+        let first = values.next()??;
+        values.all(|value| value == Some(first)).then_some(first)
+    }
+
+    /// Returns a term that passes as a condition exactly if `term` does.
+    fn condition(&mut self, term: TermId) -> TermId {
+        let depth = |this: &Self, term| at(&this.infos, term).map(|info| info.depth);
+        match self.any_guard(term) {
+            Some(guard) if depth(self, guard) <= depth(self, term) => guard,
+            _ => term,
+        }
+    }
+
+    /// For a call of a function such as `f(x) if g`, `f(x) if h`: whether `g`
+    /// or `h` passes.
+    fn any_guard(&mut self, term: TermId) -> Option<TermId> {
+        let Op::Call(node) = *at(&self.terms, term)? else {
+            return None;
+        };
+        let node = at(&self.nodes, node)?;
+        let fails = |value: &Value| guard_passes(value, GuardMode::Not);
+        let default_passes = node
+            .default
+            .is_some_and(|default| !self.constant_value(default).is_some_and(fails));
+        if node.rule.is_some()
+            || node.index.is_some()
+            || default_passes
+            || self.is_fallible(term)
+            || self.common_value(&node.definitions).is_none_or(fails)
+        {
+            return None;
+        }
+        let mut guards = Vec::with_capacity(node.definitions.len());
+        for definition in &node.definitions {
+            let [ref body] = *definition.bodies.as_slice() else {
+                return None;
+            };
+            let [Step::Guard(guard, GuardMode::Condition)] = *body.steps.as_slice() else {
+                return None;
+            };
+            // An undefined argument makes the call undefined.
+            let mut arguments = node.arguments.iter();
+            if !definition.parameters.is_empty()
+                || self.is_fallible(guard)
+                || !arguments.all(|&argument| self.fails_without(guard, argument))
+            {
+                return None;
+            }
+            guards.push(guard);
+        }
+        let (&last, others) = guards.split_last()?;
+        // `Either` tests its first operand for `true`.
+        if !others.iter().all(|&guard| self.is_boolean(guard)) {
+            return None;
+        }
+        let mut others = others.iter().copied();
+        let Some(mut any) = others.next() else {
+            return Some(last);
+        };
+        for guard in others.chain([last]) {
+            any = self.term(Op::Either {
+                first: any,
+                second: guard,
+            })?;
+        }
+        Some(any)
+    }
+
+    /// Whether the value of a term is a boolean or undefined.
+    fn is_boolean(&self, term: TermId) -> bool {
+        matches!(
+            at(&self.terms, term),
+            Some(
+                &(Op::Compare { .. }
+                    | Op::Contains { .. }
+                    | Op::Not(_)
+                    | Op::Either { .. }
+                    | Op::AnyKey { .. })
+            )
+        )
+    }
+
+    /// Whether `term` cannot pass as a condition if `argument` is undefined.
+    fn fails_without(&self, term: TermId, argument: TermId) -> bool {
+        match at(&self.terms, term) {
+            Some(&Op::Either { first, second }) => [first, second]
+                .iter()
+                .all(|&operand| self.is_undefined_without(operand, argument, 0)),
+            _ => self.is_undefined_without(term, argument, 0),
+        }
+    }
+
+    /// Whether `term` is undefined if `argument` is. No object has an undefined
+    /// key.
+    fn is_undefined_without(&self, term: TermId, argument: TermId, depth: usize) -> bool {
+        if term == argument {
+            return true;
+        }
+        match at(&self.terms, term) {
+            Some(
+                &(Op::Index {
+                    container: a,
+                    key: b,
+                }
+                | Op::Compare {
+                    left: a, right: b, ..
+                }
+                | Op::Contains {
+                    collection: a,
+                    value: b,
+                }),
+            ) if depth < MAX_ARGUMENT_DEPTH => {
+                let depth = depth.saturating_add(1);
+                self.is_undefined_without(a, argument, depth)
+                    || self.is_undefined_without(b, argument, depth)
+            }
+            _ => false,
+        }
+    }
+
+    /// Estimates the cost of a term, as if nothing were remembered.
+    fn cost(&self, term: TermId, known: &mut BTreeMap<TermId, u32>) -> u32 {
+        if let Some(&cost) = known.get(&term) {
+            return cost;
+        }
+        let (own, operands) = match at(&self.terms, term) {
+            None | Some(&Op::Call(_)) => (CALL_COST, [None, None]),
+            Some(&(Op::Constant(_) | Op::Input | Op::Data | Op::Argument(_) | Op::Field(_))) => {
+                (0, [None, None])
+            }
+            Some(&Op::Index { container, key }) => {
+                let is_constant = self.constant_value(key).is_some();
+                let own = if is_constant { 1 } else { 4 };
+                (own, [Some(container), Some(key)])
+            }
+            Some(&Op::DataIndex { container, key, .. }) => (4, [Some(container), Some(key)]),
+            Some(&(Op::IsText { value, .. } | Op::Not(value))) => (1, [Some(value), None]),
+            Some(&Op::Compare { left, right, .. }) => (1, [Some(left), Some(right)]),
+            Some(&Op::Contains { collection, value }) => (2, [Some(collection), Some(value)]),
+            Some(&Op::Either { first, second }) => (1, [Some(first), Some(second)]),
+            Some(&Op::AnyKey { container, keys }) => (8, [Some(container), Some(keys)]),
+        };
+        let cost = operands.into_iter().flatten().fold(own, |sum: u32, term| {
+            sum.saturating_add(self.cost(term, known)).min(CALL_COST)
+        });
+        known.insert(term, cost);
+        cost
+    }
+
+    /// Moves cheap guards before expensive ones where only the conjunction
+    /// matters. Guards with calls come last, in their original order, so that no
+    /// call runs that the original instructions skip.
+    fn order_guards(&mut self) {
+        let mut known = BTreeMap::new();
+        let mut nodes = mem::take(&mut self.nodes);
+        for node in nodes.iter_mut().filter(|node| !node.inline) {
+            for body in node.definitions.iter_mut().flat_map(|d| &mut d.bodies) {
+                body.steps
+                    .sort_by_cached_key(|step| self.cost(step.term(), &mut known));
+            }
+        }
+        self.nodes = nodes;
+    }
+
     /// Returns the constant path from `data` to `term`.
     fn data_path(&self, mut term: TermId) -> Option<Vec<Value>> {
         let mut path = Vec::new();
@@ -2402,6 +2636,7 @@ fn plan_rule(
         None => None,
     };
     let root = builder.call(rule, arguments)?;
+    builder.simplify();
     builder.finish(root, paths, call_chain, argument_count)
 }
 

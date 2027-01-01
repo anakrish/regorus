@@ -313,6 +313,99 @@ else := "last" if constant(input.x) == 1
     assert_eq!(results, expected.map(Value::from));
 }
 
+/// Calls that are only tested are replaced by the guards of the function if an
+/// undefined argument fails all of them.
+#[test]
+fn tested_calls_keep_their_meaning() {
+    // Definitions of `f`, and whether the call is replaced.
+    let functions = [
+        ("f(a, b) if a == b\nf(a, b) if data.up[a][b]", true),
+        ("f(a, b) if a == b\nf(a, b) if a != 2", false),
+        ("f(a, b) if a == b\nf(a, b) if not data.up[a][b]", false),
+        ("f(a, b) if a == b\nf(a, b) := 7 if data.up[a][b]", false),
+        (
+            "f(a, b) if a == b\nf(a, b) := false if data.up[a][b]",
+            false,
+        ),
+        ("f(a, b) := false if a == b", false),
+        ("f(a, b) if a < b\nf(a, b) if a == b", false),
+        ("default f(_, _) := false\nf(a, b) if a == b", true),
+        ("default f(_, _) := 1\nf(a, b) if a == b", true),
+        ("f(a, b) if { a == b; a != 2 }", false),
+        ("f(a, b) if data.up[a][b]\nf(a, b) if a == b", false),
+        ("f(a, b) if g(a, b)\ng(a, b) if a == b", true),
+    ];
+    let inputs = [
+        "{}",
+        r#"{"x": "ann"}"#,
+        r#"{"y": "ann"}"#,
+        r#"{"x": "ann", "y": "ann"}"#,
+        r#"{"x": "ann", "y": "team"}"#,
+        r#"{"x": "ann", "y": "off"}"#,
+        r#"{"x": 1, "y": 2}"#,
+        r#"{"x": 2, "y": 2}"#,
+        r#"{"x": 2, "y": "ann"}"#,
+    ];
+    let data = r#"{"up": {"ann": {"team": true, "off": false}}}"#;
+    for (function, is_replaced) in functions {
+        for test in ["f(input.x, input.y)", "not f(input.x, input.y)"] {
+            let policy = format!(
+                "package p\nimport rego.v1\n{function}\ndefault allow := false\nallow if {test}\n"
+            );
+            let planned = compile(&policy);
+            let original = without_plans(&planned);
+            for input in inputs {
+                compare(&planned, &original, &json(data), &json(input), true);
+            }
+            // Unlike the interpreter, instructions ignore default functions.
+            if !function.starts_with("default") {
+                check(&policy, data, &inputs);
+            }
+            // Two instructions of the entry point and the definition of `allow`.
+            let input = json(inputs[2]);
+            let executed = SETUPS[0].run(&compile(&policy), &json(data), &input);
+            assert_eq!(executed.executed, 3, "{policy}");
+            let input = json(inputs[5]);
+            let executed = SETUPS[0].run(&compile(&policy), &json(data), &input);
+            assert_eq!(executed.executed == 3, is_replaced, "{policy}");
+        }
+    }
+}
+
+/// The order of guards and of definitions with equal values is not observable.
+#[test]
+fn reordered_guards_keep_the_result() {
+    let policy = r#"
+package p
+import rego.v1
+slow(x) if { x.a; x.b }
+slow(x) if { x.c < 3; x.a }
+r if { slow(input); input.c < 2; input.kind == "k" }
+r if { input.c < input.b; slow(input) }
+r if { not slow(input); input.b }
+s := 1 if { input.b < 1; input.kind == "k" }
+s := 2 if { input.c < 1; input.kind == "k" }
+allow := [1, 2][s] if { r; s }
+else := "r" if r
+else := "s" if s
+"#;
+    let mut inputs = Vec::new();
+    for a in ["", r#""a": true, "#] {
+        for b in ["", r#""b": true, "#, r#""b": 0, "#] {
+            for c in ["", r#""c": "x", "#, r#""c": 0, "#] {
+                for kind in ["k", "other"] {
+                    inputs.push(format!(r#"{{{a}{b}{c}"kind": "{kind}"}}"#));
+                }
+            }
+        }
+    }
+    let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+    let results = check(policy, "{}", &inputs);
+    for expected in [Value::from("r"), Value::from("s"), Value::Undefined] {
+        assert!(results.contains(&expected), "{expected}: {results:?}");
+    }
+}
+
 #[test]
 fn conflicts_are_undefined_without_the_default() {
     for prefix in ["", "default f(_) := 9\n", "default r := 9\n"] {

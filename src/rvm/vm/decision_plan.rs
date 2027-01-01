@@ -28,8 +28,8 @@
 //! run the rule again. Plans are therefore used only if no chain of calls in
 //! the whole program can reach the call depth limit.
 //!
-//! Evaluation charges one instruction per entered body, which the original
-//! instructions always exceed.
+//! Evaluation charges one instruction per entered definition and per entered
+//! `else` body, which the original instructions always exceed.
 
 use crate::rvm::instructions::{FunctionCallParams, GuardMode, Instruction, LiteralOrRegister};
 use crate::rvm::program::{Program, RuleInfo, RuleType};
@@ -119,6 +119,14 @@ enum Step {
     Check(TermId),
 }
 
+impl Step {
+    const fn term(self) -> TermId {
+        match self {
+            Self::Guard(term, _) | Self::Check(term) => term,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Body {
     steps: Vec<Step>,
@@ -128,7 +136,21 @@ struct Body {
 /// Bodies after the first are `else` bodies.
 #[derive(Debug)]
 struct Definition {
+    /// Checks of the parameter patterns. If one fails, no body runs.
+    parameters: Vec<Step>,
     bodies: Vec<Body>,
+}
+
+impl Definition {
+    /// Terms the definition depends on directly.
+    fn terms(&self) -> impl Iterator<Item = TermId> + '_ {
+        let in_bodies = self.bodies.iter().flat_map(|body| {
+            let tested = body.steps.iter().map(|step| step.term());
+            tested.chain([body.value])
+        });
+        let in_parameters = self.parameters.iter().map(|step| step.term());
+        in_parameters.chain(in_bodies)
+    }
 }
 
 /// One inlined rule, or one function with its arguments substituted.
@@ -415,10 +437,15 @@ impl<'a> Session<'a, '_> {
 
     /// Returns the value of the first body that succeeds.
     fn definition(&mut self, definition: &'a Definition) -> Result<Option<&'a Value>, Stop> {
-        for body in &definition.bodies {
-            self.charged = self.charged.saturating_add(1);
-            if self.charged > self.budget {
-                return Err(Stop::Fallback);
+        self.charge()?;
+        match self.steps(&definition.parameters) {
+            Ok(()) => {}
+            Err(Stop::Fail) => return Ok(None),
+            Err(Stop::Fallback) => return Err(Stop::Fallback),
+        }
+        for (position, body) in definition.bodies.iter().enumerate() {
+            if position > 0 {
+                self.charge()?;
             }
             match self.body(body) {
                 Ok(value) if !is_undefined(value) => return Ok(Some(value)),
@@ -429,8 +456,21 @@ impl<'a> Session<'a, '_> {
         Ok(None)
     }
 
+    const fn charge(&mut self) -> Result<(), Stop> {
+        self.charged = self.charged.saturating_add(1);
+        if self.charged > self.budget {
+            return Err(Stop::Fallback);
+        }
+        Ok(())
+    }
+
     fn body(&mut self, body: &'a Body) -> Result<&'a Value, Stop> {
-        for step in &body.steps {
+        self.steps(&body.steps)?;
+        self.value(body.value)
+    }
+
+    fn steps(&mut self, steps: &[Step]) -> Result<(), Stop> {
+        for step in steps {
             match *step {
                 Step::Guard(term, mode) => {
                     if !guard_passes(self.value(term)?, mode) {
@@ -442,7 +482,7 @@ impl<'a> Session<'a, '_> {
                 }
             }
         }
-        self.value(body.value)
+        Ok(())
     }
 }
 
@@ -630,10 +670,10 @@ impl<'p> Builder<'p> {
             undefined: 0,
             truth: [0, 0],
         };
-        builder.undefined = builder.constant(Value::Undefined)?;
+        builder.undefined = builder.new_constant(Value::Undefined)?;
         builder.truth = [
-            builder.constant(Value::Bool(false))?,
-            builder.constant(Value::Bool(true))?,
+            builder.new_constant(Value::Bool(false))?,
+            builder.new_constant(Value::Bool(true))?,
         ];
         Some(builder)
     }
@@ -647,9 +687,18 @@ impl<'p> Builder<'p> {
         }
     }
 
-    /// Constants are not merged by value: equal numbers can differ in
-    /// representation.
+    /// Undefined and booleans have one term each, which other code compares
+    /// with. Other constants are not merged by value: equal numbers can differ
+    /// in representation.
     fn constant(&mut self, value: Value) -> Option<TermId> {
+        match value {
+            Value::Undefined => Some(self.undefined),
+            Value::Bool(value) => Some(self.boolean(value)),
+            value => self.new_constant(value),
+        }
+    }
+
+    fn new_constant(&mut self, value: Value) -> Option<TermId> {
         let index = index_of(self.constants.len())?;
         self.constants.push(value);
         self.term(Op::Constant(index))
@@ -659,11 +708,8 @@ impl<'p> Builder<'p> {
         if let Some(&term) = self.literals.get(&index) {
             return Some(term);
         }
-        let term = match *self.program.literals.get(usize::from(index))? {
-            Value::Undefined => self.undefined,
-            Value::Bool(value) => self.boolean(value),
-            ref value => self.constant(value.clone())?,
-        };
+        let value = self.program.literals.get(usize::from(index))?.clone();
+        let term = self.constant(value)?;
         self.literals.insert(index, term);
         Some(term)
     }
@@ -698,19 +744,8 @@ impl<'p> Builder<'p> {
             Op::Call(node) => {
                 let node = at(&self.nodes, node)?;
                 let mut depth = 0;
-                let steps = node
-                    .definitions
-                    .iter()
-                    .flat_map(|definition| &definition.bodies)
-                    .flat_map(|body| {
-                        body.steps
-                            .iter()
-                            .map(|step| match *step {
-                                Step::Guard(term, _) | Step::Check(term) => term,
-                            })
-                            .chain([body.value])
-                    });
-                for term in steps.chain(node.arguments.iter().copied()) {
+                let terms = node.definitions.iter().flat_map(Definition::terms);
+                for term in terms.chain(node.arguments.iter().copied()) {
                     depth = info(term)?.depth.max(depth);
                 }
                 (depth, false)
@@ -810,13 +845,16 @@ impl<'p> Builder<'p> {
 
         let mut definitions = Vec::with_capacity(info.definitions.len());
         for (ordinal, entries) in info.definitions.iter().enumerate() {
-            let parameters = info.destructuring_blocks.get(ordinal).copied().flatten();
+            let block = info.destructuring_blocks.get(ordinal).copied().flatten();
+            let Some((decoder, parameters)) = self.parameters(info, arguments, block)? else {
+                continue;
+            };
             let mut bodies = Vec::with_capacity(entries.len());
             for &entry in entries {
-                bodies.extend(self.body(info, arguments, parameters, entry)?);
+                bodies.extend(self.body(decoder.clone(), entry)?);
             }
             if !bodies.is_empty() {
-                definitions.push(Definition { bodies });
+                definitions.push(Definition { parameters, bodies });
             }
         }
         if info.definitions.is_empty() && arguments.is_some() {
@@ -832,12 +870,14 @@ impl<'p> Builder<'p> {
         if arguments.is_empty() {
             let constant = match *definitions.as_slice() {
                 [] => Some(default.unwrap_or(self.undefined)),
-                [ref definition] => match *definition.bodies.as_slice() {
-                    [ref body] if body.steps.is_empty() => {
-                        self.constant_value(body.value).map(|_| body.value)
+                [ref definition] if definition.parameters.is_empty() => {
+                    match *definition.bodies.as_slice() {
+                        [ref body] if body.steps.is_empty() => {
+                            self.constant_value(body.value).map(|_| body.value)
+                        }
+                        _ => None,
                     }
-                    _ => None,
-                },
+                }
                 _ => None,
             };
             if constant.is_some() {
@@ -867,15 +907,15 @@ impl<'p> Builder<'p> {
         self.term(Op::Call(id))
     }
 
-    /// Decodes one body, preceded by the parameter patterns of its definition.
-    /// Returns `Some(None)` if the body never succeeds.
-    fn body(
+    /// Decodes the parameter patterns of a definition. Returns the state in
+    /// which each of its bodies starts and the checks, or `Some(None)` if the
+    /// patterns never match.
+    fn parameters(
         &mut self,
         info: &RuleInfo,
         arguments: Option<&[TermId]>,
-        parameters: Option<u32>,
-        entry: u32,
-    ) -> Option<Option<Body>> {
+        block: Option<u32>,
+    ) -> Option<Option<(Decoder, Vec<Step>)>> {
         let mut registers: Vec<Option<TermId>> =
             vec![Some(self.undefined); usize::from(info.num_registers)];
         // Registers that keep their value from one body to the next: the
@@ -899,15 +939,18 @@ impl<'p> Builder<'p> {
             written: false,
             steps: Vec::new(),
         };
-        let end = match parameters {
+        let end = match block {
             Some(block) => self.block(&mut decoder, block, true)?,
             None => BlockEnd::Passed,
         };
-        let end = match end {
-            BlockEnd::Passed => self.block(&mut decoder, entry, false)?,
-            BlockEnd::Dead => BlockEnd::Dead,
-        };
-        let value = decoder.read(info.result_reg);
+        let steps = mem::take(&mut decoder.steps);
+        Some(matches!(end, BlockEnd::Passed).then_some((decoder, steps)))
+    }
+
+    /// Decodes one body. Returns `Some(None)` if it never succeeds.
+    fn body(&mut self, mut decoder: Decoder, entry: u32) -> Option<Option<Body>> {
+        let end = self.block(&mut decoder, entry, false)?;
+        let value = decoder.read(decoder.result);
         let body = match end {
             BlockEnd::Passed if value? != self.undefined => Some(Body {
                 steps: decoder.steps,
@@ -1165,7 +1208,7 @@ impl<'p> Builder<'p> {
         for body in &definition.bodies {
             let mut required = Constraints::new();
             let mut exact = true;
-            for step in &body.steps {
+            for step in definition.parameters.iter().chain(&body.steps) {
                 let Step::Guard(term, GuardMode::Condition) = *step else {
                     exact = false;
                     continue;
@@ -1274,7 +1317,7 @@ impl<'p> Builder<'p> {
         // all its guards that depend on nothing else.
         for definition in &mut node.definitions {
             if let [ref mut body] = *definition.bodies.as_mut_slice() {
-                body.steps.retain(|step| match *step {
+                let is_needed = |step: &Step| match *step {
                     Step::Guard(term, GuardMode::Condition) => {
                         let required = self.constraints(term);
                         required.len() != 1
@@ -1283,7 +1326,9 @@ impl<'p> Builder<'p> {
                                 .is_some_and(|constraint| constraint.exact)
                     }
                     _ => true,
-                });
+                };
+                definition.parameters.retain(is_needed);
+                body.steps.retain(is_needed);
             }
         }
         Some(())
@@ -1322,12 +1367,7 @@ impl<'p> Builder<'p> {
                     let node = at(&self.nodes, node)?;
                     pending.extend(&node.arguments);
                     pending.extend(node.index.as_ref().map(|index| index.key));
-                    for body in node.definitions.iter().flat_map(|d| &d.bodies) {
-                        pending.push(body.value);
-                        pending.extend(body.steps.iter().map(|step| match *step {
-                            Step::Guard(tested, _) | Step::Check(tested) => tested,
-                        }));
-                    }
+                    pending.extend(node.definitions.iter().flat_map(Definition::terms));
                 }
             }
         }
@@ -1392,6 +1432,7 @@ enum BlockEnd {
     Dead,
 }
 
+#[derive(Clone)]
 struct Decoder {
     /// Terms held by the registers; `None` is not readable.
     registers: Vec<Option<TermId>>,

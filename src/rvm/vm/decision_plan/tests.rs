@@ -634,6 +634,91 @@ fn plans_are_rebuilt_after_loading_and_ignored_when_stale() {
 }
 
 #[test]
+fn undefined_folded_values_fall_to_the_next_body_or_default() {
+    for (tail, expected) in [
+        ("else := k.foo", FALSE),
+        ("else := k.foo if true\nelse := 5", Value::from(5)),
+        ("else := k.a.b", FALSE),
+        ("else := k.a", Value::from(7)),
+        ("else := f(k.foo)", FALSE),
+    ] {
+        let policy = format!(
+            "package p\nimport rego.v1\nk := {{\"a\": 7}}\nf(x) := x\ndefault allow := false\nallow := 1 if false\n{tail}\n"
+        );
+        let results = check(&policy, "{}", &["{}"]);
+        assert_eq!(results, [expected], "{tail}");
+    }
+    let empty = "package p\nimport rego.v1\nk := {}\ndefault allow := false\nallow := 1 if false\nelse := k.foo\n";
+    assert_eq!(check(empty, "{}", &["{}"]), [FALSE]);
+}
+
+#[test]
+fn parameters_are_checked_once_per_definition() {
+    let mut policy = String::from(
+        "package p\nimport rego.v1\ndefault allow := false\nallow if f(input.x)\nf(1) := 0 if input.first\n",
+    );
+    for value in 1..10 {
+        policy.push_str(&format!("else := {value} if input.a\n"));
+    }
+    policy.push_str("else := 10\n");
+    let results = check(
+        &policy,
+        "{}",
+        &[
+            r#"{"x": 2}"#,
+            r#"{"x": 1}"#,
+            r#"{"x": 1, "first": true}"#,
+            r#"{"x": 1, "a": true}"#,
+            "{}",
+        ],
+    );
+    assert_eq!(results, [FALSE, TRUE, TRUE, TRUE, FALSE]);
+    let program = compile(&policy);
+    let limited = Setup {
+        limit: 13,
+        ..SETUPS[0]
+    };
+    let result = limited.run(&program, &json("{}"), &json(r#"{"x": 2}"#));
+    assert_eq!(result.result, Ok(FALSE));
+}
+
+#[test]
+fn else_bodies_see_parameters() {
+    let policy = r#"
+package p
+import rego.v1
+f(a, b, "k") := a if a == input.want
+else := b if b == input.want
+else := "both" if { a == 1; b == 2 }
+f(a, _, "other") := a
+allow := f(input.a, input.b, input.name)
+"#;
+    let results = check(
+        policy,
+        "{}",
+        &[
+            r#"{"a": 1, "b": 2, "name": "k", "want": 1}"#,
+            r#"{"a": 1, "b": 2, "name": "k", "want": 2}"#,
+            r#"{"a": 1, "b": 2, "name": "k"}"#,
+            r#"{"a": 1, "b": 3, "name": "k"}"#,
+            r#"{"a": 1, "b": 2, "name": "other"}"#,
+            r#"{"a": 1, "b": 2, "name": "none"}"#,
+            r#"{"a": 1, "name": "other"}"#,
+        ],
+    );
+    let expected = [
+        Value::from(1),
+        Value::from(2),
+        "both".into(),
+        Value::Undefined,
+        Value::from(1),
+        Value::Undefined,
+        Value::Undefined,
+    ];
+    assert_eq!(results, expected);
+}
+
+#[test]
 fn plans_are_stale_after_changing_the_representation_of_a_number() {
     let big = 9_007_199_254_740_992_u64;
     let float = Value::from(9_007_199_254_740_992.0_f64);
@@ -692,7 +777,10 @@ impl Lcg {
 }
 
 const VALUES: [&str; 8] = ["\"a\"", "\"b\"", "\"c\"", "1", "2", "true", "false", "null"];
-const PATHS: [&str; 5] = [
+const PATHS: [&str; 8] = [
+    "c.a",
+    "c.b",
+    "c.none",
     "input.k",
     "input.x",
     "input.y.z",
@@ -754,18 +842,28 @@ fn body(rng: &mut Lcg, level: usize, variables: &[&str]) -> String {
     statements.join("; ")
 }
 
-fn definitions(rng: &mut Lcg, level: usize, name: &str, parameters: &str) -> String {
-    let variables: &[&str] = if parameters.is_empty() {
-        &[]
-    } else {
-        &["p", "q"]
-    };
+/// Parameter patterns of the functions and their variables.
+const PARAMETERS: [(&str, &[&str]); 6] = [
+    ("(p, q)", &["p", "q"]),
+    ("(p, q)", &["p", "q"]),
+    ("(p, \"a\")", &["p"]),
+    ("(1, q)", &["q"]),
+    ("(\"b\", \"a\")", &[]),
+    ("(true, _)", &[]),
+];
+
+fn definitions(rng: &mut Lcg, level: usize, name: &str, is_function: bool) -> String {
     let mut text = String::new();
-    if parameters.is_empty() && rng.below(3) == 0 {
+    if !is_function && rng.below(3) == 0 {
         text.push_str(&format!("default {name} := {}\n", rng.pick(&VALUES)));
     }
     let same = rng.pick(&VALUES);
     for _ in 0..=rng.below(4) {
+        let (parameters, variables) = if is_function {
+            PARAMETERS[rng.below(PARAMETERS.len())]
+        } else {
+            ("", &[][..])
+        };
         let value = match rng.below(6) {
             0 => rng.pick(&VALUES).to_string(),
             1 => expression(rng, level, variables, 0),
@@ -775,12 +873,14 @@ fn definitions(rng: &mut Lcg, level: usize, name: &str, parameters: &str) -> Str
         text.push_str(&format!(
             "{name}{parameters} := {value} if {{ {condition} }}\n"
         ));
-        if rng.below(5) == 0 {
+        let bodies = rng.below(10);
+        for _ in 6..bodies {
             let condition = body(rng, level, variables);
-            text.push_str(&format!(
-                "else := {} if {{ {condition} }}\n",
-                rng.pick(&VALUES)
-            ));
+            let value = expression(rng, level, variables, 0);
+            text.push_str(&format!("else := {value} if {{ {condition} }}\n"));
+        }
+        if bodies > 7 {
+            text.push_str(&format!("else := {}\n", rng.pick(&PATHS)));
         }
     }
     text
@@ -796,17 +896,12 @@ fn random_policies_match_original() {
     ];
     let (mut planned, mut cheaper, mut values) = (0_usize, 0_usize, Vec::new());
     for _ in 0..count {
-        let mut policy = "package p\nimport rego.v1\n".to_string();
+        let mut policy = "package p\nimport rego.v1\nc := {\"a\": \"a\", \"b\": 1}\n".to_string();
         for level in 0..3 {
-            policy.push_str(&definitions(&mut rng, level, &format!("r{level}"), ""));
-            policy.push_str(&definitions(
-                &mut rng,
-                level,
-                &format!("f{level}"),
-                "(p, q)",
-            ));
+            policy.push_str(&definitions(&mut rng, level, &format!("r{level}"), false));
+            policy.push_str(&definitions(&mut rng, level, &format!("f{level}"), true));
         }
-        policy.push_str(&definitions(&mut rng, 3, "allow", ""));
+        policy.push_str(&definitions(&mut rng, 3, "allow", false));
         let mut engine = Engine::new();
         // Some combinations are rejected, e.g. constant conflicts.
         if engine

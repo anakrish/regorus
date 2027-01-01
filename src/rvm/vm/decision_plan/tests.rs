@@ -633,6 +633,47 @@ fn plans_are_rebuilt_after_loading_and_ignored_when_stale() {
     }
 }
 
+#[test]
+fn plans_are_stale_after_changing_the_representation_of_a_number() {
+    let big = 9_007_199_254_740_992_u64;
+    let float = Value::from(9_007_199_254_740_992.0_f64);
+    let nest = |number: &Value| {
+        let mut object = Value::new_object();
+        object
+            .as_object_mut()
+            .expect("object")
+            .insert("n".into(), Value::from(Vec::from([number.clone()])));
+        object
+    };
+    for (rule, before, after) in [
+        ("k := 9007199254740992", Value::from(big), float.clone()),
+        (
+            "o := {\"n\": [9007199254740992]}\nk := o.n[0]",
+            nest(&Value::from(big)),
+            nest(&float),
+        ),
+    ] {
+        let policy = format!("package p\nimport rego.v1\n{rule}\nallow := k + input.x\n");
+        let program = compile(&policy);
+        assert!(plan_count(&program) > 0, "{rule}");
+        let mut edited = (*program).clone();
+        let position = edited
+            .literals
+            .iter()
+            .position(|literal| *literal == before)
+            .expect("literal");
+        edited.literals[position] = after;
+        let original = without_plans(&edited);
+        let edited = Arc::new(edited);
+        let run = |program| {
+            let result = SETUPS[0].run(program, &Value::Undefined, &json(r#"{"x": 1}"#));
+            result.result.expect("result").to_json_str().expect("json")
+        };
+        assert_ne!(run(&program), run(&edited), "{rule}");
+        assert_eq!(run(&edited), run(&original), "{rule}");
+    }
+}
+
 /// Deterministic pseudo-random generator.
 struct Lcg(u64);
 

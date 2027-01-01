@@ -27,6 +27,12 @@ use super::Program;
     feature = "bench-input-slots",
     feature = "bench-rule-group-lower"
 ))]
+use crate::number::Number;
+#[cfg(any(
+    feature = "bench-rule-index",
+    feature = "bench-input-slots",
+    feature = "bench-rule-group-lower"
+))]
 use crate::rvm::instructions::{ChainedIndexParams, Instruction};
 #[cfg(any(
     feature = "bench-rule-index",
@@ -40,6 +46,12 @@ use crate::value::Value;
     feature = "bench-rule-group-lower"
 ))]
 use alloc::vec::Vec;
+#[cfg(any(
+    feature = "bench-rule-index",
+    feature = "bench-input-slots",
+    feature = "bench-rule-group-lower"
+))]
+use core::mem;
 
 #[cfg(feature = "bench-rule-index")]
 use super::{RuleInfo, RuleType};
@@ -161,9 +173,38 @@ fn shared_ptr(v: &Value) -> Option<*const u8> {
     feature = "bench-input-slots",
     feature = "bench-rule-group-lower"
 ))]
+/// Whether the literals are equal including the representation of numbers, on
+/// which arithmetic depends.
 fn same_literal(a: &Value, b: &Value) -> bool {
-    let shared = matches!((shared_ptr(a), shared_ptr(b)), (Some(x), Some(y)) if x == y);
-    shared || a == b
+    if matches!((shared_ptr(a), shared_ptr(b)), (Some(x), Some(y)) if x == y) {
+        return true;
+    }
+    match *a {
+        Value::Number(ref a) => matches!(*b, Value::Number(ref b) if same_number(a, b)),
+        Value::Array(ref a) => matches!(*b, Value::Array(ref b)
+            if a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| same_literal(a, b))),
+        Value::Set(ref a) => matches!(*b, Value::Set(ref b)
+            if a.len() == b.len()
+                && a.iter_sorted().zip(b.iter_sorted()).all(|(a, b)| same_literal(a, b))),
+        Value::Object(ref a) => matches!(*b, Value::Object(ref b)
+            if a.len() == b.len()
+                && a.iter_sorted()
+                    .zip(b.iter_sorted())
+                    .all(|(a, b)| same_literal(a.0, b.0) && same_literal(a.1, b.1))),
+        _ => a == b,
+    }
+}
+
+#[cfg(any(
+    feature = "bench-rule-index",
+    feature = "bench-input-slots",
+    feature = "bench-rule-group-lower"
+))]
+fn same_number(a: &Number, b: &Number) -> bool {
+    match *a {
+        Number::Float(a) => matches!(*b, Number::Float(b) if a.to_bits() == b.to_bits()),
+        _ => mem::discriminant(a) == mem::discriminant(b) && a == b,
+    }
 }
 
 #[cfg(any(

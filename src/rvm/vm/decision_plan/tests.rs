@@ -587,6 +587,102 @@ fn overlapping_recursive_rules_have_no_plans() {
     assert_eq!(plan_count(&program), 0);
 }
 
+/// A failed guard skips the rest of a block, including an instruction that
+/// restores a register. The next row or the code after the block sees that.
+#[test]
+fn registers_restored_after_a_guard_are_not_carried_over() {
+    use crate::rvm::instructions::{GuardMode, LoopMode, LoopStartParams};
+    use crate::rvm::Instruction;
+    let base = compile("package p\nallow := input.flag\n");
+    let is_init =
+        |instruction: &&Instruction| matches!(**instruction, Instruction::RuleInit { .. });
+    let init = base.instructions.iter().find(is_init).expect("rule");
+    let Instruction::RuleInit { result_reg, .. } = *init else {
+        unreachable!()
+    };
+    let index = |position: usize| u16::try_from(position).expect("index");
+    let (input, saved, flag, previous, rows, row, found) = (10, 11, 12, 13, 14, 15, 16);
+    let build = |restore: bool, in_loop: bool| {
+        let mut program = (*base).clone();
+        program.rule_infos[0].num_registers = 20;
+        let key = index(program.add_literal("flag".into()));
+        let array = index(program.add_literal(json("[1, 2]")));
+        let start = program.instructions.len() + 1;
+        let load = |dest| Instruction::IndexLiteral {
+            dest,
+            container: input,
+            literal_idx: key,
+        };
+        let mut code = Vec::from([
+            Instruction::LoadInput { dest: input },
+            load(saved),
+            load(flag),
+            Instruction::Load {
+                dest: rows,
+                literal_idx: array,
+            },
+        ]);
+        let head = code.len();
+        let mut block = Vec::from([
+            Instruction::Move {
+                dest: previous,
+                src: flag,
+            },
+            Instruction::LoadTrue { dest: flag },
+            Instruction::Guard {
+                register: previous,
+                mode: GuardMode::Condition,
+            },
+        ]);
+        if restore {
+            block.push(Instruction::Move {
+                dest: flag,
+                src: saved,
+            });
+        }
+        let body_start = start + head + 1;
+        let loop_end = body_start + block.len() + 1;
+        let params_index = program.add_loop_params(LoopStartParams {
+            mode: LoopMode::Any,
+            collection: rows,
+            key_reg: row,
+            value_reg: row,
+            result_reg: found,
+            body_start: index(body_start),
+            loop_end: index(loop_end),
+        });
+        code.push(Instruction::LoopStart { params_index });
+        code.append(&mut block);
+        code.push(Instruction::LoopNext {
+            body_start: index(body_start),
+            loop_end: index(loop_end),
+        });
+        code.extend([
+            Instruction::Move {
+                dest: result_reg,
+                src: if in_loop { found } else { flag },
+            },
+            Instruction::RuleReturn {},
+        ]);
+        let entry = u32::try_from(program.instructions.len()).expect("pc");
+        program.instructions.push(init.clone());
+        program.instructions.append(&mut code);
+        program.rule_infos[0].definitions = crate::Rc::new(Vec::from([Vec::from([entry])]));
+        program.initialize_derived_plans();
+        Arc::new(program)
+    };
+    for (restore, in_loop) in [(true, true), (true, false), (false, true), (false, false)] {
+        let program = build(restore, in_loop);
+        let original = without_plans(&program);
+        // The second row passes the guard and restores the flag.
+        let unset = Value::from(in_loop || !restore);
+        for (input, expected) in [(r#"{"flag": false}"#, unset), (r#"{"flag": true}"#, TRUE)] {
+            let value = compare(&program, &original, &json("{}"), &json(input), true);
+            assert_eq!(value, expected, "restore {restore}, in loop {in_loop}");
+        }
+    }
+}
+
 /// Plans only run in the run-to-completion mode, where responses are queued.
 #[test]
 fn queued_host_await_responses_are_used_in_the_same_order() {

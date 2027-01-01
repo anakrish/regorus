@@ -1128,6 +1128,7 @@ impl<'p> Builder<'p> {
             result: info.result_reg,
             initialized: false,
             written: false,
+            changed: vec![false; usize::from(info.num_registers)],
             nesting: 0,
             steps: Vec::new(),
         };
@@ -1853,6 +1854,9 @@ struct Decoder {
     initialized: bool,
     /// Whether the result has been written since `RuleInit`.
     written: bool,
+    /// Registers that have held another value at some point of this block. A
+    /// guard can leave the block there, even if they are restored later.
+    changed: Vec<bool>,
     /// Number of enclosing branches and loops.
     nesting: usize,
     steps: Vec<Step>,
@@ -1864,19 +1868,20 @@ impl Decoder {
         let nesting = self.nesting.checked_add(1)?;
         (nesting <= MAX_NESTING).then(|| Self {
             registers: self.registers.clone(),
+            changed: vec![false; self.changed.len()],
             nesting,
             steps: Vec::new(),
             ..*self
         })
     }
 
-    /// Makes the registers that a nested block has written unreadable. `None`
+    /// Makes the registers that a nested block has changed unreadable. `None`
     /// if it has written the result.
     fn forget_writes(&mut self, inner: &Self) -> Option<()> {
-        for (register, after) in self.registers.iter_mut().zip(&inner.registers) {
-            if *register != *after {
-                *register = None;
-            }
+        let registers = self.registers.iter_mut().zip(&mut self.changed);
+        for ((register, changed), _) in registers.zip(&inner.changed).filter(|entry| *entry.1) {
+            *register = None;
+            *changed = true;
         }
         (inner.written == self.written).then_some(())
     }
@@ -1884,8 +1889,10 @@ impl Decoder {
     fn forget(&mut self, register: u8) -> Option<()> {
         self.write(register, 0)?;
         *self.registers.get_mut(usize::from(register))? = None;
+        *self.changed.get_mut(usize::from(register))? = true;
         Some(())
     }
+
     fn read(&self, register: u8) -> Option<TermId> {
         self.registers.get(usize::from(register)).copied().flatten()
     }
@@ -1901,7 +1908,11 @@ impl Decoder {
         if !self.initialized && (register == self.result || index == 0) {
             return None;
         }
-        *self.registers.get_mut(index)? = Some(term);
+        let value = self.registers.get_mut(index)?;
+        if *value != Some(term) {
+            *value = Some(term);
+            *self.changed.get_mut(index)? = true;
+        }
         Some(())
     }
 

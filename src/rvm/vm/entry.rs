@@ -3,7 +3,9 @@
 
 use crate::rvm::instructions::{GuardMode, Instruction};
 use crate::rvm::program::{Program, RuleType};
-use crate::Value;
+use crate::value::Set;
+use crate::{Rc, Value};
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::mem;
 
@@ -19,6 +21,12 @@ use paths::PathChecks;
 #[derive(Clone, Debug)]
 pub(super) struct EntryPlan {
     call: EntryCall,
+    input_checks: Option<InputChecks>,
+    extended: Option<Box<ExtendedPlan>>,
+}
+
+#[derive(Clone, Debug)]
+struct ExtendedPlan {
     checks: Option<Checks>,
     remaining: Vec<Definition>,
     early_exit: bool,
@@ -48,13 +56,13 @@ struct Body {
 
 #[derive(Clone, Debug)]
 struct InputChecks {
-    tests: Vec<(u16, InputTest)>,
+    tests: Vec<(Value, InputTest)>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum InputTest {
-    EqualsString(u16),
-    InSet(u16),
+    EqualsString(Rc<str>),
+    InSet(Rc<Set>),
 }
 
 #[derive(Clone, Debug)]
@@ -66,7 +74,7 @@ enum Checks {
 impl Checks {
     fn evaluate(&self, vm: &RegoVM, limit: usize) -> Option<(bool, usize)> {
         match *self {
-            Self::Input(ref checks) => checks.evaluate(&vm.program, &vm.input, limit),
+            Self::Input(ref checks) => checks.evaluate::<0>(&vm.input, limit),
             Self::Paths(ref checks) => checks.evaluate(vm, limit),
         }
     }
@@ -127,25 +135,25 @@ impl InputChecks {
             };
             let operand_value = program.literals.get(usize::from(operand))?;
             let (test_reg, test) = match compare {
-                Eq { dest, left, right }
-                    if left == leaf
-                        && right == literal
-                        && matches!(*operand_value, Value::String(_)) =>
-                {
-                    (dest, InputTest::EqualsString(operand))
+                Eq { dest, left, right } if left == leaf && right == literal => {
+                    let Value::String(ref expected) = *operand_value else {
+                        return None;
+                    };
+                    (dest, InputTest::EqualsString(expected.clone()))
                 }
                 Contains {
                     dest,
                     collection,
                     value,
-                } if collection == literal
-                    && value == leaf
-                    && matches!(*operand_value, Value::Set(_)) =>
-                {
-                    (dest, InputTest::InSet(operand))
+                } if collection == literal && value == leaf => {
+                    let Value::Set(ref set) = *operand_value else {
+                        return None;
+                    };
+                    (dest, InputTest::InSet(set.clone()))
                 }
                 _ => return None,
             };
+            let key_value = program.literals.get(usize::from(key))?;
             // Only the input register is live across checks. A failed check
             // must leave the rule's result Undefined.
             if container != input
@@ -154,42 +162,41 @@ impl InputChecks {
                 || [leaf, literal, test_reg]
                     .iter()
                     .any(|&reg| reg >= registers || reg == input || reg == result)
-                || !matches!(
-                    program.literals.get(usize::from(key)),
-                    Some(&Value::String(_))
-                )
+                || !matches!(*key_value, Value::String(_))
             {
                 return None;
             }
-            tests.push((key, test));
+            tests.push((key_value.clone(), test));
         }
         Some(Self { tests })
     }
 
-    fn evaluate(&self, program: &Program, input: &Value, limit: usize) -> Option<(bool, usize)> {
+    fn evaluate<const ENTRY_COST: usize>(
+        &self,
+        input: &Value,
+        limit: usize,
+    ) -> Option<(bool, usize)> {
         // RuleInit and LoadInput; four instructions per comparison
         // and four more for the true-result tail. For a tight budget use the
         // regular dispatcher, which reports the precise failing PC.
-        let full_cost = self.tests.len().saturating_mul(4).saturating_add(6);
+        let start_cost = 2_usize.saturating_add(ENTRY_COST);
+        let full_cost = self
+            .tests
+            .len()
+            .saturating_mul(4)
+            .saturating_add(start_cost)
+            .saturating_add(4);
         if full_cost > limit {
             return None;
         }
-        let mut cost = 2_usize;
-        for &(key, test) in &self.tests {
-            let key = program.literals.get(usize::from(key))?;
-            let leaf = &input[key];
-            let passed = match test {
-                InputTest::EqualsString(idx) => {
-                    let Value::String(ref expected) = *program.literals.get(usize::from(idx))?
-                    else {
-                        return None;
-                    };
+        let mut cost = start_cost;
+        for test in &self.tests {
+            let leaf = &input[&test.0];
+            let passed = match test.1 {
+                InputTest::EqualsString(ref expected) => {
                     matches!(*leaf, Value::String(ref actual) if actual.as_ref() == expected.as_ref())
                 }
-                InputTest::InSet(idx) => {
-                    let Value::Set(ref set) = *program.literals.get(usize::from(idx))? else {
-                        return None;
-                    };
+                InputTest::InSet(ref set) => {
                     !matches!(*leaf, Value::Undefined) && set.contains(leaf)
                 }
             };
@@ -237,6 +244,10 @@ impl EntryPlan {
                 body: None,
                 multiple: rule.definitions.len() > 1,
             },
+            input_checks: None,
+            extended: None,
+        };
+        let mut extended = ExtendedPlan {
             checks: None,
             remaining: Vec::new(),
             early_exit: rule.early_exit_on_first_success,
@@ -289,22 +300,32 @@ impl EntryPlan {
             };
             if index == 0 {
                 plan.call.body = Some(body);
-                plan.checks = checks;
+                match (plan.call.multiple, checks) {
+                    (false, Some(Checks::Input(input_checks))) => {
+                        plan.input_checks = Some(input_checks);
+                    }
+                    (_, checks) => extended.checks = checks,
+                }
             } else {
-                plan.remaining.push(Definition { body, checks });
+                extended.remaining.push(Definition { body, checks });
             }
         }
-        if plan
+        if extended
             .remaining
             .iter()
             .any(|definition| definition.checks.is_none())
         {
-            plan.checks = None;
+            extended.checks = None;
+        }
+        if plan.call.multiple || extended.checks.is_some() {
+            plan.extended = Some(Box::new(extended));
         }
         Some(plan)
     }
+}
 
-    fn evaluate(&self, vm: &RegoVM) -> Option<(Value, usize)> {
+impl ExtendedPlan {
+    fn evaluate(&self, vm: &RegoVM) -> Option<(bool, usize)> {
         // Reserve the entry CallRule and Return budget before running each body.
         let limit = vm.max_instructions.checked_sub(2)?;
         let (mut succeeded, mut cost) = self.checks.as_ref()?.evaluate(vm, limit)?;
@@ -325,12 +346,7 @@ impl EntryPlan {
                 }
             }
         }
-        let value = if succeeded {
-            Value::Bool(true)
-        } else {
-            Value::Undefined
-        };
-        Some((value, cost.saturating_add(2)))
+        Some((succeeded, cost.saturating_add(2)))
     }
 }
 
@@ -395,17 +411,23 @@ impl RegoVM {
     }
 
     pub(super) fn execute_fast_entry(&mut self, plan: EntryCall) -> Result<Value> {
-        if let Some((value, cost)) = self
-            .entry_plan
-            .as_ref()
-            .and_then(|entry| entry.evaluate(self))
-        {
+        if let Some((succeeded, cost)) = self.entry_plan.as_ref().and_then(|entry| {
+            if let Some(ref checks) = entry.input_checks {
+                checks.evaluate::<2>(&self.input, self.max_instructions)
+            } else {
+                entry.extended.as_deref()?.evaluate(self)
+            }
+        }) {
             self.executed_instructions = cost;
             #[cfg(test)]
             {
                 self.memory_check_count = self.memory_check_count.saturating_add(cost);
             }
-            let value = self.entry_value(plan, value);
+            let value = if succeeded {
+                Value::Bool(true)
+            } else {
+                self.entry_value(plan, Value::Undefined)
+            };
             self.set_register(plan.dest, value.clone())?;
             self.pc = 1;
             return Ok(value);
@@ -453,20 +475,23 @@ impl RegoVM {
         let mut position = 0_usize;
         loop {
             let (succeeded, value) = self.execute_fast_entry_body(body)?;
-            let entry = self.entry_plan.as_ref();
+            let extended = self
+                .entry_plan
+                .as_ref()
+                .and_then(|plan| plan.extended.as_deref());
             if succeeded && !matches!(value, Value::Undefined) {
                 if let Some(ref previous) = successful {
                     if *previous != value {
                         // An inconsistent rule returns Undefined, not the default.
                         return Ok(None);
                     }
-                } else if entry.is_some_and(|plan| plan.early_exit) {
+                } else if extended.is_some_and(|plan| plan.early_exit) {
                     return Ok(Some(value));
                 } else {
                     successful = Some(value.clone());
                 }
             }
-            let Some(next) = entry.and_then(|plan| plan.remaining.get(position)) else {
+            let Some(next) = extended.and_then(|plan| plan.remaining.get(position)) else {
                 return Ok(Some(successful.unwrap_or(value)));
             };
             position = position.saturating_add(1);
@@ -540,7 +565,7 @@ mod tests {
             ),
             true,
         );
-        assert!(fast.entry_plan.as_ref().unwrap().checks.is_some());
+        assert!(fast.entry_plan.as_ref().unwrap().input_checks.is_some());
         for (json, expected) in [
             (r#"{"action":"read","enabled":"yes"}"#, true),
             (r#"{"action":"read","enabled":true}"#, false),
@@ -590,7 +615,7 @@ mod tests {
             ),
             true,
         );
-        assert!(fast.entry_plan.as_ref().unwrap().checks.is_some());
+        assert!(fast.entry_plan.as_ref().unwrap().input_checks.is_some());
         for (json, expected) in [
             (r#"{"key":"read"}"#, true),
             (r#"{"key":7}"#, true),
@@ -663,16 +688,9 @@ allow if { input.action == "read"; data.ancestors[input.group].admin }"#,
                 .unwrap()
                 .early_exit_on_first_success = early_exit;
             let (mut fast, mut plain) = pair(Arc::new(program), true);
-            assert!(fast.entry_plan.as_ref().unwrap().checks.is_some());
-            assert!(fast
-                .entry_plan
-                .as_ref()
-                .unwrap()
-                .remaining
-                .first()
-                .unwrap()
-                .checks
-                .is_some());
+            let extended = fast.entry_plan.as_ref().unwrap().extended.as_ref().unwrap();
+            assert!(extended.checks.is_some());
+            assert!(extended.remaining.first().unwrap().checks.is_some());
             let data = Value::from_json_str(
                 r#"{"ancestors":{"member":{"admin":true},"guest":{"admin":false}}}"#,
             )
@@ -732,7 +750,13 @@ allow if { data.entities[input.principal].age >= 18; input.context.count < 100 }
             true,
         );
         assert!(matches!(
-            fast.entry_plan.as_ref().unwrap().checks,
+            fast.entry_plan
+                .as_ref()
+                .unwrap()
+                .extended
+                .as_ref()
+                .unwrap()
+                .checks,
             Some(super::Checks::Paths(_))
         ));
         let data = Value::from_json_str(

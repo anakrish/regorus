@@ -230,6 +230,15 @@ impl InputChecks {
 }
 
 impl EntryPlan {
+    #[cfg(feature = "bench-fold-inline")]
+    pub(super) fn can_fuse(&self) -> bool {
+        self.input_checks.is_some()
+            || self
+                .extended
+                .as_ref()
+                .is_some_and(|plan| plan.checks.is_some())
+    }
+
     pub(super) fn bind_data(&mut self, data: &Value) {
         if let Some(ref mut extended) = self.extended {
             if let Some(ref mut checks) = extended.checks {
@@ -642,21 +651,25 @@ mod tests {
 
     #[cfg(feature = "bench-prepared-input")]
     #[test]
-    fn planned_entry_takes_precedence_over_a_warm_fused_entry() {
-        let program = compile_with_decision_plans(
-            "default allow := false\nallow if data.ancestors[input.who].admin",
-            &["data.p.allow"],
-        );
+    fn fused_entry_wins_over_a_plan_with_ordinary_and_prepared_inputs() {
+        let rules = "default allow := false\nallow if data.ancestors[input.who].admin";
+        let program = compile_with_decision_plans(rules, &["data.p.allow"]);
+        assert!(program.derived.decision_plans.iter().any(Option::is_some));
         let from_json = |json| Value::from_json_str(json).unwrap();
+        let data = from_json(r#"{"ancestors":{"member":{"admin":true}}}"#);
         let mut vm = RegoVM::new();
         vm.load_program(program);
-        vm.set_data(from_json(r#"{"ancestors":{"member":{"admin":true}}}"#))
-            .unwrap();
-        assert!(vm.entry_plan.is_some());
+        vm.set_data(data.clone()).unwrap();
+        let mut entry_only = RegoVM::new();
+        entry_only.load_program(compile(rules, &["data.p.allow"]));
+        entry_only.set_data(data).unwrap();
 
-        // Keep the prepared-input domain while forcing the entry-fast fallback.
-        vm.derived_plans_current = false;
         let input = vm.prepare_input(from_json(r#"{"who":"member"}"#));
+        assert_eq!(
+            compare(&mut vm, &mut entry_only, input.as_value().clone()),
+            Some(Value::Bool(true))
+        );
+        assert!(vm.repeat_fused_entry);
         vm.set_prepared_input(&input);
         assert!(vm.input_is_prepared);
         assert_eq!(vm.execute().unwrap(), Value::Bool(true));
@@ -667,18 +680,14 @@ mod tests {
         assert_eq!(vm.execute().unwrap(), Value::Bool(false));
         assert!(vm.repeat_fused_entry);
 
-        vm.derived_plans_current = true;
-        vm.set_prepared_input(&input);
-        assert_eq!(vm.execute().unwrap(), Value::Bool(true));
-        assert!(!vm.repeat_fused_entry);
-        assert!(vm.rule_cache.is_empty());
-
-        vm.set_max_instructions(vm.executed_instructions.saturating_sub(1));
-        let limit_error = vm.execute().unwrap_err();
-        assert!(matches!(
-            limit_error,
-            crate::rvm::vm::VmError::InstructionLimitExceeded { pc: 1, .. }
-        ));
+        for machine in [&mut vm, &mut entry_only] {
+            machine.set_max_instructions(2);
+            machine.memory_check_count = 0;
+        }
+        assert_eq!(
+            compare(&mut vm, &mut entry_only, input.as_value().clone()),
+            None
+        );
         assert!(!vm.repeat_fused_entry);
         vm.set_max_instructions(usize::MAX);
 
@@ -687,9 +696,28 @@ mod tests {
         vm.set_prepared_input(&input);
         assert!(!vm.input_is_prepared);
         assert_eq!(vm.execute().unwrap(), Value::Bool(false));
-        vm.derived_plans_current = false;
-        assert_eq!(vm.execute().unwrap(), Value::Bool(false));
         assert!(vm.repeat_fused_entry);
+    }
+
+    #[cfg(feature = "bench-fold-inline")]
+    #[test]
+    fn helper_calls_still_use_the_direct_decision_plan() {
+        let program = compile_with_decision_plans(
+            "matches(x) if x == 3\ndefault allow := false\nallow if matches(input.n)",
+            &["data.p.allow"],
+        );
+        let mut vm = RegoVM::new();
+        vm.load_program(program);
+        vm.set_input(Value::from_json_str(r#"{"n":3}"#).unwrap());
+        assert_eq!(vm.execute().unwrap(), Value::Bool(true));
+        assert!(vm.rule_cache.is_empty());
+        assert!(!vm.repeat_fused_entry);
+
+        vm.set_max_instructions(vm.executed_instructions.saturating_sub(1));
+        assert!(matches!(
+            vm.execute(),
+            Err(crate::rvm::vm::VmError::InstructionLimitExceeded { pc: 1, .. })
+        ));
     }
 
     fn pair(program: Arc<Program>, optimized: bool) -> (RegoVM, RegoVM) {

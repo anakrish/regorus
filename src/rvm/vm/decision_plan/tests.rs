@@ -77,6 +77,11 @@ impl Setup {
         vm.set_max_instructions(self.limit);
         vm.set_max_native_rule_call_depth(self.depth);
         vm.load_program(program.clone());
+        #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
+        {
+            // Measure decision plans against dispatch, not fused-entry accounting.
+            vm.entry_plan = None;
+        }
         vm.set_data(data.clone()).expect("data");
         vm.set_execution_mode(self.mode);
         vm

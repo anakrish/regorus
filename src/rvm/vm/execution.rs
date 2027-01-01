@@ -350,8 +350,37 @@ impl RegoVM {
     }
 
     fn execute_run_to_completion(&mut self) -> Result<Value> {
+        #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
+        let try_fusion = if self.repeat_fused_entry {
+            use super::entry::RepeatEntry;
+            match self.try_repeat_fused_entry() {
+                RepeatEntry::Finished(result) => return result,
+                RepeatEntry::Declined => false,
+                RepeatEntry::Ineligible => true,
+            }
+        } else {
+            true
+        };
         #[cfg(feature = "bench-fold-inline")]
-        let planned_entry = self.run_planned_entry_point(0);
+        let planned_entry = {
+            // A verified fusion already avoids rule calls and per-run setup.
+            // Prefer it over a decision plan for this isolated entry.
+            #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
+            let prefer_fused = self
+                .entry_plan
+                .as_ref()
+                .is_some_and(super::entry::EntryPlan::can_fuse);
+            #[cfg(not(all(
+                feature = "bench-entry-fast",
+                not(feature = "allocator-memory-limits")
+            )))]
+            let prefer_fused = false;
+            if prefer_fused {
+                PlannedEntry::Ineligible
+            } else {
+                self.run_planned_entry_point(0)
+            }
+        };
         #[cfg(feature = "bench-fold-inline")]
         if let PlannedEntry::Finished(value) = planned_entry {
             self.execution_state = ExecutionState::Completed {
@@ -371,17 +400,6 @@ impl RegoVM {
             {
                 true
             }
-        };
-        #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
-        let try_fusion = if can_use_entry_fast && self.repeat_fused_entry {
-            use super::entry::RepeatEntry;
-            match self.try_repeat_fused_entry() {
-                RepeatEntry::Finished(result) => return result,
-                RepeatEntry::Declined => false,
-                RepeatEntry::Ineligible => true,
-            }
-        } else {
-            true
         };
         let result = (|| {
             self.reset_run_to_completion_state()?;

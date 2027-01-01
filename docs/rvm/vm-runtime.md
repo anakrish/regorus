@@ -99,10 +99,12 @@ The bytecode is unchanged. Indexed rule dispatch, unsupported rules,
 suspendable execution, timer or allocator limits, and instruction-observing
 modes do not use the entry fast path.
 
-With `bench-fold-inline`, `execute()` tries a decision plan before the entry
-fast path. A plan that starts execution clears any reusable fused-entry state.
-If it declines after starting, normal dispatch preserves plan accounting and
-instruction-limit errors. Loading a program or setting data builds
+With both benchmark features enabled, `execute()` prefers entry-fast when
+load-time verification can fuse all of an isolated entry's bodies. Otherwise,
+it tries the decision plan first, so entries that benefit from inlining or
+loop unrolling still skip general dispatch. If a decision plan declines after
+starting, normal dispatch preserves plan accounting and instruction-limit
+errors. Loading a program or setting data builds
 the decision-plan indexes before binding the entry plan's borrowed data paths.
 `bench-prepared-input` uses the same input setter as ordinary inputs, clearing
 input slots; fused-entry field positions are still checked against the current

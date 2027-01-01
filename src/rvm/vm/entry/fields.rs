@@ -35,7 +35,7 @@ impl Field {
         let Value::String(ref expected) = self.key else {
             return &root[&self.key];
         };
-        let Some(entries) = object.frozen_entries() else {
+        let Some(entries) = object.entry_slice() else {
             return &root[&self.key];
         };
         let position = self.position.load(Relaxed);

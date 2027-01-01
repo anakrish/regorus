@@ -150,7 +150,8 @@ impl Program {
     }
 
     /// Rebuilds the derived execution plans (`bench-rule-index` definition
-    /// index, `bench-input-slots` superinstructions, `bench-rule-group-lower` join rows) from the current
+    /// index, `bench-input-slots` superinstructions, `bench-rule-group-lower` join rows,
+    /// `bench-fold-inline` decision plans) from the current
     /// `instructions`, `literals`, `instruction_data` and `rule_infos`.
     ///
     /// Called after compilation and deserialization. Plans that no longer

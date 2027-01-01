@@ -83,6 +83,15 @@ bench-fast-loop = ["rvm"]
 # Bypass general rule-call setup for a verified, isolated entry rule.
 # No effect with allocator-memory-limits.
 bench-entry-fast = ["rvm"]
+# Load-time decision plans for rules and functions without builtins or loops (except
+# those of grouped rules): inlined calls, folded constants, shared lookups and a
+# definition index across calls. Large objects in `data` that the plans look up
+# computed keys in get a hash table when data or a program is set.
+# No effect with allocator-memory-limits (the plans would count against the limit).
+bench-fold-inline = ["bench-rule-index"]
+# `RegoVM::prepare_input`: inputs that share the strings of data and decision plans,
+# which plans then compare by address. Setting data or a program costs more.
+bench-prepared-input = ["bench-fold-inline"]
 semver = ["dep:semver"]
 allocator-memory-limits = ["std", "mimalloc", "mimalloc/allocator-memory-limits"]
 std = ["rand/std", "rand/std_rng", "serde_json/std", "indexmap?/std", "msvc_spectre_libs", "dep:parking_lot", "vstd/std" ]

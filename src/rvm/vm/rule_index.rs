@@ -360,11 +360,20 @@ mod tests {
         let compiled = engine
             .compile_with_entrypoint(&"data.p.allow".into())
             .expect("compile");
-        crate::languages::rego::compiler::Compiler::compile_from_policy(
+        let program = crate::languages::rego::compiler::Compiler::compile_from_policy(
             &compiled,
             &["data.p.allow"],
         )
-        .expect("rvm compile")
+        .expect("rvm compile");
+        #[cfg(feature = "bench-fold-inline")]
+        {
+            // These tests exercise the rule index, not decision-plan dispatch.
+            let mut program = program;
+            Arc::make_mut(&mut program).derived.decision_plans.clear();
+            program
+        }
+        #[cfg(not(feature = "bench-fold-inline"))]
+        program
     }
 
     fn run(program: &Arc<Program>, input: &str, indexed: bool) -> Value {
@@ -455,6 +464,13 @@ mod tests {
                     let mut vm = RegoVM::new();
                     vm.set_max_instructions(limit);
                     vm.load_program(program.clone());
+                    #[cfg(all(
+                        feature = "bench-entry-fast",
+                        not(feature = "allocator-memory-limits")
+                    ))]
+                    {
+                        vm.entry_plan = None;
+                    }
                     vm.set_input(Value::from_json_str(input).expect("input"));
                     let result = vm.execute();
                     (result, vm.executed_instructions)

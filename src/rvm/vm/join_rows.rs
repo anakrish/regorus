@@ -429,8 +429,12 @@ mod tests {
             .unwrap();
         let (program, report) =
             Compiler::compile_lowered_with_report(&compiled, &["data.t.allow"], &[]);
-        let program = program.unwrap();
+        #[cfg_attr(not(feature = "bench-fold-inline"), allow(unused_mut))]
+        let mut program = program.unwrap();
         assert_eq!(program.derived.join_plans.len(), 1, "{report:#?}");
+        // A decision plan would run instead of the loop.
+        #[cfg(feature = "bench-fold-inline")]
+        Arc::make_mut(&mut program).derived.decision_plans.clear();
         program
     }
 

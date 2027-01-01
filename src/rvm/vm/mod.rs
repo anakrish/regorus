@@ -5,6 +5,10 @@ mod arithmetic;
 mod comparison;
 mod comprehension;
 mod context;
+#[cfg(feature = "bench-fold-inline")]
+mod data_index;
+#[cfg(feature = "bench-fold-inline")]
+pub(crate) mod decision_plan;
 mod dispatch;
 #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
 mod entry;
@@ -22,6 +26,8 @@ mod loops;
 mod machine;
 #[cfg(feature = "explanations")]
 mod partial_eval;
+#[cfg(feature = "bench-prepared-input")]
+pub(crate) mod prepared_input;
 #[cfg(feature = "bench-rule-index")]
 pub(crate) mod rule_index;
 mod rules;
@@ -80,3 +86,5 @@ pub use context::{CallRuleContext, IterationState, LoopContext};
 pub use errors::{Result, VmError};
 pub use execution_model::{ExecutionMode, ExecutionState, SuspendReason};
 pub use machine::RegoVM;
+#[cfg(feature = "bench-prepared-input")]
+pub use prepared_input::PreparedInput;

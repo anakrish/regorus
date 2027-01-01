@@ -36,6 +36,28 @@ fn new_engine(policies: &[(&str, &str)]) -> Engine {
     engine
 }
 
+/// Decision plans may use fewer instructions for ungrouped rules than grouping
+/// does, so the grouping tests measure programs without them, and compare each
+/// with the same program [`with_decision_plans`].
+#[cfg(feature = "bench-fold-inline")]
+fn without_decision_plans(program: Arc<Program>) -> Arc<Program> {
+    let mut program = (*program).clone();
+    program.derived.decision_plans.clear();
+    Arc::new(program)
+}
+
+#[cfg(not(feature = "bench-fold-inline"))]
+const fn without_decision_plans(program: Arc<Program>) -> Arc<Program> {
+    program
+}
+
+#[cfg(feature = "bench-rule-group-lower")]
+fn with_decision_plans(program: &Program) -> Arc<Program> {
+    let mut program = program.clone();
+    program.initialize_derived_plans();
+    Arc::new(program)
+}
+
 fn compile(policy: &str, group: bool) -> Compiled {
     compile_modules(&[("t.rego", policy)], group)
 }
@@ -57,13 +79,16 @@ fn compile_modules(policies: &[(&str, &str)], group: bool) -> Compiled {
             "lowering fell back: {report:#?}"
         );
         return Compiled {
-            program: program.unwrap(),
+            program: without_decision_plans(program.unwrap()),
             report,
         };
     }
     let report = engine.rule_grouping_report().to_vec();
     let program = Compiler::compile_from_policy(&compiled, &[ENTRY]).unwrap();
-    Compiled { program, report }
+    Compiled {
+        program: without_decision_plans(program),
+        report,
+    }
 }
 
 const LOWER: bool = cfg!(feature = "bench-rule-group-lower");
@@ -153,6 +178,53 @@ fn cost(program: &Arc<Program>, data: &Value, input: &Value, mode: ExecutionMode
         }
     }
     Some(lo)
+}
+
+#[cfg(feature = "bench-rule-group-lower")]
+fn run_limited(
+    program: &Arc<Program>,
+    data: &Value,
+    input: &Value,
+    mode: ExecutionMode,
+    limit: usize,
+) -> Result<Value, crate::rvm::vm::VmError> {
+    let mut vm = RegoVM::new();
+    vm.set_max_instructions(limit);
+    vm.load_program(program.clone());
+    vm.set_data(data.clone()).unwrap();
+    vm.set_input(input.clone());
+    vm.set_execution_mode(mode);
+    vm.execute()
+}
+
+/// For one instruction limit: decision plans give the same result when the
+/// original instructions succeed, and otherwise fail with the same kind of
+/// error. Where the original exceeds the limit, they can also get further (they
+/// need fewer instructions), to the outcome it has with a higher limit.
+#[cfg(feature = "bench-rule-group-lower")]
+fn assert_plans_agree(
+    original: &Arc<Program>,
+    planned: &Arc<Program>,
+    data: &Value,
+    input: &Value,
+    mode: ExecutionMode,
+    limit: usize,
+) {
+    use crate::rvm::vm::VmError;
+    let a = run_limited(original, data, input, mode, limit);
+    let b = run_limited(planned, data, input, mode, limit);
+    let agree = match (&a, &b) {
+        (Ok(x), Ok(y)) => x == y,
+        (Err(x), Err(y)) => core::mem::discriminant(x) == core::mem::discriminant(y),
+        (Err(VmError::InstructionLimitExceeded { .. }), later) => {
+            *later == run_limited(original, data, input, mode, 1_000_000)
+        }
+        _ => false,
+    };
+    assert!(
+        agree,
+        "decision plans changed the result: limit={limit} {mode:?} input={input} data={data}\noff={a:?}\non={b:?}"
+    );
 }
 
 fn interp(policy: &str, data: &Value, input: &Value) -> Result<Value, String> {
@@ -272,6 +344,8 @@ fn differential_opt(
         on.report
     );
     let mut stats = Stats::default();
+    #[cfg(feature = "bench-rule-group-lower")]
+    let planned = [&off.program, &on.program].map(|program| with_decision_plans(program));
     // Lowering never needs more instructions than the original program (the
     // text rewrite calls helper functions, so it has no such guarantee).
     #[cfg(feature = "bench-rule-group-lower")]
@@ -282,6 +356,16 @@ fn differential_opt(
                     continue;
                 };
                 let c_on = cost(&on.program, data, input, mode).unwrap_or(usize::MAX);
+                for (planned, (original, cost)) in planned
+                    .iter()
+                    .zip([(&off.program, c_off), (&on.program, c_on)])
+                {
+                    assert_eq!(
+                        run_limited(planned, data, input, mode, cost),
+                        run_limited(original, data, input, mode, cost),
+                        "decision plans need more than {cost} instructions ({mode:?})\ninput={input}\ndata={data}"
+                    );
+                }
                 assert!(
                     c_on <= c_off,
                     "grouped program needs {c_on} instructions, original {c_off} ({mode:?})\ninput={input}\ndata={data}\n{:#?}",
@@ -310,6 +394,15 @@ fn differential_opt(
                     .iter()
                     .zip(off_loaded.iter().zip(&on_loaded))
                 {
+                    // Loaded programs have decision plans.
+                    for program in [off, on] {
+                        let original = without_decision_plans(program.clone());
+                        assert_eq!(
+                            run_modes(program, data, input, strict),
+                            run_modes(&original, data, input, strict),
+                            "decision plans changed the result after a {format} round trip (strict={strict})\ninput={input}\ndata={data}"
+                        );
+                    }
                     assert_eq!(
                         run_modes(off, data, input, strict),
                         run_modes(on, data, input, strict),
@@ -1663,9 +1756,13 @@ mod second_round_lowered {
     fn limit_sweep(policy: &str, data: &Value, inputs: &[Value], max: usize) {
         let (off, on) = (compile(policy, false), compile(policy, true));
         assert!(is_grouped(&on.report), "{:#?}", on.report);
+        let planned = [&off.program, &on.program].map(|program| with_decision_plans(program));
         for input in inputs {
             for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
                 for limit in 0..=max {
+                    for (original, planned) in [&off.program, &on.program].iter().zip(&planned) {
+                        assert_plans_agree(original, planned, data, input, mode, limit);
+                    }
                     let r_off = exec(&off.program, data, input, mode, limit);
                     if r_off.is_ok() {
                         assert_eq!(
@@ -1677,6 +1774,137 @@ mod second_round_lowered {
                 }
             }
         }
+    }
+
+    /// The plans of the lowered program, after checking that it has branches
+    /// or loops and that the plan of the entry rule covers them.
+    #[cfg(feature = "bench-fold-inline")]
+    fn assert_lowered_is_planned(policy: &str, datas: &[Value], inputs: &[Value], max: usize) {
+        use crate::rvm::Instruction;
+        let on = compile(policy, true);
+        assert!(is_grouped(&on.report), "{:#?}", on.report);
+        assert!(on.program.instructions.iter().any(|instruction| matches!(
+            instruction,
+            Instruction::AnyOfNext { .. } | Instruction::LoopStart { .. }
+        )));
+        let plans = with_decision_plans(&on.program);
+        let plans = plans.derived.decision_plans.iter().flatten().count();
+        // Everything is inlined into the plan of the entry rule.
+        assert_eq!(plans, 1, "{policy}");
+        let stats = differential(policy, datas, inputs, true);
+        assert!(stats.true_results > 0 && stats.true_results < stats.checked);
+        for data in datas {
+            limit_sweep(policy, data, inputs, max);
+        }
+    }
+
+    #[cfg(feature = "bench-fold-inline")]
+    const RELATION: &str = "package t\nimport rego.v1\ndefault allow := false\nin_entity(a, b) if a == b\nin_entity(a, b) if data.ancestors[a][b]\n";
+
+    #[cfg(feature = "bench-fold-inline")]
+    #[test]
+    fn lowered_relations_have_plans() {
+        let datas: Vec<Value> = [
+            r#"{}"#,
+            r#"{"ancestors": {"u": {"t2": true, "x": 1}, "v": {"t1": false}, "w": {"a": 1, "b": 1, "c": 1, "d": 1, "e": 1, "f": 1, "g": 1, "h": 1, "i": 1, "j": 1, "k": 1, "t3": null}}}"#,
+            r#"{"ancestors": {"u": ["t2"], "v": "t1", "t1": {}}}"#,
+        ]
+        .iter()
+        .map(|text| Value::from_json_str(text).unwrap())
+        .collect();
+        let inputs = [
+            r#"{"p": "t0"}"#,
+            r#"{"p": "t3"}"#,
+            r#"{"p": "u"}"#,
+            r#"{"p": "v"}"#,
+            r#"{"p": "w"}"#,
+            r#"{"p": 1}"#,
+            "{}",
+        ]
+        .map(|text| Value::from_json_str(text).unwrap());
+        for count in [4, 10, 40] {
+            let mut policy = RELATION.to_string();
+            for index in 0..count {
+                policy.push_str(&format!("allow if in_entity(input.p, \"t{index}\")\n"));
+            }
+            assert_lowered_is_planned(&policy, &datas, &inputs, 90);
+        }
+    }
+
+    /// A row that raises an error fails the whole body in strict mode, even
+    /// when a later row matches.
+    #[cfg(feature = "bench-fold-inline")]
+    #[test]
+    fn errors_in_loop_rows_match_original() {
+        use crate::rvm::Instruction;
+        let mut policy = RELATION.to_string();
+        for (index, group) in ["m0", "m1", "m2", "m0", "m1", "m2"].iter().enumerate() {
+            policy.push_str(&format!(
+                "allow if {{\n in_entity(input.p, \"{group}\")\n in_entity(input.r, \"f{}\")\n owner := data.entities[input.r].owner\n in_entity(owner, \"g{index}\")\n}}\n",
+                index % 2
+            ));
+        }
+        let data = Value::from_json_str(
+            r#"{"ancestors": {"u": {"m2": true}, "v": {"m1": true}, "r": {"f1": true}, "o": {"g1": true, "g5": true}}, "entities": {"r": {"owner": "o"}, "f0": {"owner": "g2"}, "f1": {"owner": "a"}}}"#,
+        )
+        .unwrap();
+        let inputs = gen_inputs(
+            &[
+                (
+                    "p",
+                    &[r#""u""#, r#""v""#, r#""a""#, r#""m2""#, "3", "9", "null"],
+                ),
+                ("r", &[r#""r""#, r#""f0""#, r#""f1""#, "MISSING"]),
+            ],
+            40,
+            91,
+        );
+        assert_lowered_is_planned(&policy, core::slice::from_ref(&data), &inputs, 90);
+
+        // Lowering leaves out comparisons that can raise errors, but other
+        // programs may have them: `<`, with a number in some of the rows.
+        let mut program = (*compile(&policy, true).program).clone();
+        let mut edited = 0;
+        for instruction in &mut program.instructions {
+            if let Instruction::Eq { dest, left, right } = *instruction {
+                *instruction = Instruction::Lt { dest, left, right };
+                edited += 1;
+            }
+        }
+        assert!(edited > 0);
+        for literal in &mut program.literals {
+            if matches!(*literal, Value::Array(_)) {
+                let rows = literal.to_string().replace("\"m0\"", "3");
+                *literal = Value::from_json_str(&rows).unwrap();
+            }
+        }
+        assert!(program
+            .instructions
+            .iter()
+            .any(|instruction| matches!(instruction, Instruction::LoopStart { .. })));
+        let original = Arc::new(program);
+        let planned = with_decision_plans(&original);
+        assert!(planned.derived.decision_plans.iter().flatten().count() > 0);
+        let mut results = Vec::new();
+        for input in &inputs {
+            for strict in [false, true] {
+                let expected = run_modes(&original, &data, input, strict);
+                assert_eq!(
+                    run_modes(&planned, &data, input, strict),
+                    expected,
+                    "{input} {strict}"
+                );
+                results.push(expected);
+            }
+            for limit in 0..90 {
+                let mode = ExecutionMode::RunToCompletion;
+                assert_plans_agree(&original, &planned, &data, input, mode, limit);
+            }
+        }
+        // Strict errors make a difference.
+        assert!(results.chunks(2).any(|pair| pair[0] != pair[1]));
+        let allowed = [Ok(Value::from(true)), Ok(Value::from(true))];
+        assert!(results.contains(&allowed));
     }
 
     /// Bug B: lowering never needs more instructions than the original.
@@ -2387,9 +2615,13 @@ mod deep_review_lowered {
     fn two_way_sweep(policy: &str, data: &Value, inputs: &[Value], max: usize, grouped: bool) {
         let (off, on) = (compile(policy, false), compile(policy, true));
         assert_eq!(is_grouped(&on.report), grouped, "{:#?}", on.report);
+        let planned = [&off.program, &on.program].map(|program| with_decision_plans(program));
         for input in inputs {
             for mode in MODES {
                 for limit in 0..=max {
+                    for (original, planned) in [&off.program, &on.program].iter().zip(&planned) {
+                        assert_plans_agree(original, planned, data, input, mode, limit);
+                    }
                     let eval = |program: &Arc<Program>| {
                         let mut vm = RegoVM::new();
                         vm.set_max_instructions(limit);

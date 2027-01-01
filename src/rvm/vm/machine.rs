@@ -199,6 +199,26 @@ pub struct RegoVM {
     ))]
     pub(super) derived_plans_current: bool,
 
+    /// Buffer for the rule results of a decision plan; empty between calls.
+    #[cfg(feature = "bench-fold-inline")]
+    pub(super) decision_plan_results: Vec<(u16, Value)>,
+
+    /// Tables over `data` for the program's `data_paths`.
+    #[cfg(feature = "bench-fold-inline")]
+    pub(super) data_tables: Vec<Option<super::data_index::Table>>,
+
+    /// The same tables keyed by address, if equal strings share theirs.
+    #[cfg(feature = "bench-prepared-input")]
+    pub(super) address_tables: Vec<Option<super::data_index::Table>>,
+
+    /// Strings shared by data, plans and prepared inputs.
+    #[cfg(feature = "bench-prepared-input")]
+    pub(super) domain: Option<super::prepared_input::Domain>,
+
+    /// Whether the input shares the strings of `domain`.
+    #[cfg(feature = "bench-prepared-input")]
+    pub(super) input_is_prepared: bool,
+
     /// Cooperative execution timer used to enforce wall-clock limits
     pub(super) execution_timer: ExecutionTimer,
 
@@ -355,6 +375,16 @@ impl RegoVM {
                 feature = "bench-rule-group-lower"
             ))]
             derived_plans_current: false,
+            #[cfg(feature = "bench-fold-inline")]
+            decision_plan_results: Vec::new(),
+            #[cfg(feature = "bench-fold-inline")]
+            data_tables: Vec::new(),
+            #[cfg(feature = "bench-prepared-input")]
+            address_tables: Vec::new(),
+            #[cfg(feature = "bench-prepared-input")]
+            domain: None,
+            #[cfg(feature = "bench-prepared-input")]
+            input_is_prepared: false,
             execution_timer: ExecutionTimer::new(fallback_timer),
             execution_timer_elapsed_at_suspend: None,
             #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
@@ -410,9 +440,6 @@ impl RegoVM {
         #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
         {
             self.entry_plan = super::entry::EntryPlan::build(&program);
-            if let Some(ref mut plan) = self.entry_plan {
-                plan.bind_data(&self.data);
-            }
         }
         #[cfg(any(
             feature = "bench-rule-index",
@@ -422,6 +449,7 @@ impl RegoVM {
         {
             self.derived_plans_current = program.derived.is_current(&program);
         }
+        self.rebuild_data_accelerators();
         self.program_tree_error =
             crate::utils::depth::check_value(&program.rule_tree, Program::MAX_PATH_DEPTH).err();
 
@@ -511,16 +539,48 @@ impl RegoVM {
         self.program.check_rule_data_conflicts(&data)?;
 
         self.data = data;
+        self.rebuild_data_accelerators();
+        Ok(())
+    }
+
+    #[allow(clippy::missing_const_for_fn, clippy::unused_self)]
+    fn rebuild_data_accelerators(&mut self) {
+        #[cfg(feature = "bench-fold-inline")]
+        self.index_data();
+        // Prepared-input indexing can replace data with a string-shared copy.
         #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
         if let Some(ref mut plan) = self.entry_plan {
             plan.bind_data(&self.data);
         }
-        Ok(())
+    }
+
+    #[cfg(feature = "bench-fold-inline")]
+    fn index_data(&mut self) {
+        #[cfg(feature = "bench-prepared-input")]
+        self.share_data_strings();
+        let paths = match self.derived_plans_current {
+            true => self.program.derived.data_paths.as_slice(),
+            false => &[],
+        };
+        self.data_tables = super::data_index::build(&self.data, paths, super::data_index::hash);
+        #[cfg(feature = "bench-prepared-input")]
+        {
+            self.address_tables = match self.domain {
+                Some(_) => {
+                    super::data_index::build(&self.data, paths, super::data_index::hash_address)
+                }
+                None => Vec::new(),
+            };
+        }
     }
 
     /// Set the global input object
     pub fn set_input(&mut self, input: Value) {
         self.input = input;
+        #[cfg(feature = "bench-prepared-input")]
+        {
+            self.input_is_prepared = false;
+        }
         // Slots are keyed by the identity of the input they were computed from.
         #[cfg(feature = "bench-input-slots")]
         self.input_slots.iter_mut().for_each(|slot| *slot = None);

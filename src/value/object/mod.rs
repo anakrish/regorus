@@ -112,12 +112,39 @@ impl Object {
         }
     }
 
-    #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
+    /// [`Object::get`] for a string key. Small objects are scanned: keys of
+    /// another length are rejected without reading their text.
+    #[cfg(feature = "bench-fold-inline")]
+    pub(crate) fn get_text(&self, key: &Value, text: &str) -> Option<&Value> {
+        const MAX_SCANNED: usize = 16;
+        match self.repr {
+            Repr::Empty => None,
+            Repr::Frozen(ref entries) if entries.len() <= MAX_SCANNED => entries
+                .iter()
+                .find(|entry| matches!(entry.0, Value::String(ref name) if **name == *text))
+                .map(|entry| &entry.1),
+            Repr::Frozen(ref entries) => entries
+                .binary_search_by(|entry| match entry.0 {
+                    Value::String(ref name) => name.as_bytes().cmp(text.as_bytes()),
+                    ref other => other.cmp(key),
+                })
+                .ok()
+                .and_then(|position| entries.get(position))
+                .map(|entry| &entry.1),
+            Repr::BTree(ref entries) => entries.get(key),
+        }
+    }
+
+    /// The entries sorted by key, if they are stored that way.
+    #[cfg(any(
+        feature = "bench-fold-inline",
+        all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits"))
+    ))]
     #[inline]
-    pub(crate) fn frozen_entries(&self) -> Option<&[(Value, Value)]> {
+    pub(crate) const fn entry_slice(&self) -> Option<&[(Value, Value)]> {
         match self.repr {
             Repr::Frozen(ref entries) => Some(entries),
-            _ => None,
+            Repr::Empty | Repr::BTree(_) => None,
         }
     }
 

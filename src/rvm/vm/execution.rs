@@ -7,6 +7,8 @@ use crate::value::Value;
 use alloc::string::String;
 use core::convert::TryFrom as _;
 
+#[cfg(feature = "bench-fold-inline")]
+use super::decision_plan::PlannedEntry;
 use super::dispatch::InstructionOutcome;
 use super::errors::{Result, VmError};
 use super::execution_model::{
@@ -229,6 +231,11 @@ impl RegoVM {
         self.execution_mode = self.next_execution_mode;
         match self.execution_mode {
             ExecutionMode::RunToCompletion => {
+                #[cfg(feature = "bench-fold-inline")]
+                if let PlannedEntry::Finished(value) = self.run_planned_entry_point(entry_point_pc)
+                {
+                    return Ok(value);
+                }
                 let result = (|| {
                     self.reset_run_to_completion_state()?;
                     self.reset_execution_timer_state();
@@ -343,8 +350,30 @@ impl RegoVM {
     }
 
     fn execute_run_to_completion(&mut self) -> Result<Value> {
+        #[cfg(feature = "bench-fold-inline")]
+        let planned_entry = self.run_planned_entry_point(0);
+        #[cfg(feature = "bench-fold-inline")]
+        if let PlannedEntry::Finished(value) = planned_entry {
+            self.execution_state = ExecutionState::Completed {
+                result: value.clone(),
+            };
+            return Ok(value);
+        }
         #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
-        let try_fusion = if self.repeat_fused_entry {
+        let can_use_entry_fast = {
+            // A declined plan must fall back through CallRule, where a plan
+            // may still complete and report the limit at the Return.
+            #[cfg(feature = "bench-fold-inline")]
+            {
+                !matches!(planned_entry, PlannedEntry::Declined)
+            }
+            #[cfg(not(feature = "bench-fold-inline"))]
+            {
+                true
+            }
+        };
+        #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
+        let try_fusion = if can_use_entry_fast && self.repeat_fused_entry {
             use super::entry::RepeatEntry;
             match self.try_repeat_fused_entry() {
                 RepeatEntry::Finished(result) => return result,
@@ -365,7 +394,10 @@ impl RegoVM {
             self.validate_program_tree()?;
             self.check_initial_memory_limit()?;
             #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
-            if let Some(plan) = self.usable_entry_plan() {
+            if let Some(plan) = can_use_entry_fast
+                .then(|| self.usable_entry_plan())
+                .flatten()
+            {
                 return self.execute_fast_entry(plan, try_fusion);
             }
             self.jump_to(0_u32)

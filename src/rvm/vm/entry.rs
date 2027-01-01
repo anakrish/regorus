@@ -615,6 +615,19 @@ mod tests {
     use alloc::{format, sync::Arc};
 
     fn compile(rules: &str, entries: &[&str]) -> Arc<Program> {
+        let program = compile_with_decision_plans(rules, entries);
+        #[cfg(feature = "bench-fold-inline")]
+        {
+            // These tests compare entry-fast with dispatch, not decision plans.
+            let mut program = program;
+            Arc::make_mut(&mut program).derived.decision_plans.clear();
+            program
+        }
+        #[cfg(not(feature = "bench-fold-inline"))]
+        program
+    }
+
+    fn compile_with_decision_plans(rules: &str, entries: &[&str]) -> Arc<Program> {
         let mut engine = Engine::new();
         engine
             .add_policy(
@@ -625,6 +638,58 @@ mod tests {
         let entry = (*entries.first().unwrap()).into();
         let policy = engine.compile_with_entrypoint(&entry).unwrap();
         Compiler::compile_from_policy(&policy, entries).unwrap()
+    }
+
+    #[cfg(feature = "bench-prepared-input")]
+    #[test]
+    fn planned_entry_takes_precedence_over_a_warm_fused_entry() {
+        let program = compile_with_decision_plans(
+            "default allow := false\nallow if data.ancestors[input.who].admin",
+            &["data.p.allow"],
+        );
+        let from_json = |json| Value::from_json_str(json).unwrap();
+        let mut vm = RegoVM::new();
+        vm.load_program(program);
+        vm.set_data(from_json(r#"{"ancestors":{"member":{"admin":true}}}"#))
+            .unwrap();
+        assert!(vm.entry_plan.is_some());
+
+        // Keep the prepared-input domain while forcing the entry-fast fallback.
+        vm.derived_plans_current = false;
+        let input = vm.prepare_input(from_json(r#"{"who":"member"}"#));
+        vm.set_prepared_input(&input);
+        assert!(vm.input_is_prepared);
+        assert_eq!(vm.execute().unwrap(), Value::Bool(true));
+        assert!(vm.repeat_fused_entry);
+
+        let shifted = vm.prepare_input(from_json(r#"{"a":"member","who":"guest"}"#));
+        vm.set_prepared_input(&shifted);
+        assert_eq!(vm.execute().unwrap(), Value::Bool(false));
+        assert!(vm.repeat_fused_entry);
+
+        vm.derived_plans_current = true;
+        vm.set_prepared_input(&input);
+        assert_eq!(vm.execute().unwrap(), Value::Bool(true));
+        assert!(!vm.repeat_fused_entry);
+        assert!(vm.rule_cache.is_empty());
+
+        vm.set_max_instructions(vm.executed_instructions.saturating_sub(1));
+        let limit_error = vm.execute().unwrap_err();
+        assert!(matches!(
+            limit_error,
+            crate::rvm::vm::VmError::InstructionLimitExceeded { pc: 1, .. }
+        ));
+        assert!(!vm.repeat_fused_entry);
+        vm.set_max_instructions(usize::MAX);
+
+        vm.set_data(from_json(r#"{"ancestors":{"member":{"admin":false}}}"#))
+            .unwrap();
+        vm.set_prepared_input(&input);
+        assert!(!vm.input_is_prepared);
+        assert_eq!(vm.execute().unwrap(), Value::Bool(false));
+        vm.derived_plans_current = false;
+        assert_eq!(vm.execute().unwrap(), Value::Bool(false));
+        assert!(vm.repeat_fused_entry);
     }
 
     fn pair(program: Arc<Program>, optimized: bool) -> (RegoVM, RegoVM) {

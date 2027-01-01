@@ -80,6 +80,10 @@ bench-fixed-cost = ["rvm"]
 # No effect with allocator-memory-limits (the plans would count against the limit).
 bench-input-slots = ["rvm"]
 bench-fast-loop = ["rvm"]
+# Load-time decision plans for rules and functions without loops or builtins: inlined
+# calls, folded constants, shared lookups and a definition index across calls.
+# No effect with allocator-memory-limits (the plans would count against the limit).
+bench-fold-inline = ["bench-rule-index"]
 semver = ["dep:semver"]
 allocator-memory-limits = ["std", "mimalloc", "mimalloc/allocator-memory-limits"]
 std = ["rand/std", "rand/std_rng", "serde_json/std", "indexmap?/std", "msvc_spectre_libs", "dep:parking_lot", "vstd/std" ]

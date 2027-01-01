@@ -425,6 +425,15 @@ impl RegoVM {
                 pc: self.pc,
             });
         }
+        #[cfg(feature = "bench-fold-inline")]
+        if let Some(result) = self.run_decision_plan(rule_idx, function_call_params) {
+            if !is_function_rule {
+                if let Some(entry) = self.rule_cache.get_mut(rule_idx) {
+                    *entry = (true, result.clone());
+                }
+            }
+            return self.set_register(dest, result);
+        }
         #[cfg(feature = "explanations")]
         if self.explain_enabled() {
             self.explain_rule_call();

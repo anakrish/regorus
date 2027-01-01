@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 //! Load-time derived execution plans (`bench-rule-index`, `bench-input-slots`,
-//! `bench-rule-group-lower`).
+//! `bench-rule-group-lower`, `bench-fold-inline`).
 //!
 //! The plans are built once per program (after compilation and after
 //! deserialization, see [`Program::initialize_derived_plans`]) so that VM
@@ -43,6 +43,8 @@ use alloc::vec::Vec;
 
 #[cfg(feature = "bench-rule-index")]
 use super::{RuleInfo, RuleType};
+#[cfg(feature = "bench-fold-inline")]
+use crate::rvm::instructions::{FunctionCallParams, SetCreateParams};
 
 /// Execution plans derived from a [`Program`]'s instructions.
 ///
@@ -62,6 +64,9 @@ pub struct DerivedPlans {
     #[cfg(feature = "bench-rule-group-lower")]
     pub(crate) join_plans:
         alloc::collections::BTreeMap<usize, crate::Rc<crate::rvm::vm::join_rows::JoinPlan>>,
+    /// Decision plan per rule.
+    #[cfg(feature = "bench-fold-inline")]
+    pub(crate) decision_plans: Vec<Option<crate::Rc<crate::rvm::vm::decision_plan::Plan>>>,
     #[cfg(any(
         feature = "bench-rule-index",
         feature = "bench-input-slots",
@@ -85,6 +90,10 @@ struct SourceSnapshot {
     literals: Vec<Value>,
     #[cfg(feature = "bench-rule-index")]
     rules: Vec<RuleShape>,
+    #[cfg(feature = "bench-fold-inline")]
+    function_call_params: Vec<FunctionCallParams>,
+    #[cfg(feature = "bench-fold-inline")]
+    set_create_params: Vec<SetCreateParams>,
 }
 
 /// The `RuleInfo` fields that rule-index plans depend on.
@@ -172,19 +181,25 @@ impl DerivedPlans {
             fused_ops: crate::rvm::vm::fused::build(program),
             #[cfg(feature = "bench-rule-group-lower")]
             join_plans: crate::rvm::vm::join_rows::build_plans(program),
+            #[cfg(feature = "bench-fold-inline")]
+            decision_plans: crate::rvm::vm::decision_plan::build_plans(program),
             source: Some(SourceSnapshot {
                 instructions: program.instructions.clone(),
                 chained_index_params: program.instruction_data.chained_index_params.clone(),
                 literals: program.literals.clone(),
                 #[cfg(feature = "bench-rule-index")]
                 rules: program.rule_infos.iter().map(RuleShape::of).collect(),
+                #[cfg(feature = "bench-fold-inline")]
+                function_call_params: program.instruction_data.function_call_params.clone(),
+                #[cfg(feature = "bench-fold-inline")]
+                set_create_params: program.instruction_data.set_create_params.clone(),
             }),
             _private: (),
         }
     }
 
     /// Returns whether the plans were built from exactly `program`'s current
-    /// instructions, chained-index parameters, literals and rule shapes.
+    /// instructions, the instruction parameters they use, literals and rule shapes.
     pub(crate) fn is_current(&self, program: &Program) -> bool {
         let Some(source) = self.source.as_ref() else {
             return false;
@@ -196,6 +211,12 @@ impl DerivedPlans {
                 .iter()
                 .zip(&program.rule_infos)
                 .all(|(shape, info)| shape.matches(info))
+        {
+            return false;
+        }
+        #[cfg(feature = "bench-fold-inline")]
+        if source.function_call_params != program.instruction_data.function_call_params
+            || source.set_create_params != program.instruction_data.set_create_params
         {
             return false;
         }

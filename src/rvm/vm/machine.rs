@@ -195,6 +195,10 @@ pub struct RegoVM {
     ))]
     pub(super) derived_plans_current: bool,
 
+    /// Buffer for the rule results of a decision plan; empty between calls.
+    #[cfg(feature = "bench-fold-inline")]
+    pub(super) decision_plan_results: Vec<(u16, Value)>,
+
     /// Cooperative execution timer used to enforce wall-clock limits
     pub(super) execution_timer: ExecutionTimer,
 
@@ -347,6 +351,8 @@ impl RegoVM {
                 feature = "bench-rule-group-lower"
             ))]
             derived_plans_current: false,
+            #[cfg(feature = "bench-fold-inline")]
+            decision_plan_results: Vec::new(),
             execution_timer: ExecutionTimer::new(fallback_timer),
             execution_timer_elapsed_at_suspend: None,
             #[cfg(all(feature = "allocator-memory-limits", not(miri)))]

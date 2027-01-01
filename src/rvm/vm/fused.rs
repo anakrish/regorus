@@ -749,6 +749,10 @@ allow if level == 2"#,
         assert!(redirected);
         let mut rebuilt = edited.clone();
         rebuilt.initialize_derived_plans();
+        // Instruction counts are compared with the stale program, which has
+        // no usable decision plans.
+        #[cfg(feature = "bench-fold-inline")]
+        rebuilt.derived.decision_plans.clear();
         let (edited, rebuilt) = (Arc::new(edited), Arc::new(rebuilt));
         assert_eq!(run(&edited, INPUTS, None), run(&rebuilt, INPUTS, None));
         assert_eq!(

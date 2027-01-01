@@ -1,0 +1,806 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Differential tests: decision plans vs the original instructions.
+
+use crate::languages::rego::compiler::Compiler;
+use crate::rvm::program::DeserializationResult;
+use crate::rvm::vm::{ExecutionMode, RegoVM, VmError};
+use crate::rvm::Program;
+use crate::{Engine, Value};
+use alloc::format;
+use alloc::string::{String, ToString as _};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::mem;
+
+const ENTRY: &str = "data.p.allow";
+
+fn compile(policy: &str) -> Arc<Program> {
+    let mut engine = Engine::new();
+    engine
+        .add_policy("p.rego".to_string(), policy.to_string())
+        .expect("policy");
+    let compiled = engine
+        .compile_with_entrypoint(&ENTRY.into())
+        .expect("compile");
+    Compiler::compile_from_policy(&compiled, &[ENTRY]).expect("rvm compile")
+}
+
+fn interpret(policy: &str, data: &Value, input: &Value) -> Option<Value> {
+    let mut engine = Engine::new();
+    engine
+        .add_policy("p.rego".to_string(), policy.to_string())
+        .expect("policy");
+    engine.add_data(data.clone()).expect("data");
+    engine.set_input(input.clone());
+    engine.eval_rule(ENTRY.to_string()).ok()
+}
+
+fn without_plans(program: &Program) -> Arc<Program> {
+    let mut program = program.clone();
+    program.derived.decision_plans.clear();
+    Arc::new(program)
+}
+
+fn plan_count(program: &Program) -> usize {
+    program.derived.decision_plans.iter().flatten().count()
+}
+
+fn json(text: &str) -> Value {
+    Value::from_json_str(text).expect("json")
+}
+
+#[derive(Clone, Copy)]
+struct Setup {
+    strict: bool,
+    mode: ExecutionMode,
+    limit: usize,
+    depth: usize,
+}
+
+impl Setup {
+    const fn new(strict: bool, mode: ExecutionMode) -> Self {
+        Self {
+            strict,
+            mode,
+            limit: 100_000,
+            depth: 17,
+        }
+    }
+
+    fn vm(self, program: &Arc<Program>, data: &Value) -> RegoVM {
+        let mut vm = RegoVM::new();
+        vm.set_strict_builtin_errors(self.strict);
+        vm.set_max_instructions(self.limit);
+        vm.set_max_native_rule_call_depth(self.depth);
+        vm.load_program(program.clone());
+        vm.set_data(data.clone()).expect("data");
+        vm.set_execution_mode(self.mode);
+        vm
+    }
+
+    fn run(self, program: &Arc<Program>, data: &Value, input: &Value) -> Outcome {
+        let mut vm = self.vm(program, data);
+        vm.set_input(input.clone());
+        let result = vm.execute();
+        Outcome {
+            result,
+            executed: vm.executed_instructions,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Outcome {
+    result: Result<Value, VmError>,
+    executed: usize,
+}
+
+const SETUPS: [Setup; 4] = [
+    Setup::new(false, ExecutionMode::RunToCompletion),
+    Setup::new(true, ExecutionMode::RunToCompletion),
+    Setup::new(false, ExecutionMode::Suspendable),
+    Setup::new(true, ExecutionMode::Suspendable),
+];
+
+/// Asserts that plans change nothing but the instruction count, which must not
+/// grow, for every instruction limit in `limits`.
+fn compare(
+    planned: &Arc<Program>,
+    original: &Arc<Program>,
+    data: &Value,
+    input: &Value,
+    limits: bool,
+) -> Value {
+    let mut value = Value::Undefined;
+    for setup in SETUPS {
+        let expected = setup.run(original, data, input);
+        let actual = setup.run(planned, data, input);
+        assert_eq!(actual.result, expected.result, "input {input}");
+        assert!(
+            actual.executed <= expected.executed,
+            "{} instructions, originally {}; input {input}",
+            actual.executed,
+            expected.executed
+        );
+        value = actual.result.unwrap_or(Value::Undefined);
+        if !limits {
+            continue;
+        }
+        for limit in 0..=expected.executed {
+            let limited = Setup { limit, ..setup };
+            let original_result = limited.run(original, data, input).result;
+            match limited.run(planned, data, input).result {
+                Ok(result) => {
+                    assert_eq!(Ok(&result), expected.result.as_ref(), "limit {limit}");
+                }
+                // The limit can be reached at a later instruction.
+                Err(error) => assert_eq!(
+                    Some(mem::discriminant(&error)),
+                    original_result.err().as_ref().map(mem::discriminant),
+                    "limit {limit}"
+                ),
+            }
+        }
+    }
+    value
+}
+
+/// Runs `policy` on all inputs, comparing with the original instructions and,
+/// without strict errors, the interpreter. Returns the last setup's results.
+fn check(policy: &str, data: &str, inputs: &[&str]) -> Vec<Value> {
+    let planned = compile(policy);
+    assert!(plan_count(&planned) > 0, "expected a plan");
+    let original = without_plans(&planned);
+    let data = json(data);
+    inputs
+        .iter()
+        .map(|input| {
+            let input = json(input);
+            compare(&planned, &original, &data, &input, true);
+            let result = SETUPS[0].run(&planned, &data, &input);
+            if let (Some(expected), Ok(actual)) = (interpret(policy, &data, &input), &result.result)
+            {
+                assert_eq!(*actual, expected, "interpreter, input {input}");
+            }
+            result.result.unwrap_or(Value::Undefined)
+        })
+        .collect()
+}
+
+const TRUE: Value = Value::Bool(true);
+const FALSE: Value = Value::Bool(false);
+
+const DOCUMENTS: &str = r#"
+package p
+import rego.v1
+default allow := false
+allow if { permit; not forbid }
+in_entity(a, b) if a == b
+in_entity(a, b) if data.ancestors[a][b]
+read_actions := {"view", "list"}
+write_actions := {"edit", "delete"}
+is_document if input.resource.type == "document"
+permit if { is_document; input.action in read_actions; in_entity(input.user, "viewers") }
+permit if { is_document; input.action in write_actions; in_entity(input.user, input.resource.editors) }
+permit if { input.action == "list"; in_entity(input.user, "admins") }
+permit if { in_entity(input.user, "admins"); data.entities[input.user].level == 3 }
+forbid if { data.entities[input.user].suspended }
+forbid if { input.action in write_actions; data.entities[input.user].level < 2 }
+forbid if { input.action == "delete"; not in_entity(input.user, "admins") }
+"#;
+
+#[test]
+fn inlined_helpers_match_original() {
+    let data = r#"{
+        "entities": {"ann": {"level": 3}, "bob": {"level": 1}, "eve": {"level": 2, "suspended": true}, "odd": {"level": "x"}},
+        "ancestors": {"ann": {"admins": true, "viewers": true}, "bob": {"viewers": true, "team": true}, "odd": {"team": true, "viewers": false}}
+    }"#;
+    let mut inputs = Vec::new();
+    for user in [
+        "\"ann\"",
+        "\"bob\"",
+        "\"eve\"",
+        "\"odd\"",
+        "\"viewers\"",
+        "7",
+    ] {
+        for action in [
+            "\"view\"",
+            "\"list\"",
+            "\"edit\"",
+            "\"delete\"",
+            "\"other\"",
+            "3",
+        ] {
+            inputs.push(format!(
+                r#"{{"user": {user}, "action": {action}, "resource": {{"type": "document", "editors": "team"}}}}"#
+            ));
+        }
+        inputs.push(format!(r#"{{"user": {user}}}"#));
+    }
+    inputs.push("{}".to_string());
+    inputs.push(r#""text""#.to_string());
+    let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+    let results = check(DOCUMENTS, data, &inputs);
+    assert!(results.contains(&TRUE) && results.contains(&FALSE));
+
+    // The root rule runs as one plan: entry instructions plus entered bodies.
+    let program = compile(DOCUMENTS);
+    assert_eq!(plan_count(&program), 1);
+    let run = |program: &Arc<Program>| {
+        let input = json(inputs[2]);
+        SETUPS[0].run(program, &json(data), &input).executed
+    };
+    assert!(run(&program).saturating_mul(4) < run(&without_plans(&program)));
+}
+
+#[test]
+fn undefined_arguments_make_the_call_undefined() {
+    let policy = r#"
+package p
+import rego.v1
+constant(_) := 1
+both(a, b) if { a == b }
+both(_, b) if { b == "any" }
+allow := "constant" if constant(input.missing)
+else := "not" if not constant(input.x)
+else := "both" if both(input.x, input.y)
+else := "last" if constant(input.x) == 1
+"#;
+    let results = check(
+        policy,
+        "{}",
+        &[
+            "{}",
+            r#"{"x": 1}"#,
+            r#"{"x": 1, "y": "any"}"#,
+            r#"{"y": "any"}"#,
+            r#"{"missing": false}"#,
+            r#"{"missing": null, "x": 2}"#,
+        ],
+    );
+    let expected = ["not", "last", "both", "not", "constant", "constant"];
+    assert_eq!(results, expected.map(Value::from));
+}
+
+#[test]
+fn conflicts_are_undefined_without_the_default() {
+    for prefix in ["", "default f(_) := 9\n", "default r := 9\n"] {
+        let policy = format!(
+            r#"
+package p
+import rego.v1
+{prefix}
+f(x) := 1 if x.a
+f(x) := 2 if x.b
+f(x) := 1 if x.c
+r := 1 if input.a
+r := 2 if input.b
+r := 1 if input.c
+allow := "f and r" if {{ f(input); r }}
+else := "f" if f(input)
+else := "r" if r
+else := "none"
+"#
+        );
+        // A default function may be unsupported; the results still match.
+        let program = compile(&policy);
+        let original = without_plans(&program);
+        for bits in 0..8_u8 {
+            let mut input = Value::new_object();
+            for (bit, name) in ["a", "b", "c"].into_iter().enumerate() {
+                if bits & (1 << bit) != 0 {
+                    input
+                        .as_object_mut()
+                        .expect("object")
+                        .insert(name.into(), TRUE);
+                }
+            }
+            let result = compare(&program, &original, &Value::new_object(), &input, true);
+            if bits & 3 == 3 {
+                assert_eq!(result, Value::from("none"), "{prefix} {bits}");
+            }
+        }
+    }
+}
+
+#[test]
+fn defaults_and_else_chains_match_original() {
+    let policy = r#"
+package p
+import rego.v1
+default on := true
+on := false if input.off
+default off := false
+off if input.off == true
+default level := 0
+level := 2 if input.level == "high"
+else := 1 if input.level == "low"
+level := 2 if input.level == "max"
+only_default := true
+pick(x) := "a" if x == "x"
+else := "b" if x != "y"
+allow := [1] if { off; level == 2 }
+allow := [1] if { on; level == 1; only_default }
+"#;
+    // Array results are not supported, so only the helpers are planned.
+    let results = check(
+        &policy.replace("[1]", "\"yes\""),
+        "{}",
+        &[
+            "{}",
+            r#"{"off": true, "level": "high"}"#,
+            r#"{"off": true, "level": "low"}"#,
+            r#"{"off": false, "level": "low"}"#,
+            r#"{"off": 1, "level": "max"}"#,
+            r#"{"level": "low"}"#,
+        ],
+    );
+    assert!(results.contains(&Value::from("yes")));
+    check(
+        policy,
+        "{}",
+        &[
+            "{}",
+            r#"{"off": true, "level": "max"}"#,
+            r#"{"level": "low"}"#,
+        ],
+    );
+}
+
+#[test]
+fn strict_comparison_errors_fail_the_same_body() {
+    let policy = r#"
+package p
+import rego.v1
+f(x) if x
+f(_) if false
+g(x) := x
+low(x) if x < 10
+allow := "a" if not f(input.x < 1)
+else := "b" if { y := input.x > 5; input.skip }
+else := "c" if not low(input.x)
+else := "d" if g(input.x <= "m") == false
+else := "e"
+"#;
+    check(
+        policy,
+        "{}",
+        &[
+            "{}",
+            r#"{"x": 0}"#,
+            r#"{"x": 7, "skip": true}"#,
+            r#"{"x": 7}"#,
+            r#"{"x": 70}"#,
+            r#"{"x": "a"}"#,
+            r#"{"x": "z", "skip": true}"#,
+            r#"{"x": null}"#,
+            r#"{"x": false}"#,
+        ],
+    );
+}
+
+#[test]
+fn index_keeps_order_and_other_types() {
+    let policy = r#"
+package p
+import rego.v1
+is_read if input.action in {"get", "list"}
+is_read if input.action == "head"
+is_mixed if input.action in {"get", 4}
+named if input.action in ["get", "put"]
+allow := "x" if { is_read; input.n == 1 }
+allow := "x" if { named; input.n == 2 }
+allow := "y" if { input.action == "put"; input.n == 2; input.conflict }
+allow := "x" if { is_mixed; input.n == 3 }
+allow := "x" if { "get" == input.action; input.action == "put" }
+allow := "x" if { not is_read; input.n == 4 }
+allow := "x" if { input.action != "get"; input.n == 5 }
+"#;
+    let mut inputs = Vec::new();
+    for action in [
+        "\"get\"",
+        "\"list\"",
+        "\"head\"",
+        "\"put\"",
+        "\"no\"",
+        "4",
+        "null",
+        "[\"get\"]",
+    ] {
+        for n in 1..6 {
+            inputs.push(format!(r#"{{"action": {action}, "n": {n}}}"#));
+        }
+        inputs.push(format!(r#"{{"action": {action}, "n": 2, "conflict": 1}}"#));
+    }
+    inputs.push(r#"{"n": 4}"#.to_string());
+    let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+    check(policy, "{}", &inputs);
+}
+
+#[test]
+fn constant_values_keep_their_representation() {
+    let policy = r#"
+package p
+import rego.v1
+one := 1
+one_float := 1.0
+table := {"a", "b"}
+allow := one if input.n == 1
+allow := one_float if input.n == 2
+allow := table if input.n == 3
+allow := "folded" if { input.n == 4; one == one_float; "a" in table; not "c" in table }
+"#;
+    let program = compile(policy);
+    let original = without_plans(&program);
+    for n in 1..5 {
+        let input = json(&format!(r#"{{"n": {n}}}"#));
+        let run = |program| {
+            let result = SETUPS[0].run(program, &Value::Undefined, &input).result;
+            result.expect("result").to_json_str().expect("json")
+        };
+        assert_eq!(run(&program), run(&original), "n = {n}");
+    }
+}
+
+#[test]
+fn call_depth_limits_match_original() {
+    let mut policy =
+        "package p\nimport rego.v1\nallow if { input.a; r1 }\nallow if r3\n".to_string();
+    for level in 1..6 {
+        policy.push_str(&format!("r{level} if r{}\n", level + 1));
+    }
+    policy.push_str("r6 if input.b\n");
+    let program = compile(&policy);
+    assert!(plan_count(&program) > 0);
+    let original = without_plans(&program);
+    for input in ["{}", r#"{"a": 1}"#, r#"{"a": 1, "b": 1}"#, r#"{"b": 1}"#] {
+        for depth in 0..18 {
+            for setup in SETUPS {
+                let setup = Setup { depth, ..setup };
+                let input = json(input);
+                assert_eq!(
+                    setup.run(&program, &Value::Undefined, &input).result,
+                    setup.run(&original, &Value::Undefined, &input).result,
+                    "depth {depth}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn plans_mix_with_unsupported_rules() {
+    let policy = r#"
+package p
+import rego.v1
+trusted if input.org in {"one", "two"}
+trusted if data.trusted[input.org]
+member(u, g) if u == g
+member(u, g) if data.groups[g][u]
+allow if { trusted; some g in input.groups; member(input.user, g); count(input.groups) < 4 }
+allow if { every g in input.groups { member(input.user, g) }; trusted }
+"#;
+    let data = r#"{"trusted": {"three": true}, "groups": {"g1": {"u": true}, "g2": {"v": true}}}"#;
+    let results = check(
+        policy,
+        data,
+        &[
+            r#"{"org": "one", "user": "u", "groups": ["g2", "g1"]}"#,
+            r#"{"org": "three", "user": "u", "groups": ["g1", "u"]}"#,
+            r#"{"org": "four", "user": "u", "groups": ["g1"]}"#,
+            r#"{"org": "two", "user": "w", "groups": ["g1", "g2"]}"#,
+            r#"{"org": "two", "groups": []}"#,
+            "{}",
+        ],
+    );
+    assert_eq!(results[0], TRUE);
+}
+
+#[test]
+fn host_await_sequence_is_unchanged() {
+    let policy = r#"
+package p
+import rego.v1
+kind := "account" if input.kind == "a"
+else := "other"
+known(x) if x in {"ok", "fine"}
+allow if {
+    input.ready
+    first := __builtin_host_await({"kind": kind}, "first")
+    known(first.status)
+    second := __builtin_host_await(first, "second")
+    known(second.status)
+}
+"#;
+    let program = compile(policy);
+    assert!(plan_count(&program) > 0);
+    let original = without_plans(&program);
+    let trace = |program: &Arc<Program>, input: &str, replies: [&str; 2]| {
+        let mut vm = SETUPS[2].vm(program, &Value::new_object());
+        vm.set_input(json(input));
+        let mut trace = Vec::from([format!("{:?}", vm.execute())]);
+        for reply in replies {
+            trace.push(format!("{:?}", vm.execution_state()));
+            trace.push(format!("{:?}", vm.resume(Some(json(reply)))));
+        }
+        trace
+    };
+    for input in [r#"{"ready": 1, "kind": "a"}"#, r#"{"ready": 1}"#, "{}"] {
+        for replies in [
+            [r#"{"status": "ok"}"#, r#"{"status": "fine"}"#],
+            [r#"{"status": "bad"}"#, r#"{"status": "fine"}"#],
+            [r#"{"status": "ok"}"#, "{}"],
+        ] {
+            assert_eq!(
+                trace(&program, input, replies),
+                trace(&original, input, replies)
+            );
+        }
+    }
+}
+
+#[test]
+fn lookups_find_keys_in_objects_of_any_size() {
+    let policy = "package p\nimport rego.v1\nallow := data.table[input.key]\n";
+    let program = compile(policy);
+    assert!(plan_count(&program) > 0);
+    let original = without_plans(&program);
+    for size in [0, 1, 15, 16, 17, 40] {
+        let mut table = Value::new_object();
+        let entries = table.as_object_mut().expect("object");
+        for index in 0..size {
+            entries.insert(format!("key{index}").into(), Value::from(index));
+            if index % 3 == 2 {
+                entries.insert(Value::from(index), TRUE);
+                entries.insert(Value::Null, FALSE);
+            }
+        }
+        // `into_value` stores the entries as a sorted slice.
+        let entries = mem::take(entries);
+        let mut data = Value::new_object();
+        data.as_object_mut()
+            .expect("object")
+            .insert("table".into(), entries.into_value());
+        let mut keys: Vec<Value> = (0..=size).map(|i| format!("key{i}").into()).collect();
+        keys.extend([
+            Value::from(2),
+            Value::from(3),
+            Value::Null,
+            TRUE,
+            "".into(),
+            "kez".into(),
+        ]);
+        for key in keys {
+            let mut input = Value::new_object();
+            input
+                .as_object_mut()
+                .expect("object")
+                .insert("key".into(), key);
+            compare(&program, &original, &data, &input, false);
+        }
+    }
+}
+
+#[test]
+fn reused_vm_sees_new_input_and_data() {
+    let program = compile(DOCUMENTS);
+    let mut vm = SETUPS[0].vm(&program, &Value::new_object());
+    for (level, action, expected) in [
+        (3, "view", TRUE),
+        (1, "view", FALSE),
+        (3, "other", TRUE),
+        (2, "delete", FALSE),
+    ] {
+        vm.set_data(json(&format!(
+            r#"{{"entities": {{"ann": {{"level": {level}}}}}, "ancestors": {{"ann": {{"admins": true}}}}}}"#
+        )))
+        .expect("data");
+        vm.set_input(json(&format!(r#"{{"user": "ann", "action": "{action}"}}"#)));
+        assert_eq!(vm.execute(), Ok(expected), "{level} {action}");
+    }
+}
+
+#[test]
+fn plans_are_rebuilt_after_loading_and_ignored_when_stale() {
+    let program = compile(DOCUMENTS);
+    let bytes = program.serialize_binary().expect("serialize");
+    let DeserializationResult::Complete(binary) =
+        Program::deserialize_binary(&bytes).expect("deserialize")
+    else {
+        panic!("incomplete program");
+    };
+    let text = program.serialize_json().expect("serialize");
+    let from_json = Program::deserialize_json(&text).expect("deserialize");
+    for restored in [binary, from_json] {
+        assert_eq!(plan_count(&restored), plan_count(&program));
+    }
+
+    let mut edited = (*program).clone();
+    let position = edited
+        .literals
+        .iter()
+        .position(|literal| *literal == Value::from("list"))
+        .expect("literal");
+    edited.literals[position] = Value::from("browse");
+    let edited = Arc::new(edited);
+    let data = json(r#"{"ancestors": {"ann": {"admins": true}}}"#);
+    for (action, expected) in [("list", FALSE), ("browse", TRUE)] {
+        let input = json(&format!(r#"{{"user": "ann", "action": "{action}"}}"#));
+        assert_eq!(SETUPS[0].run(&edited, &data, &input).result, Ok(expected));
+    }
+}
+
+/// Deterministic pseudo-random generator.
+struct Lcg(u64);
+
+impl Lcg {
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.below(items.len())]
+    }
+
+    fn below(&mut self, count: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(self.0 >> 33).expect("index") % count
+    }
+}
+
+const VALUES: [&str; 8] = ["\"a\"", "\"b\"", "\"c\"", "1", "2", "true", "false", "null"];
+const PATHS: [&str; 5] = [
+    "input.k",
+    "input.x",
+    "input.y.z",
+    "data.d[input.k]",
+    "data.d.a.b",
+];
+
+/// An expression over `variables`, calling rules and functions of lower levels.
+fn expression(rng: &mut Lcg, level: usize, variables: &[&str], nesting: usize) -> String {
+    match rng.below(if nesting == 0 { 3 } else { 9 }) {
+        0 => rng.pick(&VALUES).to_string(),
+        1 if !variables.is_empty() => rng.pick(variables).to_string(),
+        1 | 2 | 3 => rng.pick(&PATHS).to_string(),
+        4 if level > 0 => format!("r{}", rng.below(level)),
+        4 | 5 if level > 0 => {
+            let first = expression(rng, level, variables, 0);
+            let second = expression(rng, level, variables, 0);
+            format!("f{}({first}, {second})", rng.below(level))
+        }
+        4 | 5 | 6 => {
+            let operator = rng.pick(&["<", "<=", ">", ">="]);
+            let left = expression(rng, level, variables, 0);
+            format!(
+                "({left} {operator} {})",
+                expression(rng, level, variables, 0)
+            )
+        }
+        7 => {
+            let set = rng.pick(&[
+                "{\"a\", \"b\"}",
+                "[\"b\", \"c\"]",
+                "{\"a\", 1}",
+                "data.list",
+            ]);
+            format!("({} in {set})", expression(rng, level, variables, 0))
+        }
+        _ => {
+            let operator = rng.pick(&["==", "!="]);
+            let left = expression(rng, level, variables, 0);
+            format!(
+                "({left} {operator} {})",
+                expression(rng, level, variables, 0)
+            )
+        }
+    }
+}
+
+fn body(rng: &mut Lcg, level: usize, variables: &[&str]) -> String {
+    let mut statements = Vec::new();
+    for _ in 0..=rng.below(3) {
+        let statement = match rng.below(6) {
+            0 | 1 => format!("input.k == {}", rng.pick(&VALUES)),
+            2 => format!("input.k in {}", rng.pick(&["{\"a\", \"b\"}", "{\"b\", 2}"])),
+            3 => format!("not {}", expression(rng, level, variables, 2)),
+            _ => expression(rng, level, variables, 2),
+        };
+        statements.push(statement);
+    }
+    statements.join("; ")
+}
+
+fn definitions(rng: &mut Lcg, level: usize, name: &str, parameters: &str) -> String {
+    let variables: &[&str] = if parameters.is_empty() {
+        &[]
+    } else {
+        &["p", "q"]
+    };
+    let mut text = String::new();
+    if parameters.is_empty() && rng.below(3) == 0 {
+        text.push_str(&format!("default {name} := {}\n", rng.pick(&VALUES)));
+    }
+    let same = rng.pick(&VALUES);
+    for _ in 0..=rng.below(4) {
+        let value = match rng.below(6) {
+            0 => rng.pick(&VALUES).to_string(),
+            1 => expression(rng, level, variables, 0),
+            _ => same.to_string(),
+        };
+        let condition = body(rng, level, variables);
+        text.push_str(&format!(
+            "{name}{parameters} := {value} if {{ {condition} }}\n"
+        ));
+        if rng.below(5) == 0 {
+            let condition = body(rng, level, variables);
+            text.push_str(&format!(
+                "else := {} if {{ {condition} }}\n",
+                rng.pick(&VALUES)
+            ));
+        }
+    }
+    text
+}
+
+#[test]
+fn random_policies_match_original() {
+    let count = if cfg!(miri) { 2 } else { 150 };
+    let mut rng = Lcg(20_240_607);
+    let datas = [
+        json(r#"{"d": {"a": {"b": "a"}, "b": 1, "c": true}, "list": ["a", 1, null]}"#),
+        json("{}"),
+    ];
+    let (mut planned, mut cheaper, mut values) = (0_usize, 0_usize, Vec::new());
+    for _ in 0..count {
+        let mut policy = "package p\nimport rego.v1\n".to_string();
+        for level in 0..3 {
+            policy.push_str(&definitions(&mut rng, level, &format!("r{level}"), ""));
+            policy.push_str(&definitions(
+                &mut rng,
+                level,
+                &format!("f{level}"),
+                "(p, q)",
+            ));
+        }
+        policy.push_str(&definitions(&mut rng, 3, "allow", ""));
+        let mut engine = Engine::new();
+        // Some combinations are rejected, e.g. constant conflicts.
+        if engine
+            .add_policy("p.rego".to_string(), policy.clone())
+            .is_err()
+            || engine.compile_with_entrypoint(&ENTRY.into()).is_err()
+        {
+            continue;
+        }
+        let program = compile(&policy);
+        let original = without_plans(&program);
+        planned += usize::from(plan_count(&program) > 0);
+        for round in 0..8 {
+            let mut input = String::from("{");
+            for name in ["k", "x"] {
+                if rng.below(6) != 0 {
+                    input.push_str(&format!("\"{name}\": {}, ", rng.pick(&VALUES)));
+                }
+            }
+            input.push_str(&format!("\"y\": {{\"z\": {}}}}}", rng.pick(&VALUES)));
+            let input = json(&input);
+            let data = &datas[usize::from(round == 7)];
+            let run = |program: &Arc<Program>| SETUPS[0].run(program, data, &input);
+            let (on, off) = (run(&program), run(&original));
+            assert_eq!(on.result, off.result, "input {input}\n{policy}");
+            cheaper += usize::from(on.executed < off.executed);
+            let value = compare(&program, &original, data, &input, round == 0);
+            if !values.contains(&value) {
+                values.push(value);
+            }
+        }
+    }
+    if !cfg!(miri) {
+        assert!(planned > 120, "{planned} policies with plans");
+        assert!(cheaper > 750, "{cheaper} cheaper runs");
+        assert!(values.len() > 7, "{values:?}");
+    }
+}

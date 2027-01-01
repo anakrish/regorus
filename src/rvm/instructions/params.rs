@@ -55,6 +55,7 @@ impl BuiltinCallParams {
 /// Function rule call parameters stored in program's instruction data table
 #[repr(C)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "bench-fold-inline", derive(PartialEq))]
 pub struct FunctionCallParams {
     /// Destination register to store the result
     pub dest: u8,
@@ -138,6 +139,7 @@ impl ArrayCreateParams {
 /// Set creation parameters stored in program's instruction data table
 #[repr(C)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "bench-fold-inline", derive(PartialEq))]
 pub struct SetCreateParams {
     /// Destination register to store the result set
     pub dest: u8,

@@ -5,6 +5,8 @@ mod arithmetic;
 mod comparison;
 mod comprehension;
 mod context;
+#[cfg(feature = "bench-fold-inline")]
+pub(crate) mod decision_plan;
 mod dispatch;
 mod errors;
 mod execution;

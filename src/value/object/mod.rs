@@ -112,6 +112,29 @@ impl Object {
         }
     }
 
+    /// [`Object::get`] for a string key. Small objects are scanned: keys of
+    /// another length are rejected without reading their text.
+    #[cfg(feature = "bench-fold-inline")]
+    pub(crate) fn get_text(&self, key: &Value, text: &str) -> Option<&Value> {
+        const MAX_SCANNED: usize = 16;
+        match self.repr {
+            Repr::Empty => None,
+            Repr::Frozen(ref entries) if entries.len() <= MAX_SCANNED => entries
+                .iter()
+                .find(|entry| matches!(entry.0, Value::String(ref name) if **name == *text))
+                .map(|entry| &entry.1),
+            Repr::Frozen(ref entries) => entries
+                .binary_search_by(|entry| match entry.0 {
+                    Value::String(ref name) => name.as_bytes().cmp(text.as_bytes()),
+                    ref other => other.cmp(key),
+                })
+                .ok()
+                .and_then(|position| entries.get(position))
+                .map(|entry| &entry.1),
+            Repr::BTree(ref entries) => entries.get(key),
+        }
+    }
+
     #[inline]
     pub fn contains_key(&self, key: &Value) -> bool {
         self.get(key).is_some()

@@ -1,0 +1,1639 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Opt-in load-time decision plans for rules and functions (`bench-fold-inline`).
+//!
+//! A rule qualifies when its definitions, and transitively those of every rule
+//! and function it calls, are straight-line code made of literals, `input` and
+//! `data` lookups, comparisons, membership tests, negation and guards. Such
+//! code has no observable effect besides its result. It is decoded into a
+//! graph of pure terms in which equal expressions are the same term:
+//!
+//! - Rules and functions are inlined; each call becomes a [`Node`] that keeps
+//!   the original definition order, conflict, `else` and default semantics.
+//! - Rules with a constant value and operations on constants are folded.
+//! - A term used more than once is computed on first use and remembered for
+//!   the rest of the evaluation, including when it is undefined.
+//! - Definitions of a node that require one `input` path to be one of a few
+//!   strings are indexed on that path. Guards the index answers are dropped.
+//!
+//! Evaluation borrows from `input`, `data` and the plan and does not touch the
+//! VM until it has a result. Whenever it cannot finish (instruction limit) or
+//! a precondition does not hold (see `run_decision_plan`), the VM runs the
+//! original instructions from an unchanged state, so errors are always raised
+//! by the original instructions.
+//!
+//! A plan may skip calls whose result does not matter. The original would have
+//! cached those results, and a later call at a greater depth would not have
+//! run the rule again. Plans are therefore used only if no chain of calls in
+//! the whole program can reach the call depth limit.
+//!
+//! Evaluation charges one instruction per entered body, which the original
+//! instructions always exceed.
+
+use crate::rvm::instructions::{FunctionCallParams, GuardMode, Instruction, LiteralOrRegister};
+use crate::rvm::program::{Program, RuleInfo, RuleType};
+use crate::value::{compare_unchecked, Value};
+use crate::Rc;
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::mem;
+
+use super::machine::RegoVM;
+
+type TermId = u32;
+
+/// `Term::slot` of terms that are not remembered.
+const NO_SLOT: u32 = u32::MAX;
+/// Instructions decoded for all plans of a program, counting every inlined copy.
+const MAX_DECODED_INSTRUCTIONS: usize = 262_144;
+/// Deepest nesting of terms, which bounds the recursion of the evaluator.
+const MAX_TERM_DEPTH: usize = 96;
+/// Longest chain of calls in programs with plans. Bounds the recursion of the
+/// builder; the VM's own limit is not higher.
+const MAX_CALL_CHAIN: usize = 17;
+/// Largest set of strings tracked for one `input` path of one definition.
+const MAX_KEYS_PER_DEFINITION: usize = 256;
+/// Smallest number of definitions for which an index is built.
+const MIN_INDEXED_DEFINITIONS: usize = 2;
+/// Arguments a `FunctionCall` instruction can pass.
+const MAX_ARGUMENTS: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Comparison {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Comparison {
+    /// Whether the comparison raises an error for values of different types
+    /// when builtin errors are strict.
+    const fn is_ordering(self) -> bool {
+        !matches!(self, Self::Eq | Self::Ne)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Op {
+    /// Index into `Plan::constants`.
+    Constant(u32),
+    Input,
+    Data,
+    /// Argument of the planned function itself.
+    Argument(u8),
+    Index {
+        container: TermId,
+        key: TermId,
+    },
+    Compare {
+        comparison: Comparison,
+        left: TermId,
+        right: TermId,
+    },
+    Contains {
+        collection: TermId,
+        value: TermId,
+    },
+    Not(TermId),
+    /// Index into `Plan::nodes`.
+    Call(u32),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Term {
+    op: Op,
+    slot: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Guard(TermId, GuardMode),
+    /// Evaluates a term whose error must fail this body even if the value is
+    /// never needed.
+    Check(TermId),
+}
+
+#[derive(Debug)]
+struct Body {
+    steps: Vec<Step>,
+    value: TermId,
+}
+
+/// Bodies after the first are `else` bodies.
+#[derive(Debug)]
+struct Definition {
+    bodies: Vec<Body>,
+}
+
+/// One inlined rule, or one function with its arguments substituted.
+#[derive(Debug)]
+struct Node {
+    /// Rule index for the rule cache; `None` for functions.
+    rule: Option<u16>,
+    /// Arguments that could be undefined, which makes the call undefined.
+    arguments: Vec<TermId>,
+    definitions: Vec<Definition>,
+    index: Option<Index>,
+    /// Constant term for the default value.
+    default: Option<TermId>,
+    early_exit: bool,
+}
+
+/// Selects definitions by the string at an `input` path.
+#[derive(Debug)]
+struct Index {
+    key: TermId,
+    /// Index into `Plan::tables`.
+    table: u32,
+    /// Ordinals of definitions per symbol, both ascending.
+    buckets: Vec<(u32, Box<[u32]>)>,
+    /// Ordinals of the other definitions, ascending.
+    always: Box<[u32]>,
+}
+
+/// Strings with their symbols, sorted by [`table_order`].
+type SymbolTable = Vec<(Rc<str>, u32)>;
+
+fn table_order(a: &str, b: &str) -> core::cmp::Ordering {
+    a.len()
+        .cmp(&b.len())
+        .then_with(|| a.as_bytes().cmp(b.as_bytes()))
+}
+
+#[derive(Debug)]
+pub struct Plan {
+    terms: Vec<Term>,
+    constants: Vec<Value>,
+    nodes: Vec<Node>,
+    tables: Vec<SymbolTable>,
+    root: TermId,
+    /// Number of remembered terms.
+    slots: usize,
+    /// Rules other than the root whose results go to the rule cache.
+    cached_rules: Vec<(u32, u16)>,
+    /// Longest chain of calls in the whole program.
+    call_chain: usize,
+    argument_count: Option<usize>,
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation
+// ---------------------------------------------------------------------------
+
+enum Stop {
+    /// The enclosing body fails.
+    Fail,
+    /// The original instructions must run.
+    Fallback,
+}
+
+struct Session<'a, 's> {
+    plan: &'a Plan,
+    input: &'a Value,
+    data: &'a Value,
+    arguments: [&'a Value; MAX_ARGUMENTS],
+    rule_cache: &'a [(bool, Value)],
+    strict: bool,
+    slots: &'s mut [Option<&'a Value>],
+    /// Last symbol lookup: table and symbol.
+    symbol: Option<(u32, Option<u32>)>,
+    charged: usize,
+    budget: usize,
+}
+
+const fn boolean(value: bool) -> &'static Value {
+    if value {
+        &Value::Bool(true)
+    } else {
+        &Value::Bool(false)
+    }
+}
+
+const fn guard_passes(value: &Value, mode: GuardMode) -> bool {
+    match mode {
+        GuardMode::Condition => !matches!(*value, Value::Bool(false) | Value::Undefined),
+        GuardMode::Not => matches!(*value, Value::Bool(false) | Value::Undefined),
+        GuardMode::NotUndefined => !matches!(*value, Value::Undefined),
+    }
+}
+
+fn contains(collection: &Value, value: &Value) -> bool {
+    match *collection {
+        Value::Set(ref items) => items.contains(value),
+        Value::Array(ref items) => items.contains(value),
+        Value::Object(ref items) => items.values().any(|item| item == value),
+        _ => false,
+    }
+}
+
+fn lookup<'a>(container: &'a Value, key: &Value) -> &'a Value {
+    match *container {
+        Value::Object(ref entries) => as_text(key)
+            .map_or_else(|| entries.get(key), |text| entries.get_text(key, text))
+            .unwrap_or(&Value::Undefined),
+        _ => &container[key],
+    }
+}
+
+const fn is_undefined(value: &Value) -> bool {
+    matches!(*value, Value::Undefined)
+}
+
+fn at<T>(items: &[T], index: u32) -> Option<&T> {
+    items.get(usize::try_from(index).ok()?)
+}
+
+impl<'a> Session<'a, '_> {
+    fn value(&mut self, id: TermId) -> Result<&'a Value, Stop> {
+        let plan = self.plan;
+        let term = at(&plan.terms, id).ok_or(Stop::Fallback)?;
+        match term.op {
+            Op::Constant(index) => return at(&plan.constants, index).ok_or(Stop::Fallback),
+            Op::Input => return Ok(self.input),
+            Op::Data => return Ok(self.data),
+            Op::Argument(index) => {
+                return self
+                    .arguments
+                    .get(usize::from(index))
+                    .copied()
+                    .ok_or(Stop::Fallback)
+            }
+            _ => {}
+        }
+        if term.slot == NO_SLOT {
+            return self.compute(term.op);
+        }
+        if let Some(&Some(value)) = at(self.slots, term.slot) {
+            return Ok(value);
+        }
+        let value = self.compute(term.op)?;
+        let slot = usize::try_from(term.slot).map_err(|_| Stop::Fallback)?;
+        *self.slots.get_mut(slot).ok_or(Stop::Fallback)? = Some(value);
+        Ok(value)
+    }
+
+    fn compute(&mut self, op: Op) -> Result<&'a Value, Stop> {
+        Ok(match op {
+            Op::Index { container, key } => {
+                let container = self.value(container)?;
+                if is_undefined(container) {
+                    return Ok(&Value::Undefined);
+                }
+                let key = self.value(key)?;
+                lookup(container, key)
+            }
+            Op::Compare {
+                comparison,
+                left,
+                right,
+            } => {
+                let left = self.value(left)?;
+                if is_undefined(left) {
+                    return Ok(&Value::Undefined);
+                }
+                let right = self.value(right)?;
+                if is_undefined(right) {
+                    return Ok(&Value::Undefined);
+                }
+                if self.strict
+                    && comparison.is_ordering()
+                    && mem::discriminant(left) != mem::discriminant(right)
+                {
+                    return Err(Stop::Fail);
+                }
+                let order = compare_unchecked(left, right, !comparison.is_ordering());
+                boolean(match comparison {
+                    Comparison::Eq => order.is_eq(),
+                    Comparison::Ne => order.is_ne(),
+                    Comparison::Lt => order.is_lt(),
+                    Comparison::Le => order.is_le(),
+                    Comparison::Gt => order.is_gt(),
+                    Comparison::Ge => order.is_ge(),
+                })
+            }
+            Op::Contains { collection, value } => {
+                let collection = self.value(collection)?;
+                if is_undefined(collection) {
+                    return Ok(&Value::Undefined);
+                }
+                let value = self.value(value)?;
+                if is_undefined(value) {
+                    return Ok(&Value::Undefined);
+                }
+                boolean(contains(collection, value))
+            }
+            Op::Not(operand) => boolean(guard_passes(self.value(operand)?, GuardMode::Not)),
+            Op::Call(node) => {
+                let node = at(&self.plan.nodes, node).ok_or(Stop::Fallback)?;
+                return self.call(node);
+            }
+            Op::Constant(_) | Op::Input | Op::Data | Op::Argument(_) => return Err(Stop::Fallback),
+        })
+    }
+
+    fn call(&mut self, node: &'a Node) -> Result<&'a Value, Stop> {
+        if let Some(rule) = node.rule {
+            if let Some(&(true, ref value)) = self.rule_cache.get(usize::from(rule)) {
+                return Ok(value);
+            }
+        }
+        for &argument in &node.arguments {
+            if is_undefined(self.value(argument)?) {
+                return Ok(&Value::Undefined);
+            }
+        }
+
+        let mut result: Option<&'a Value> = None;
+        let order = self.definition_order(node)?;
+        for ordinal in order {
+            let definition = at(&node.definitions, ordinal).ok_or(Stop::Fallback)?;
+            let Some(value) = self.definition(definition)? else {
+                continue;
+            };
+            match result {
+                None => {
+                    if node.early_exit {
+                        return Ok(value);
+                    }
+                    result = Some(value);
+                }
+                // Conflicting values are undefined, without the default.
+                Some(first) if first != value => return Ok(&Value::Undefined),
+                Some(_) => {}
+            }
+        }
+        match (result, node.default) {
+            (Some(value), _) => Ok(value),
+            (None, Some(default)) => self.value(default),
+            (None, None) => Ok(&Value::Undefined),
+        }
+    }
+
+    fn definition_order(&mut self, node: &'a Node) -> Result<Order<'a>, Stop> {
+        let Some(ref index) = node.index else {
+            let count = u32::try_from(node.definitions.len()).map_err(|_| Stop::Fallback)?;
+            return Ok(Order::All(0..count));
+        };
+        let symbol = match self.symbol {
+            Some((table, symbol)) if table == index.table => symbol,
+            _ => {
+                let symbol = match *self.value(index.key)? {
+                    Value::String(ref text) => {
+                        let table = at(&self.plan.tables, index.table).ok_or(Stop::Fallback)?;
+                        table
+                            .binary_search_by(|entry| table_order(&entry.0, text))
+                            .ok()
+                            .and_then(|position| table.get(position))
+                            .map(|entry| entry.1)
+                    }
+                    _ => None,
+                };
+                self.symbol = Some((index.table, symbol));
+                symbol
+            }
+        };
+        let keyed = symbol
+            .and_then(|symbol| {
+                let position = index
+                    .buckets
+                    .binary_search_by_key(&symbol, |bucket| bucket.0)
+                    .ok()?;
+                index.buckets.get(position)
+            })
+            .map_or(&[][..], |bucket| &bucket.1);
+        Ok(Order::Indexed {
+            keyed,
+            always: &index.always,
+        })
+    }
+
+    /// Returns the value of the first body that succeeds.
+    fn definition(&mut self, definition: &'a Definition) -> Result<Option<&'a Value>, Stop> {
+        for body in &definition.bodies {
+            self.charged = self.charged.saturating_add(1);
+            if self.charged > self.budget {
+                return Err(Stop::Fallback);
+            }
+            match self.body(body) {
+                Ok(value) if !is_undefined(value) => return Ok(Some(value)),
+                Ok(_) | Err(Stop::Fail) => {}
+                Err(Stop::Fallback) => return Err(Stop::Fallback),
+            }
+        }
+        Ok(None)
+    }
+
+    fn body(&mut self, body: &'a Body) -> Result<&'a Value, Stop> {
+        for step in &body.steps {
+            match *step {
+                Step::Guard(term, mode) => {
+                    if !guard_passes(self.value(term)?, mode) {
+                        return Err(Stop::Fail);
+                    }
+                }
+                Step::Check(term) => {
+                    self.value(term)?;
+                }
+            }
+        }
+        self.value(body.value)
+    }
+}
+
+/// Definitions to run, in original order.
+enum Order<'a> {
+    All(core::ops::Range<u32>),
+    Indexed { keyed: &'a [u32], always: &'a [u32] },
+}
+
+impl Iterator for Order<'_> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        let (keyed, always) = match *self {
+            Self::All(ref mut range) => return range.next(),
+            Self::Indexed {
+                ref mut keyed,
+                ref mut always,
+            } => (keyed, always),
+        };
+        let take_keyed = match (keyed.first(), always.first()) {
+            (Some(k), Some(a)) => k < a,
+            (k, _) => k.is_some(),
+        };
+        let list = if take_keyed { keyed } else { always };
+        let (&first, rest) = list.split_first()?;
+        *list = rest;
+        Some(first)
+    }
+}
+
+impl RegoVM {
+    /// Evaluates the decision plan of a rule or function, if there is one and
+    /// it applies. On `None` nothing has changed and the original instructions
+    /// must run.
+    pub(super) fn run_decision_plan(
+        &mut self,
+        rule_index: usize,
+        call: Option<&FunctionCallParams>,
+    ) -> Option<Value> {
+        let plan = self
+            .program
+            .derived
+            .decision_plans
+            .get(rule_index)?
+            .as_ref()?;
+        // With suspendable frames below, this is a package read. Leave those
+        // to the original instructions.
+        if !self.skipped_work_unobservable()
+            || !self.execution_stack.is_empty()
+            || plan.argument_count != call.map(FunctionCallParams::arg_count)
+            || plan.call_chain > self.max_native_rule_call_depth
+        {
+            return None;
+        }
+        let plan = plan.clone();
+
+        let mut arguments = [&Value::Undefined; MAX_ARGUMENTS];
+        if let Some(call) = call {
+            for (slot, &register) in arguments.iter_mut().zip(call.arg_registers()) {
+                *slot = self.registers.get(usize::from(register))?;
+            }
+        }
+        let mut commits = mem::take(&mut self.decision_plan_results);
+        commits.clear();
+        let session = Session {
+            plan: &plan,
+            input: &self.input,
+            data: &self.data,
+            arguments,
+            rule_cache: &self.rule_cache,
+            strict: self.strict_builtin_errors,
+            slots: &mut [],
+            symbol: None,
+            charged: 0,
+            budget: self
+                .max_instructions
+                .saturating_sub(self.executed_instructions),
+        };
+        let outcome = match plan.slots {
+            0..=32 => session.run(&mut [None; 32], &mut commits),
+            33..=128 => session.run(&mut [None; 128], &mut commits),
+            count => session.run(&mut vec![None; count], &mut commits),
+        };
+        if let Some((_, charged)) = outcome {
+            self.executed_instructions = self.executed_instructions.saturating_add(charged);
+            for (rule, value) in commits.drain(..) {
+                if let Some(entry) = self.rule_cache.get_mut(usize::from(rule)) {
+                    *entry = (true, value);
+                }
+            }
+        }
+        self.decision_plan_results = commits;
+        outcome.map(|(value, _)| value)
+    }
+}
+
+impl<'a> Session<'a, '_> {
+    /// Returns the result and the number of instructions to charge, and
+    /// collects the results of the rules evaluated on the way.
+    fn run(
+        self,
+        slots: &mut [Option<&'a Value>],
+        commits: &mut Vec<(u16, Value)>,
+    ) -> Option<(Value, usize)> {
+        let plan = self.plan;
+        let mut session = Session { slots, ..self };
+        let value = session.value(plan.root).ok()?.clone();
+        for &(slot, rule) in &plan.cached_rules {
+            if let Some(&Some(result)) = at(session.slots, slot) {
+                commits.push((rule, result.clone()));
+            }
+        }
+        Some((value, session.charged))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Construction
+// ---------------------------------------------------------------------------
+
+/// Strings an `input` path must be one of for something to succeed.
+#[derive(Clone)]
+struct Constraint {
+    keys: BTreeSet<Rc<str>>,
+    /// Whether that is also sufficient.
+    exact: bool,
+}
+
+type Constraints = BTreeMap<TermId, Constraint>;
+
+#[derive(Clone, Copy)]
+struct TermInfo {
+    depth: usize,
+    /// Whether the term is `input` or a constant path below it.
+    input_path: bool,
+}
+
+struct Builder<'p> {
+    program: &'p Program,
+    decoded: &'p mut usize,
+    terms: Vec<Op>,
+    infos: Vec<TermInfo>,
+    ids: BTreeMap<Op, TermId>,
+    constants: Vec<Value>,
+    literals: BTreeMap<u16, TermId>,
+    nodes: Vec<Node>,
+    /// What a node being truthy requires.
+    summaries: Vec<Constraints>,
+    calls: BTreeMap<(u16, Option<Vec<TermId>>), TermId>,
+    symbols: BTreeMap<TermId, (u32, BTreeMap<Rc<str>, u32>)>,
+    undefined: TermId,
+    truth: [TermId; 2],
+}
+
+fn index_of(length: usize) -> Option<u32> {
+    u32::try_from(length).ok().filter(|&index| index != NO_SLOT)
+}
+
+const fn as_text(value: &Value) -> Option<&Rc<str>> {
+    match *value {
+        Value::String(ref text) => Some(text),
+        _ => None,
+    }
+}
+
+const fn is_plain_rule(info: &RuleInfo) -> bool {
+    matches!(info.rule_type, RuleType::Complete)
+}
+
+impl<'p> Builder<'p> {
+    fn new(program: &'p Program, decoded: &'p mut usize) -> Option<Self> {
+        let mut builder = Self {
+            program,
+            decoded,
+            terms: Vec::new(),
+            infos: Vec::new(),
+            ids: BTreeMap::new(),
+            constants: Vec::new(),
+            literals: BTreeMap::new(),
+            nodes: Vec::new(),
+            summaries: Vec::new(),
+            calls: BTreeMap::new(),
+            symbols: BTreeMap::new(),
+            undefined: 0,
+            truth: [0, 0],
+        };
+        builder.undefined = builder.constant(Value::Undefined)?;
+        builder.truth = [
+            builder.constant(Value::Bool(false))?,
+            builder.constant(Value::Bool(true))?,
+        ];
+        Some(builder)
+    }
+
+    const fn boolean(&self, value: bool) -> TermId {
+        let [falsity, truth] = self.truth;
+        if value {
+            truth
+        } else {
+            falsity
+        }
+    }
+
+    /// Constants are not merged by value: equal numbers can differ in
+    /// representation.
+    fn constant(&mut self, value: Value) -> Option<TermId> {
+        let index = index_of(self.constants.len())?;
+        self.constants.push(value);
+        self.term(Op::Constant(index))
+    }
+
+    fn literal(&mut self, index: u16) -> Option<TermId> {
+        if let Some(&term) = self.literals.get(&index) {
+            return Some(term);
+        }
+        let term = match *self.program.literals.get(usize::from(index))? {
+            Value::Undefined => self.undefined,
+            Value::Bool(value) => self.boolean(value),
+            ref value => self.constant(value.clone())?,
+        };
+        self.literals.insert(index, term);
+        Some(term)
+    }
+
+    fn constant_value(&self, term: TermId) -> Option<&Value> {
+        match *at(&self.terms, term)? {
+            Op::Constant(index) => at(&self.constants, index),
+            _ => None,
+        }
+    }
+
+    fn term(&mut self, op: Op) -> Option<TermId> {
+        if let Some(&term) = self.ids.get(&op) {
+            return Some(term);
+        }
+        let info = |term: TermId| at(&self.infos, term).copied();
+        let (depth, input_path) = match op {
+            Op::Input => (0, true),
+            Op::Constant(_) | Op::Data | Op::Argument(_) => (0, false),
+            Op::Index { container, key } => {
+                let (container, key_info) = (info(container)?, info(key)?);
+                (
+                    container.depth.max(key_info.depth),
+                    container.input_path && self.constant_value(key).is_some(),
+                )
+            }
+            Op::Compare { left, right, .. } => (info(left)?.depth.max(info(right)?.depth), false),
+            Op::Contains { collection, value } => {
+                (info(collection)?.depth.max(info(value)?.depth), false)
+            }
+            Op::Not(operand) => (info(operand)?.depth, false),
+            Op::Call(node) => {
+                let node = at(&self.nodes, node)?;
+                let mut depth = 0;
+                let steps = node
+                    .definitions
+                    .iter()
+                    .flat_map(|definition| &definition.bodies)
+                    .flat_map(|body| {
+                        body.steps
+                            .iter()
+                            .map(|step| match *step {
+                                Step::Guard(term, _) | Step::Check(term) => term,
+                            })
+                            .chain([body.value])
+                    });
+                for term in steps.chain(node.arguments.iter().copied()) {
+                    depth = info(term)?.depth.max(depth);
+                }
+                (depth, false)
+            }
+        };
+        let depth = depth.checked_add(1)?;
+        if depth > MAX_TERM_DEPTH {
+            return None;
+        }
+        let id = index_of(self.terms.len())?;
+        self.terms.push(op);
+        self.infos.push(TermInfo { depth, input_path });
+        self.ids.insert(op, id);
+        Some(id)
+    }
+
+    fn index(&mut self, container: TermId, key: TermId) -> Option<TermId> {
+        if container == self.undefined {
+            return Some(self.undefined);
+        }
+        if let (Some(container), Some(key)) =
+            (self.constant_value(container), self.constant_value(key))
+        {
+            let value = container[key].clone();
+            return self.constant(value);
+        }
+        self.term(Op::Index { container, key })
+    }
+
+    fn compare(&mut self, comparison: Comparison, left: TermId, right: TermId) -> Option<TermId> {
+        if left == self.undefined || right == self.undefined {
+            return Some(self.undefined);
+        }
+        if comparison.is_ordering() {
+            return self.term(Op::Compare {
+                comparison,
+                left,
+                right,
+            });
+        }
+        if let (Some(a), Some(b)) = (self.constant_value(left), self.constant_value(right)) {
+            return Some(self.boolean((a == b) == (comparison == Comparison::Eq)));
+        }
+        // Equality is symmetric: use one term for both operand orders.
+        self.term(Op::Compare {
+            comparison,
+            left: left.min(right),
+            right: left.max(right),
+        })
+    }
+
+    fn contains(&mut self, collection: TermId, value: TermId) -> Option<TermId> {
+        if collection == self.undefined || value == self.undefined {
+            return Some(self.undefined);
+        }
+        if let (Some(c), Some(v)) = (self.constant_value(collection), self.constant_value(value)) {
+            return Some(self.boolean(contains(c, v)));
+        }
+        self.term(Op::Contains { collection, value })
+    }
+
+    fn not(&mut self, operand: TermId) -> Option<TermId> {
+        if let Some(value) = self.constant_value(operand) {
+            return Some(self.boolean(guard_passes(value, GuardMode::Not)));
+        }
+        self.term(Op::Not(operand))
+    }
+
+    /// Inlines a call, or returns the term of an equal earlier one.
+    /// `arguments` is `None` for rules.
+    fn call(&mut self, rule: u16, arguments: Option<Vec<TermId>>) -> Option<TermId> {
+        if arguments
+            .as_ref()
+            .is_some_and(|arguments| arguments.contains(&self.undefined))
+        {
+            return Some(self.undefined);
+        }
+        let key = (rule, arguments);
+        if let Some(&term) = self.calls.get(&key) {
+            return Some(term);
+        }
+        let term = self.inline(rule, key.1.as_deref())?;
+        self.calls.insert(key, term);
+        Some(term)
+    }
+
+    fn inline(&mut self, rule: u16, arguments: Option<&[TermId]>) -> Option<TermId> {
+        let program = self.program;
+        let info = program.rule_infos.get(usize::from(rule))?;
+        if !is_plain_rule(info) || info.function_info.is_some() != arguments.is_some() {
+            return None;
+        }
+        let default = match info.default_literal_index {
+            Some(index) => Some(self.literal(index)?),
+            None => None,
+        };
+
+        let mut definitions = Vec::with_capacity(info.definitions.len());
+        for (ordinal, entries) in info.definitions.iter().enumerate() {
+            let parameters = info.destructuring_blocks.get(ordinal).copied().flatten();
+            let mut bodies = Vec::with_capacity(entries.len());
+            for &entry in entries {
+                bodies.extend(self.body(info, arguments, parameters, entry)?);
+            }
+            if !bodies.is_empty() {
+                definitions.push(Definition { bodies });
+            }
+        }
+        if info.definitions.is_empty() && arguments.is_some() {
+            return None;
+        }
+
+        let arguments: Vec<TermId> = arguments
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .filter(|&argument| self.constant_value(argument).is_none())
+            .collect();
+        if arguments.is_empty() {
+            let constant = match *definitions.as_slice() {
+                [] => Some(default.unwrap_or(self.undefined)),
+                [ref definition] => match *definition.bodies.as_slice() {
+                    [ref body] if body.steps.is_empty() => {
+                        self.constant_value(body.value).map(|_| body.value)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if constant.is_some() {
+                return constant;
+            }
+        }
+
+        let mut node = Node {
+            rule: info.function_info.is_none().then_some(rule),
+            arguments,
+            definitions,
+            index: None,
+            default,
+            early_exit: info.early_exit_on_first_success,
+        };
+        let constraints: Vec<Constraints> = node
+            .definitions
+            .iter()
+            .map(|definition| self.definition_constraints(definition))
+            .collect();
+        let summary = self.summarize(&node, &constraints);
+        self.index_definitions(&mut node, &constraints)?;
+
+        let id = index_of(self.nodes.len())?;
+        self.nodes.push(node);
+        self.summaries.push(summary);
+        self.term(Op::Call(id))
+    }
+
+    /// Decodes one body, preceded by the parameter patterns of its definition.
+    /// Returns `Some(None)` if the body never succeeds.
+    fn body(
+        &mut self,
+        info: &RuleInfo,
+        arguments: Option<&[TermId]>,
+        parameters: Option<u32>,
+        entry: u32,
+    ) -> Option<Option<Body>> {
+        let mut registers: Vec<Option<TermId>> =
+            vec![Some(self.undefined); usize::from(info.num_registers)];
+        // Registers that keep their value from one body to the next: the
+        // result, unreadable until `RuleInit` resets it, and the arguments,
+        // which must not be written.
+        let retained = match arguments {
+            Some(arguments) => {
+                *registers.first_mut()? = None;
+                for (position, &argument) in arguments.iter().enumerate() {
+                    *registers.get_mut(position.checked_add(1)?)? = Some(argument);
+                }
+                arguments.len()
+            }
+            None => 0,
+        };
+        let mut decoder = Decoder {
+            registers,
+            retained,
+            result: info.result_reg,
+            initialized: false,
+            written: false,
+            steps: Vec::new(),
+        };
+        let end = match parameters {
+            Some(block) => self.block(&mut decoder, block, true)?,
+            None => BlockEnd::Passed,
+        };
+        let end = match end {
+            BlockEnd::Passed => self.block(&mut decoder, entry, false)?,
+            BlockEnd::Dead => BlockEnd::Dead,
+        };
+        let value = decoder.read(info.result_reg);
+        let body = match end {
+            BlockEnd::Passed if value? != self.undefined => Some(Body {
+                steps: decoder.steps,
+                value: value?,
+            }),
+            _ => None,
+        };
+        Some(body)
+    }
+
+    fn block(
+        &mut self,
+        decoder: &mut Decoder,
+        entry: u32,
+        is_parameter_block: bool,
+    ) -> Option<BlockEnd> {
+        let program = self.program;
+        let code = program.instructions.get(usize::try_from(entry).ok()?..)?;
+        for (offset, instruction) in code.iter().enumerate() {
+            *self.decoded = self.decoded.checked_add(1)?;
+            if *self.decoded > MAX_DECODED_INSTRUCTIONS {
+                return None;
+            }
+            if (offset == 0 && !is_parameter_block)
+                != matches!(*instruction, Instruction::RuleInit { .. })
+            {
+                return None;
+            }
+            match *instruction {
+                Instruction::RuleInit { result_reg, .. } => {
+                    if result_reg != decoder.result {
+                        return None;
+                    }
+                    decoder.initialized = true;
+                    decoder.write(result_reg, self.undefined)?;
+                    decoder.written = false;
+                }
+                Instruction::DestructuringSuccess {} => {
+                    return is_parameter_block.then_some(BlockEnd::Passed);
+                }
+                Instruction::RuleReturn {} => {
+                    return (!is_parameter_block).then_some(BlockEnd::Passed);
+                }
+                Instruction::Load { dest, literal_idx } => {
+                    let term = self.literal(literal_idx)?;
+                    decoder.write(dest, term)?;
+                }
+                Instruction::LoadTrue { dest } => decoder.write(dest, self.boolean(true))?,
+                Instruction::LoadFalse { dest } => decoder.write(dest, self.boolean(false))?,
+                Instruction::LoadBool { dest, value } => {
+                    decoder.write(dest, self.boolean(value))?;
+                }
+                Instruction::LoadNull { dest } => {
+                    let term = self.constant(Value::Null)?;
+                    decoder.write(dest, term)?;
+                }
+                Instruction::LoadData { dest } => {
+                    let term = self.term(Op::Data)?;
+                    decoder.write(dest, term)?;
+                }
+                Instruction::LoadInput { dest } => {
+                    let term = self.term(Op::Input)?;
+                    decoder.write(dest, term)?;
+                }
+                Instruction::Move { dest, src } => {
+                    let term = decoder.read(src)?;
+                    decoder.write(dest, term)?;
+                }
+                Instruction::Index {
+                    dest,
+                    container,
+                    key,
+                } => {
+                    let term = self.index(decoder.read(container)?, decoder.read(key)?)?;
+                    decoder.write(dest, term)?;
+                }
+                Instruction::IndexLiteral {
+                    dest,
+                    container,
+                    literal_idx,
+                } => {
+                    let key = self.literal(literal_idx)?;
+                    let term = self.index(decoder.read(container)?, key)?;
+                    decoder.write(dest, term)?;
+                }
+                Instruction::ChainedIndex { params_index } => {
+                    let params = program
+                        .instruction_data
+                        .get_chained_index_params(params_index)?;
+                    let mut term = decoder.read(params.root)?;
+                    for component in &params.path_components {
+                        let key = match *component {
+                            LiteralOrRegister::Literal(index) => self.literal(index)?,
+                            LiteralOrRegister::Register(register) => decoder.read(register)?,
+                        };
+                        term = self.index(term, key)?;
+                    }
+                    decoder.write(params.dest, term)?;
+                }
+                Instruction::SetCreate { params_index } => {
+                    let params = program
+                        .instruction_data
+                        .get_set_create_params(params_index)?;
+                    let mut elements = BTreeSet::new();
+                    for &register in params.element_registers() {
+                        elements.insert(self.constant_value(decoder.read(register)?)?.clone());
+                    }
+                    let term = if elements.contains(&Value::Undefined) {
+                        self.undefined
+                    } else {
+                        self.constant(Value::from(elements))?
+                    };
+                    decoder.write(params.dest, term)?;
+                }
+                Instruction::Eq { dest, left, right } => {
+                    self.comparison(decoder, Comparison::Eq, dest, left, right)?;
+                }
+                Instruction::Ne { dest, left, right } => {
+                    self.comparison(decoder, Comparison::Ne, dest, left, right)?;
+                }
+                Instruction::Lt { dest, left, right } => {
+                    self.comparison(decoder, Comparison::Lt, dest, left, right)?;
+                }
+                Instruction::Le { dest, left, right } => {
+                    self.comparison(decoder, Comparison::Le, dest, left, right)?;
+                }
+                Instruction::Gt { dest, left, right } => {
+                    self.comparison(decoder, Comparison::Gt, dest, left, right)?;
+                }
+                Instruction::Ge { dest, left, right } => {
+                    self.comparison(decoder, Comparison::Ge, dest, left, right)?;
+                }
+                Instruction::Contains {
+                    dest,
+                    collection,
+                    value,
+                } => {
+                    let term = self.contains(decoder.read(collection)?, decoder.read(value)?)?;
+                    decoder.write(dest, term)?;
+                }
+                Instruction::Not { dest, operand } => {
+                    let term = self.not(decoder.read(operand)?)?;
+                    decoder.write(dest, term)?;
+                }
+                Instruction::AssertEq { left, right } => {
+                    let term =
+                        self.compare(Comparison::Eq, decoder.read(left)?, decoder.read(right)?)?;
+                    if !self.guard(decoder, term, GuardMode::Condition)? {
+                        return Some(BlockEnd::Dead);
+                    }
+                }
+                Instruction::Guard { register, mode } => {
+                    let term = decoder.read(register)?;
+                    if !self.guard(decoder, term, mode)? {
+                        return Some(BlockEnd::Dead);
+                    }
+                }
+                Instruction::CallRule { dest, rule_index } => {
+                    let term = self.call(rule_index, None)?;
+                    decoder.write(dest, term)?;
+                }
+                Instruction::FunctionCall { params_index } => {
+                    let params = program
+                        .instruction_data
+                        .get_function_call_params(params_index)?;
+                    let arguments = params
+                        .arg_registers()
+                        .iter()
+                        .map(|&register| decoder.read(register))
+                        .collect::<Option<Vec<_>>>()?;
+                    let term = self.call(params.func_rule_index, Some(arguments))?;
+                    decoder.write(params.dest, term)?;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn comparison(
+        &mut self,
+        decoder: &mut Decoder,
+        comparison: Comparison,
+        dest: u8,
+        left: u8,
+        right: u8,
+    ) -> Option<()> {
+        let term = self.compare(comparison, decoder.read(left)?, decoder.read(right)?)?;
+        if comparison.is_ordering() && term != self.undefined {
+            decoder.step(Step::Check(term))?;
+        }
+        decoder.write(dest, term)
+    }
+
+    /// Adds a guard. Returns whether it can pass.
+    fn guard(&self, decoder: &mut Decoder, term: TermId, mode: GuardMode) -> Option<bool> {
+        // A failure would leave the written result behind.
+        if decoder.written {
+            return None;
+        }
+        if let Some(value) = self.constant_value(term) {
+            return Some(guard_passes(value, mode));
+        }
+        // The guard itself raises the error of the comparison it tests.
+        if matches!(decoder.steps.last(), Some(&Step::Check(checked)) if checked == term) {
+            decoder.steps.pop();
+        }
+        decoder.step(Step::Guard(term, mode))?;
+        Some(true)
+    }
+
+    /// What `term` being truthy requires.
+    fn constraints(&self, term: TermId) -> Constraints {
+        let is_input_path =
+            |path: TermId| at(&self.infos, path).is_some_and(|info| info.input_path);
+        let single = |key: TermId, keys: BTreeSet<Rc<str>>| {
+            Constraints::from([(key, Constraint { keys, exact: true })])
+        };
+        match at(&self.terms, term).copied() {
+            Some(Op::Compare {
+                comparison: Comparison::Eq,
+                left,
+                right,
+            }) => {
+                for (key, other) in [(left, right), (right, left)] {
+                    if let Some(text) = self.constant_value(other).and_then(as_text) {
+                        if is_input_path(key) {
+                            return single(key, BTreeSet::from([text.clone()]));
+                        }
+                    }
+                }
+                Constraints::new()
+            }
+            Some(Op::Contains { collection, value }) if is_input_path(value) => {
+                let keys: Option<BTreeSet<Rc<str>>> =
+                    match *self.constant_value(collection).unwrap_or(&Value::Undefined) {
+                        Value::Set(ref items) if items.len() <= MAX_KEYS_PER_DEFINITION => items
+                            .iter_sorted()
+                            .map(|item| as_text(item).cloned())
+                            .collect(),
+                        Value::Array(ref items) if items.len() <= MAX_KEYS_PER_DEFINITION => {
+                            items.iter().map(|item| as_text(item).cloned()).collect()
+                        }
+                        _ => None,
+                    };
+                keys.map_or_else(Constraints::new, |keys| single(value, keys))
+            }
+            Some(Op::Call(node)) => at(&self.summaries, node).cloned().unwrap_or_default(),
+            _ => Constraints::new(),
+        }
+    }
+
+    fn definition_constraints(&self, definition: &Definition) -> Constraints {
+        let mut result: Option<Constraints> = None;
+        for body in &definition.bodies {
+            let mut required = Constraints::new();
+            let mut exact = true;
+            for step in &body.steps {
+                let Step::Guard(term, GuardMode::Condition) = *step else {
+                    exact = false;
+                    continue;
+                };
+                let constraints = self.constraints(term);
+                exact = exact && constraints.len() == 1;
+                for (key, constraint) in constraints {
+                    required
+                        .entry(key)
+                        .and_modify(|known| {
+                            known.keys.retain(|text| constraint.keys.contains(text));
+                            known.exact = known.exact && constraint.exact;
+                        })
+                        .or_insert(constraint);
+                }
+            }
+            exact = exact && required.len() == 1;
+            for constraint in required.values_mut() {
+                constraint.exact = constraint.exact && exact;
+            }
+            result = Some(match result {
+                Some(known) => either(known, &required),
+                None => required,
+            });
+        }
+        result.unwrap_or_default()
+    }
+
+    /// What the node being truthy requires.
+    fn summarize(&self, node: &Node, definitions: &[Constraints]) -> Constraints {
+        let falsy_default = node.default.is_none_or(|default| {
+            self.constant_value(default)
+                .is_some_and(|value| guard_passes(value, GuardMode::Not))
+        });
+        let mut remaining = definitions.iter();
+        let Some(first) = remaining.next().filter(|_| falsy_default) else {
+            return Constraints::new();
+        };
+        let mut summary = first.clone();
+        for constraints in remaining {
+            if summary.is_empty() {
+                return summary;
+            }
+            summary = either(summary, constraints);
+        }
+
+        // Every success must give the same truthy value.
+        let mut values = node
+            .definitions
+            .iter()
+            .flat_map(|definition| &definition.bodies)
+            .map(|body| self.constant_value(body.value));
+        let result = values.next().flatten();
+        let truthy = result.is_some_and(|value| guard_passes(value, GuardMode::Condition));
+        let exact = node.arguments.is_empty() && truthy && values.all(|value| value == result);
+        for constraint in summary.values_mut() {
+            constraint.exact = constraint.exact && exact;
+        }
+        summary
+    }
+
+    /// Indexes the definitions on the path that selects the most of them.
+    fn index_definitions(&mut self, node: &mut Node, definitions: &[Constraints]) -> Option<()> {
+        let mut counts: BTreeMap<TermId, usize> = BTreeMap::new();
+        for key in definitions.iter().flat_map(BTreeMap::keys) {
+            let count = counts.entry(*key).or_default();
+            *count = count.checked_add(1)?;
+        }
+        let best = counts
+            .into_iter()
+            .max_by_key(|&(key, count)| (count, core::cmp::Reverse(key)));
+        let Some((key, _)) = best.filter(|&(_, count)| count >= MIN_INDEXED_DEFINITIONS) else {
+            return Some(());
+        };
+
+        let next_table = index_of(self.symbols.len())?;
+        let &mut (table, ref mut symbols) = self
+            .symbols
+            .entry(key)
+            .or_insert_with(|| (next_table, BTreeMap::new()));
+        let mut buckets: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        let mut always = Vec::new();
+        for (position, constraints) in definitions.iter().enumerate() {
+            let ordinal = index_of(position)?;
+            let Some(constraint) = constraints.get(&key) else {
+                always.push(ordinal);
+                continue;
+            };
+            for text in &constraint.keys {
+                let next = index_of(symbols.len())?;
+                let symbol = *symbols.entry(text.clone()).or_insert(next);
+                buckets.entry(symbol).or_default().push(ordinal);
+            }
+        }
+        node.index = Some(Index {
+            key,
+            table,
+            buckets: buckets
+                .into_iter()
+                .map(|(symbol, ordinals)| (symbol, ordinals.into_boxed_slice()))
+                .collect(),
+            always: always.into_boxed_slice(),
+        });
+
+        // The index runs a single-body definition only for strings that pass
+        // all its guards that depend on nothing else.
+        for definition in &mut node.definitions {
+            if let [ref mut body] = *definition.bodies.as_mut_slice() {
+                body.steps.retain(|step| match *step {
+                    Step::Guard(term, GuardMode::Condition) => {
+                        let required = self.constraints(term);
+                        required.len() != 1
+                            || !required
+                                .get(&key)
+                                .is_some_and(|constraint| constraint.exact)
+                    }
+                    _ => true,
+                });
+            }
+        }
+        Some(())
+    }
+
+    /// Assigns slots to the terms reachable from `root` that need one.
+    fn finish(
+        self,
+        root: TermId,
+        call_chain: usize,
+        argument_count: Option<usize>,
+    ) -> Option<Plan> {
+        let mut uses = vec![0_u32; self.terms.len()];
+        let mut pending = vec![root];
+        while let Some(term) = pending.pop() {
+            let count = uses.get_mut(usize::try_from(term).ok()?)?;
+            *count = count.saturating_add(1);
+            if *count > 1 {
+                continue;
+            }
+            match *at(&self.terms, term)? {
+                Op::Constant(_) | Op::Input | Op::Data | Op::Argument(_) => {}
+                Op::Index {
+                    container: a,
+                    key: b,
+                }
+                | Op::Compare {
+                    left: a, right: b, ..
+                }
+                | Op::Contains {
+                    collection: a,
+                    value: b,
+                } => pending.extend([a, b]),
+                Op::Not(operand) => pending.push(operand),
+                Op::Call(node) => {
+                    let node = at(&self.nodes, node)?;
+                    pending.extend(&node.arguments);
+                    pending.extend(node.index.as_ref().map(|index| index.key));
+                    for body in node.definitions.iter().flat_map(|d| &d.bodies) {
+                        pending.push(body.value);
+                        pending.extend(body.steps.iter().map(|step| match *step {
+                            Step::Guard(tested, _) | Step::Check(tested) => tested,
+                        }));
+                    }
+                }
+            }
+        }
+
+        let mut next_slot = 0_u32;
+        let mut cached_rules = Vec::new();
+        let mut terms = Vec::with_capacity(self.terms.len());
+        for (position, (&op, &count)) in self.terms.iter().zip(&uses).enumerate() {
+            let rule = match op {
+                Op::Call(node) => at(&self.nodes, node)?.rule,
+                _ => None,
+            };
+            let is_leaf = matches!(op, Op::Constant(_) | Op::Input | Op::Data | Op::Argument(_));
+            let is_root = index_of(position) == Some(root);
+            let mut slot = NO_SLOT;
+            if !is_root && ((count > 1 && !is_leaf) || (count > 0 && rule.is_some())) {
+                slot = next_slot;
+                next_slot = next_slot.checked_add(1)?;
+                if let Some(rule) = rule {
+                    cached_rules.push((slot, rule));
+                }
+            }
+            terms.push(Term { op, slot });
+        }
+
+        let mut tables = vec![SymbolTable::new(); self.symbols.len()];
+        for (index, symbols) in self.symbols.into_values() {
+            let mut table: SymbolTable = symbols.into_iter().collect();
+            table.sort_unstable_by(|a, b| table_order(&a.0, &b.0));
+            *tables.get_mut(usize::try_from(index).ok()?)? = table;
+        }
+        Some(Plan {
+            terms,
+            constants: self.constants,
+            nodes: self.nodes,
+            tables,
+            root,
+            slots: usize::try_from(next_slot).ok()?,
+            cached_rules,
+            call_chain,
+            argument_count,
+        })
+    }
+}
+
+/// What holds if `a` or `b` holds.
+fn either(mut a: Constraints, b: &Constraints) -> Constraints {
+    a.retain(|key, constraint| {
+        let Some(other) = b.get(key) else {
+            return false;
+        };
+        constraint.keys.extend(other.keys.iter().cloned());
+        constraint.exact = constraint.exact && other.exact;
+        constraint.keys.len() <= MAX_KEYS_PER_DEFINITION
+    });
+    a
+}
+
+enum BlockEnd {
+    Passed,
+    /// A guard never passes.
+    Dead,
+}
+
+struct Decoder {
+    /// Terms held by the registers; `None` is not readable.
+    registers: Vec<Option<TermId>>,
+    /// Number of arguments, in registers from 1.
+    retained: usize,
+    result: u8,
+    initialized: bool,
+    /// Whether the result has been written since `RuleInit`.
+    written: bool,
+    steps: Vec<Step>,
+}
+
+impl Decoder {
+    fn read(&self, register: u8) -> Option<TermId> {
+        self.registers.get(usize::from(register)).copied().flatten()
+    }
+
+    fn write(&mut self, register: u8, term: TermId) -> Option<()> {
+        let index = usize::from(register);
+        if (1..=self.retained).contains(&index) {
+            return None;
+        }
+        if register == self.result {
+            self.written = true;
+        }
+        if !self.initialized && (register == self.result || index == 0) {
+            return None;
+        }
+        *self.registers.get_mut(index)? = Some(term);
+        Some(())
+    }
+
+    fn step(&mut self, step: Step) -> Option<()> {
+        // A failure would leave the written result behind.
+        if self.written {
+            return None;
+        }
+        self.steps.push(step);
+        Some(())
+    }
+}
+
+/// The rule or function called by an instruction, and the number of arguments.
+fn callee_of(program: &Program, instruction: &Instruction) -> Option<(u16, Option<usize>)> {
+    match *instruction {
+        Instruction::CallRule { rule_index, .. } => Some((rule_index, None)),
+        Instruction::FunctionCall { params_index } => program
+            .instruction_data
+            .get_function_call_params(params_index)
+            .map(|params| (params.func_rule_index, Some(params.arg_count()))),
+        _ => None,
+    }
+}
+
+/// Returns the length of the longest chain of calls, or `None` if it is not
+/// bounded by [`MAX_CALL_CHAIN`].
+fn longest_call_chain(program: &Program) -> Option<usize> {
+    fn chain_from(
+        callees: &[BTreeSet<u16>],
+        known: &mut BTreeMap<u16, usize>,
+        rule: u16,
+        active: usize,
+    ) -> Option<usize> {
+        if let Some(&length) = known.get(&rule) {
+            return Some(length);
+        }
+        // Also ends the recursion for recursive rules.
+        if active >= MAX_CALL_CHAIN {
+            return None;
+        }
+        let mut length = 0;
+        for &callee in callees.get(usize::from(rule))? {
+            length = length.max(chain_from(callees, known, callee, active.checked_add(1)?)?);
+        }
+        length = length.checked_add(1)?;
+        known.insert(rule, length);
+        Some(length)
+    }
+
+    // Code belongs to the rule with the closest entry before it.
+    let mut entries: BTreeMap<usize, usize> = BTreeMap::new();
+    for (rule, info) in program.rule_infos.iter().enumerate() {
+        let blocks = info.destructuring_blocks.iter().flatten();
+        for &entry in info.definitions.iter().flatten().chain(blocks) {
+            entries.insert(usize::try_from(entry).ok()?, rule);
+        }
+    }
+    let mut callees = vec![BTreeSet::new(); program.rule_infos.len()];
+    for (pc, instruction) in program.instructions.iter().enumerate() {
+        // Calls rules found at run time.
+        if matches!(*instruction, Instruction::VirtualDataDocumentLookup { .. }) {
+            return None;
+        }
+        if let (Some((callee, _)), Some((_, &rule))) = (
+            callee_of(program, instruction),
+            entries.range(..=pc).next_back(),
+        ) {
+            callees.get_mut(rule)?.insert(callee);
+        }
+    }
+
+    let mut known = BTreeMap::new();
+    let mut longest = 0;
+    for rule in 0..program.rule_infos.len() {
+        let length = chain_from(&callees, &mut known, u16::try_from(rule).ok()?, 0)?;
+        longest = longest.max(length);
+    }
+    (longest <= MAX_CALL_CHAIN).then_some(longest)
+}
+
+/// Finds the rules that consist of supported instructions, transitively.
+struct Support<'p> {
+    program: &'p Program,
+    known: BTreeMap<u16, bool>,
+    /// Instructions belonging to supported rules.
+    covered: Vec<bool>,
+}
+
+impl Support<'_> {
+    fn rule(&mut self, rule: u16) -> bool {
+        if let Some(&known) = self.known.get(&rule) {
+            return known;
+        }
+        let supported = self.scan(rule).is_some();
+        self.known.insert(rule, supported);
+        supported
+    }
+
+    fn scan(&mut self, rule: u16) -> Option<()> {
+        let program = self.program;
+        let info = program.rule_infos.get(usize::from(rule))?;
+        if !is_plain_rule(info) {
+            return None;
+        }
+        let mut own = Vec::new();
+        let blocks = info.destructuring_blocks.iter().flatten();
+        for &entry in info.definitions.iter().flatten().chain(blocks) {
+            let mut pc = usize::try_from(entry).ok()?;
+            loop {
+                let instruction = program.instructions.get(pc)?;
+                own.push(pc);
+                match *instruction {
+                    Instruction::RuleReturn {} | Instruction::DestructuringSuccess {} => break,
+                    Instruction::CallRule { .. } | Instruction::FunctionCall { .. } => {
+                        if !self.rule(callee_of(program, instruction)?.0) {
+                            return None;
+                        }
+                    }
+                    Instruction::RuleInit { .. }
+                    | Instruction::Load { .. }
+                    | Instruction::LoadTrue { .. }
+                    | Instruction::LoadFalse { .. }
+                    | Instruction::LoadBool { .. }
+                    | Instruction::LoadNull { .. }
+                    | Instruction::LoadData { .. }
+                    | Instruction::LoadInput { .. }
+                    | Instruction::Move { .. }
+                    | Instruction::Index { .. }
+                    | Instruction::IndexLiteral { .. }
+                    | Instruction::ChainedIndex { .. }
+                    | Instruction::SetCreate { .. }
+                    | Instruction::Eq { .. }
+                    | Instruction::Ne { .. }
+                    | Instruction::Lt { .. }
+                    | Instruction::Le { .. }
+                    | Instruction::Gt { .. }
+                    | Instruction::Ge { .. }
+                    | Instruction::Contains { .. }
+                    | Instruction::Not { .. }
+                    | Instruction::AssertEq { .. }
+                    | Instruction::Guard { .. } => {}
+                    _ => return None,
+                }
+                pc = pc.checked_add(1)?;
+            }
+        }
+        for pc in own {
+            *self.covered.get_mut(pc)? = true;
+        }
+        Some(())
+    }
+}
+
+fn plan_rule(
+    program: &Program,
+    rule: u16,
+    argument_count: Option<usize>,
+    call_chain: usize,
+    decoded: &mut usize,
+) -> Option<Plan> {
+    let mut builder = Builder::new(program, decoded)?;
+    let arguments = match argument_count {
+        Some(count) if count > MAX_ARGUMENTS => return None,
+        Some(count) => Some(
+            (0..u8::try_from(count).ok()?)
+                .map(|index| builder.term(Op::Argument(index)))
+                .collect::<Option<Vec<_>>>()?,
+        ),
+        None => None,
+    };
+    let root = builder.call(rule, arguments)?;
+    builder.finish(root, call_chain, argument_count)
+}
+
+/// Builds plans for the supported rules and functions that are called from
+/// entry points or from unsupported rules.
+pub fn build_plans(program: &Program) -> Vec<Option<Rc<Plan>>> {
+    let mut plans = vec![None; program.rule_infos.len()];
+    let Some(call_chain) = longest_call_chain(program) else {
+        return plans;
+    };
+    let mut support = Support {
+        program,
+        known: BTreeMap::new(),
+        covered: vec![false; program.instructions.len()],
+    };
+    for rule in 0..program.rule_infos.len() {
+        if let Ok(rule) = u16::try_from(rule) {
+            support.rule(rule);
+        }
+    }
+
+    let mut attempted = BTreeSet::new();
+    let mut decoded = 0;
+    for (instruction, &covered) in program.instructions.iter().zip(&support.covered) {
+        if covered {
+            continue;
+        }
+        let Some((rule, argument_count)) = callee_of(program, instruction) else {
+            continue;
+        };
+        if support.known.get(&rule) != Some(&true) || !attempted.insert(rule) {
+            continue;
+        }
+        if let Some(entry) = plans.get_mut(usize::from(rule)) {
+            *entry =
+                plan_rule(program, rule, argument_count, call_chain, &mut decoded).map(Rc::new);
+        }
+    }
+    plans
+}
+
+// Builds with enforced allocator limits have no derived plans.
+#[cfg(all(test, not(all(feature = "allocator-memory-limits", not(miri)))))]
+mod tests;

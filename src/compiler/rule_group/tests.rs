@@ -36,6 +36,21 @@ fn new_engine(policies: &[(&str, &str)]) -> Engine {
     engine
 }
 
+/// Decision plans may use fewer instructions for ungrouped rules than grouping
+/// does, so the grouping tests measure programs without them. Programs loaded
+/// by [`round_trips`] have plans again.
+#[cfg(feature = "bench-fold-inline")]
+fn without_decision_plans(program: Arc<Program>) -> Arc<Program> {
+    let mut program = (*program).clone();
+    program.derived.decision_plans.clear();
+    Arc::new(program)
+}
+
+#[cfg(not(feature = "bench-fold-inline"))]
+const fn without_decision_plans(program: Arc<Program>) -> Arc<Program> {
+    program
+}
+
 fn compile(policy: &str, group: bool) -> Compiled {
     compile_modules(&[("t.rego", policy)], group)
 }
@@ -57,13 +72,16 @@ fn compile_modules(policies: &[(&str, &str)], group: bool) -> Compiled {
             "lowering fell back: {report:#?}"
         );
         return Compiled {
-            program: program.unwrap(),
+            program: without_decision_plans(program.unwrap()),
             report,
         };
     }
     let report = engine.rule_grouping_report().to_vec();
     let program = Compiler::compile_from_policy(&compiled, &[ENTRY]).unwrap();
-    Compiled { program, report }
+    Compiled {
+        program: without_decision_plans(program),
+        report,
+    }
 }
 
 const LOWER: bool = cfg!(feature = "bench-rule-group-lower");

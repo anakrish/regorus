@@ -17,9 +17,13 @@ use alloc::vec::Vec;
 
 /// Smaller objects are searched without a table.
 const MIN_KEYS: usize = 17;
-/// Most keys in all tables of a VM together. A key takes 16 to 32 bytes.
+/// Most keys in all tables of a VM together. A key takes 16 to 32 bytes, or up
+/// to 128 if a table needs more room to avoid long probes.
 const MAX_TOTAL_KEYS: usize = 1 << 20;
-/// Most slots inspected by one lookup. Objects for which that is not enough,
+/// Slots per key, before rounding up to a power of two. The next one is tried
+/// when lookups would inspect more than `MAX_PROBES` slots.
+const SLOTS_PER_KEY: [usize; 3] = [2, 4, 8];
+/// Most slots inspected by one lookup. Objects for which that is never enough,
 /// such as those with chosen colliding keys, get no table.
 const MAX_PROBES: usize = 12;
 const EMPTY: u32 = u32::MAX;
@@ -58,11 +62,20 @@ impl Table {
     /// `None` if the object is not stored as a slice, or keys collide too much.
     fn new(object: &Object) -> Option<Self> {
         let entries = object.entry_slice()?;
+        SLOTS_PER_KEY
+            .iter()
+            .find_map(|&slots_per_key| Self::with_slots(entries, slots_per_key))
+    }
+
+    fn with_slots(entries: &[(Value, Value)], slots_per_key: usize) -> Option<Self> {
         let empty = Slot {
             hash: 0,
             position: EMPTY,
         };
-        let length = entries.len().checked_mul(2)?.checked_next_power_of_two()?;
+        let length = entries
+            .len()
+            .checked_mul(slots_per_key)?
+            .checked_next_power_of_two()?;
         let mut slots = vec![empty; length];
         for (position, entry) in entries.iter().enumerate() {
             // Other keys are not looked up here.
@@ -164,11 +177,21 @@ mod tests {
     }
 
     #[test]
+    fn crowded_tables_get_more_room() {
+        for count in [64_usize, 131_072] {
+            let object = object((0..count).map(|index| format!("User::\"u{index}\"").into()));
+            let entries = object.entry_slice().expect("entries");
+            assert!(Table::with_slots(entries, 2).is_none(), "{count}");
+            assert!(Table::new(&object).is_some(), "{count}");
+        }
+    }
+
+    #[test]
     fn colliding_keys_and_thawed_objects_have_no_table() {
         let mut buckets = alloc::collections::BTreeMap::<u32, Vec<Value>>::new();
         let colliding = (0..).find_map(|index| {
             let key = format!("key{index}");
-            let bucket = buckets.entry(hash(&key) & 63).or_default();
+            let bucket = buckets.entry(hash(&key) & 127).or_default();
             bucket.push(key.into());
             (bucket.len() > MAX_PROBES).then(|| core::mem::take(bucket))
         });

@@ -80,6 +80,9 @@ bench-fixed-cost = ["rvm"]
 # No effect with allocator-memory-limits (the plans would count against the limit).
 bench-input-slots = ["rvm"]
 bench-fast-loop = ["rvm"]
+# Bypass general rule-call setup for a verified, isolated entry rule.
+# No effect with allocator-memory-limits.
+bench-entry-fast = ["rvm"]
 semver = ["dep:semver"]
 allocator-memory-limits = ["std", "mimalloc", "mimalloc/allocator-memory-limits"]
 std = ["rand/std", "rand/std_rng", "serde_json/std", "indexmap?/std", "msvc_spectre_libs", "dep:parking_lot", "vstd/std" ]

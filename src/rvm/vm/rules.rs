@@ -16,6 +16,8 @@ use super::execution_model::{
 };
 use super::machine::RegoVM;
 
+pub(super) const MAX_SUPPORTED_NATIVE_RULE_DEPTH: usize = 17;
+
 impl RegoVM {
     /// Returns true if the error represents a resource-limit violation that
     /// must never be silently absorbed by rule evaluation.
@@ -412,7 +414,6 @@ impl RegoVM {
         }
 
         // Explicit suspendable frames do not retain native dispatch frames.
-        const MAX_SUPPORTED_NATIVE_RULE_DEPTH: usize = 17;
         if self.max_native_rule_call_depth > MAX_SUPPORTED_NATIVE_RULE_DEPTH {
             return Err(VmError::RuleCallDepthExceeded {
                 limit: MAX_SUPPORTED_NATIVE_RULE_DEPTH,

@@ -353,6 +353,10 @@ impl RegoVM {
             self.execution_state = ExecutionState::Running;
             self.validate_program_tree()?;
             self.check_initial_memory_limit()?;
+            #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
+            if let Some(plan) = self.usable_entry_plan() {
+                return self.execute_fast_entry(plan);
+            }
             self.jump_to(0_u32)
                 .map_err(|err| self.apply_memory_budget_precedence(err))
                 .and_then(|value| {

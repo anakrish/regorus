@@ -6,6 +6,8 @@ mod comparison;
 mod comprehension;
 mod context;
 mod dispatch;
+#[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
+mod entry;
 mod errors;
 mod execution;
 mod execution_model;

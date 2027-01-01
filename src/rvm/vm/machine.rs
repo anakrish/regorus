@@ -60,6 +60,8 @@ impl MemoryBudgetLifecycle {
 pub struct RegoVM {
     /// Registers for storing values during execution
     pub(super) registers: Vec<Value>,
+    #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
+    pub(super) entry_plan: Option<super::entry::EntryPlan>,
 
     /// Program counter
     pub(super) pc: usize,
@@ -298,6 +300,8 @@ impl RegoVM {
 
         RegoVM {
             registers: Vec::new(), // Start with no registers - will be resized when program is loaded
+            #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
+            entry_plan: None,
             pc: 0,
             program: Arc::new(Program::default()),
             program_tree_error: None,
@@ -399,6 +403,10 @@ impl RegoVM {
         }
 
         self.program = program.clone();
+        #[cfg(all(feature = "bench-entry-fast", not(feature = "allocator-memory-limits")))]
+        {
+            self.entry_plan = super::entry::EntryPlan::build(&program);
+        }
         #[cfg(any(
             feature = "bench-rule-index",
             feature = "bench-input-slots",

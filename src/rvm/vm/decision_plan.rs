@@ -431,15 +431,26 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
         at(&self.plan.constants, index).ok_or_else(|| self.fall_back())
     }
 
+    /// Inlined, so that constants and known values do not pay for a call.
+    #[inline(always)]
     fn value(&mut self, id: TermId) -> Evaluated<&'a Value> {
-        let Some(&Term { op, slot }) = at(&self.plan.terms, id) else {
+        let Some(term) = at(&self.plan.terms, id) else {
             return Err(self.fall_back());
         };
+        if let Op::Constant(index) = term.op {
+            return self.constant(index);
+        }
+        if let Some(&Some(value)) = at(self.slots, term.slot) {
+            return Ok(value);
+        }
+        self.evaluate(term)
+    }
+
+    #[inline(never)]
+    fn evaluate(&mut self, term: &Term) -> Evaluated<&'a Value> {
+        let Term { op, slot } = *term;
         if slot == NO_SLOT {
             return self.compute(op);
-        }
-        if let Some(&Some(value)) = at(self.slots, slot) {
-            return Ok(value);
         }
         let value = self.compute(op)?;
         let known = usize::try_from(slot)
@@ -594,38 +605,7 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
                 comparison,
                 left,
                 right,
-            } => {
-                let left = self.value(left)?;
-                if is_undefined(left) {
-                    return Ok(&Value::Undefined);
-                }
-                let right = self.value(right)?;
-                if is_undefined(right) {
-                    return Ok(&Value::Undefined);
-                }
-                if self.strict
-                    && comparison.is_ordering()
-                    && mem::discriminant(left) != mem::discriminant(right)
-                {
-                    return Err(Stopped);
-                }
-                #[cfg(feature = "bench-prepared-input")]
-                if SHARED && !comparison.is_ordering() {
-                    if let (Some(left), Some(right)) = (as_text(left), as_text(right)) {
-                        let is_equal = Rc::ptr_eq(left, right);
-                        return Ok(boolean(is_equal == (comparison == Comparison::Eq)));
-                    }
-                }
-                let order = compare_unchecked(left, right, !comparison.is_ordering());
-                boolean(match comparison {
-                    Comparison::Eq => order.is_eq(),
-                    Comparison::Ne => order.is_ne(),
-                    Comparison::Lt => order.is_lt(),
-                    Comparison::Le => order.is_le(),
-                    Comparison::Gt => order.is_gt(),
-                    Comparison::Ge => order.is_ge(),
-                })
-            }
+            } => return self.compare(comparison, left, right),
             Op::Contains { collection, value } => {
                 let collection = self.value(collection)?;
                 if is_undefined(collection) {
@@ -656,6 +636,46 @@ impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
         })
     }
 
+    #[inline(never)]
+    fn compare(
+        &mut self,
+        comparison: Comparison,
+        left: TermId,
+        right: TermId,
+    ) -> Evaluated<&'a Value> {
+        let left = self.value(left)?;
+        if is_undefined(left) {
+            return Ok(&Value::Undefined);
+        }
+        let right = self.value(right)?;
+        if is_undefined(right) {
+            return Ok(&Value::Undefined);
+        }
+        if self.strict
+            && comparison.is_ordering()
+            && mem::discriminant(left) != mem::discriminant(right)
+        {
+            return Err(Stopped);
+        }
+        #[cfg(feature = "bench-prepared-input")]
+        if SHARED && !comparison.is_ordering() {
+            if let (Some(left), Some(right)) = (as_text(left), as_text(right)) {
+                let is_equal = Rc::ptr_eq(left, right);
+                return Ok(boolean(is_equal == (comparison == Comparison::Eq)));
+            }
+        }
+        let order = compare_unchecked(left, right, !comparison.is_ordering());
+        Ok(boolean(match comparison {
+            Comparison::Eq => order.is_eq(),
+            Comparison::Ne => order.is_ne(),
+            Comparison::Lt => order.is_lt(),
+            Comparison::Le => order.is_le(),
+            Comparison::Gt => order.is_gt(),
+            Comparison::Ge => order.is_ge(),
+        }))
+    }
+
+    #[inline(never)]
     fn call(&mut self, node: &'a Node) -> Evaluated<&'a Value> {
         if let Some(rule) = node.rule {
             if let Some(&(true, ref value)) = self.rule_cache.get(usize::from(rule)) {

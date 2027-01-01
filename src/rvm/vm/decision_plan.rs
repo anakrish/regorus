@@ -268,15 +268,16 @@ enum Stop {
     Fallback,
 }
 
-struct Session<'a, 's> {
+/// `SHARED`: equal strings are always the same allocation (see
+/// `prepared_input`). A parameter, so that other inputs do not pay for it.
+struct Session<'a, 's, const SHARED: bool> {
     plan: &'a Plan,
     input: &'a Value,
     data: &'a Value,
     data_tables: &'a [Option<Table>],
-    /// Tables by address, if equal strings are always the same allocation
-    /// (see [`super::prepared_input`]).
+    /// Tables by address. Only used if `SHARED`.
     #[cfg(feature = "bench-prepared-input")]
-    shared: Option<&'a [Option<Table>]>,
+    address_tables: &'a [Option<Table>],
     arguments: [&'a Value; MAX_ARGUMENTS],
     rule_cache: &'a [(bool, Value)],
     strict: bool,
@@ -399,7 +400,7 @@ fn at<T>(items: &[T], index: u32) -> Option<&T> {
     items.get(usize::try_from(index).ok()?)
 }
 
-impl<'a> Session<'a, '_> {
+impl<'a, const SHARED: bool> Session<'a, '_, SHARED> {
     fn value(&mut self, id: TermId) -> Result<&'a Value, Stop> {
         let plan = self.plan;
         let term = at(&plan.terms, id).ok_or(Stop::Fallback)?;
@@ -428,15 +429,9 @@ impl<'a> Session<'a, '_> {
         Ok(value)
     }
 
-    #[cfg(feature = "bench-prepared-input")]
-    const fn is_shared(&self) -> bool {
-        self.shared.is_some()
-    }
-
-    #[cfg_attr(not(feature = "bench-prepared-input"), allow(clippy::unused_self))]
-    fn lookup(&self, container: &'a Value, key: &Value) -> &'a Value {
+    fn lookup(container: &'a Value, key: &Value) -> &'a Value {
         #[cfg(feature = "bench-prepared-input")]
-        if self.is_shared() {
+        if SHARED {
             return shared::lookup(container, key);
         }
         lookup(container, key)
@@ -448,28 +443,28 @@ impl<'a> Session<'a, '_> {
         };
         let table = usize::from(table);
         #[cfg(feature = "bench-prepared-input")]
-        if let Some(&Some(ref table)) = self.shared.and_then(|tables| tables.get(table)) {
-            return table.get_shared(object, text).unwrap_or(&Value::Undefined);
+        if SHARED {
+            if let Some(&Some(ref table)) = self.address_tables.get(table) {
+                return table.get_shared(object, text).unwrap_or(&Value::Undefined);
+            }
         }
         match self.data_tables.get(table) {
             Some(&Some(ref table)) => table.get(object, text).unwrap_or(&Value::Undefined),
-            _ => self.lookup(container, key),
+            _ => Self::lookup(container, key),
         }
     }
 
-    #[cfg_attr(not(feature = "bench-prepared-input"), allow(clippy::unused_self))]
-    fn contains(&self, collection: &Value, value: &Value) -> bool {
+    fn contains(collection: &Value, value: &Value) -> bool {
         #[cfg(feature = "bench-prepared-input")]
-        if self.is_shared() {
+        if SHARED {
             return shared::contains(collection, value);
         }
         contains(collection, value)
     }
 
-    #[cfg_attr(not(feature = "bench-prepared-input"), allow(clippy::unused_self))]
-    fn any_key(&self, container: &Value, keys: &Value) -> bool {
+    fn any_key(container: &Value, keys: &Value) -> bool {
         #[cfg(feature = "bench-prepared-input")]
-        if self.is_shared() {
+        if SHARED {
             return shared::any_key(container, keys);
         }
         any_key(container, keys)
@@ -477,7 +472,7 @@ impl<'a> Session<'a, '_> {
 
     fn symbol_of(&self, text: &Rc<str>, table: u32) -> Result<Option<u32>, Stop> {
         #[cfg(feature = "bench-prepared-input")]
-        if self.is_shared() {
+        if SHARED {
             if let Some(table) = at(&self.plan.address_tables, table) {
                 let address = address_of(text);
                 let found = match table.len() {
@@ -506,7 +501,7 @@ impl<'a> Session<'a, '_> {
                     return Ok(&Value::Undefined);
                 }
                 let key = self.value(key)?;
-                self.lookup(container, key)
+                Self::lookup(container, key)
             }
             Op::DataIndex {
                 container,
@@ -540,7 +535,7 @@ impl<'a> Session<'a, '_> {
                     return Err(Stop::Error);
                 }
                 #[cfg(feature = "bench-prepared-input")]
-                if self.is_shared() && !comparison.is_ordering() {
+                if SHARED && !comparison.is_ordering() {
                     if let (Some(left), Some(right)) = (as_text(left), as_text(right)) {
                         let is_equal = Rc::ptr_eq(left, right);
                         return Ok(boolean(is_equal == (comparison == Comparison::Eq)));
@@ -565,7 +560,7 @@ impl<'a> Session<'a, '_> {
                 if is_undefined(value) {
                     return Ok(&Value::Undefined);
                 }
-                boolean(self.contains(collection, value))
+                boolean(Self::contains(collection, value))
             }
             Op::Not(operand) => boolean(guard_passes(self.value(operand)?, GuardMode::Not)),
             Op::Either { first, second } => boolean(
@@ -575,7 +570,7 @@ impl<'a> Session<'a, '_> {
             Op::AnyKey { container, keys } => {
                 let container = self.value(container)?;
                 let keys = self.value(keys)?;
-                boolean(self.any_key(container, keys))
+                boolean(Self::any_key(container, keys))
             }
             Op::Call(node) => {
                 let node = at(&self.plan.nodes, node).ok_or(Stop::Fallback)?;
@@ -788,6 +783,34 @@ impl RegoVM {
         rule_index: usize,
         call: Option<&FunctionCallParams>,
     ) -> Option<Value> {
+        self.program
+            .derived
+            .decision_plans
+            .get(rule_index)?
+            .as_ref()?;
+        let mut commits = mem::take(&mut self.decision_plan_results);
+        commits.clear();
+        let outcome = self.evaluate_decision_plan(rule_index, call, &mut commits);
+        if let Some((_, charged)) = outcome {
+            self.executed_instructions = self.executed_instructions.saturating_add(charged);
+            for (rule, value) in commits.drain(..) {
+                if let Some(entry) = self.rule_cache.get_mut(usize::from(rule)) {
+                    *entry = (true, value);
+                }
+            }
+        }
+        self.decision_plan_results = commits;
+        outcome.map(|(value, _)| value)
+    }
+
+    /// Returns the result and the number of instructions to charge, and
+    /// collects the results of the rules evaluated on the way.
+    fn evaluate_decision_plan(
+        &self,
+        rule_index: usize,
+        call: Option<&FunctionCallParams>,
+        commits: &mut Vec<(u16, Value)>,
+    ) -> Option<(Value, usize)> {
         let plan = self
             .program
             .derived
@@ -803,72 +826,64 @@ impl RegoVM {
         {
             return None;
         }
-        let plan = plan.clone();
-
-        let mut arguments = [&Value::Undefined; MAX_ARGUMENTS];
-        if let Some(call) = call {
-            for (slot, &register) in arguments.iter_mut().zip(call.arg_registers()) {
-                *slot = self.registers.get(usize::from(register))?;
-            }
+        // Arguments and cached results can hold strings made at run time.
+        #[cfg(feature = "bench-prepared-input")]
+        if self.input_is_prepared && call.is_none() && self.rule_cache.is_empty() {
+            return self.allocate_slots::<true>(plan, call, commits);
         }
-        let mut commits = mem::take(&mut self.decision_plan_results);
-        commits.clear();
-        let session = Session {
-            plan: &plan,
+        self.allocate_slots::<false>(plan, call, commits)
+    }
+
+    #[inline]
+    fn allocate_slots<const SHARED: bool>(
+        &self,
+        plan: &Plan,
+        call: Option<&FunctionCallParams>,
+        commits: &mut Vec<(u16, Value)>,
+    ) -> Option<(Value, usize)> {
+        match plan.slots {
+            0..=32 => self.run_session::<SHARED>(plan, call, &mut [None; 32], commits),
+            33..=128 => self.run_session::<SHARED>(plan, call, &mut [None; 128], commits),
+            count => self.run_session::<SHARED>(plan, call, &mut vec![None; count], commits),
+        }
+    }
+
+    fn run_session<'a, const SHARED: bool>(
+        &'a self,
+        plan: &'a Plan,
+        call: Option<&FunctionCallParams>,
+        slots: &mut [Option<&'a Value>],
+        commits: &mut Vec<(u16, Value)>,
+    ) -> Option<(Value, usize)> {
+        let mut session = Session::<SHARED> {
+            plan,
             input: &self.input,
             data: &self.data,
             data_tables: &self.data_tables,
-            // Arguments and cached results can hold strings made at run time.
             #[cfg(feature = "bench-prepared-input")]
-            shared: (self.input_is_prepared && call.is_none() && self.rule_cache.is_empty())
-                .then_some(self.address_tables.as_slice()),
-            arguments,
+            address_tables: &self.address_tables,
+            arguments: [&Value::Undefined; MAX_ARGUMENTS],
             rule_cache: &self.rule_cache,
             strict: self.strict_builtin_errors,
-            slots: &mut [],
+            slots,
             symbol: None,
             charged: 0,
             budget: self
                 .max_instructions
                 .saturating_sub(self.executed_instructions),
         };
-        let outcome = match plan.slots {
-            0..=32 => session.run(&mut [None; 32], &mut commits),
-            33..=128 => session.run(&mut [None; 128], &mut commits),
-            count => session.run(&mut vec![None; count], &mut commits),
-        };
-        if let Some((_, charged)) = outcome {
-            self.executed_instructions = self.executed_instructions.saturating_add(charged);
-            for (rule, value) in commits.drain(..) {
-                if let Some(entry) = self.rule_cache.get_mut(usize::from(rule)) {
-                    *entry = (true, value);
-                }
+        if let Some(call) = call {
+            for (slot, &register) in session.arguments.iter_mut().zip(call.arg_registers()) {
+                *slot = self.registers.get(usize::from(register))?;
             }
         }
-        self.decision_plan_results = commits;
-        outcome.map(|(value, _)| value)
-    }
-}
-
-impl<'a> Session<'a, '_> {
-    /// Returns the result and the number of instructions to charge, and
-    /// collects the results of the rules evaluated on the way.
-    fn run(
-        self,
-        slots: &mut [Option<&'a Value>],
-        commits: &mut Vec<(u16, Value)>,
-    ) -> Option<(Value, usize)> {
-        let plan = self.plan;
-        let mut session = Session { slots, ..self };
         let value = session.value(plan.root).ok()?.clone();
         // There is no rule cache when a planned entry point runs.
-        let cached_rules = match session.rule_cache {
-            &[] => &[][..],
-            _ => &plan.cached_rules,
-        };
-        for &(slot, rule) in cached_rules {
-            if let Some(&Some(result)) = at(session.slots, slot) {
-                commits.push((rule, result.clone()));
+        if !self.rule_cache.is_empty() {
+            for &(slot, rule) in &plan.cached_rules {
+                if let Some(&Some(result)) = at(session.slots, slot) {
+                    commits.push((rule, result.clone()));
+                }
             }
         }
         Some((value, session.charged))
